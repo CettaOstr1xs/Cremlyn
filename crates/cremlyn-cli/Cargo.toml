@@ -1,0 +1,18 @@
+[package]
+name = "cremlyn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cremlyn"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cremlyn-core = { path = "../cremlyn-core" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
