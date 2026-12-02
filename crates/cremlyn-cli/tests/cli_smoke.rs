@@ -3,7 +3,7 @@
 use std::process::Command;
 
 #[test]
-fn help_flag_exits_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+fn help_flag_lists_status_and_refresh() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
         .arg("--help")
         .output()?;
@@ -12,11 +12,16 @@ fn help_flag_exits_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("cremlyn"));
     assert!(stdout.contains("status"));
+    assert!(stdout.contains("refresh"));
+    assert!(stdout.contains("bloat"));
+    assert!(stdout.contains("snapshot"));
+    assert!(stdout.contains("history"));
+    assert!(stdout.contains("timer"));
     Ok(())
 }
 
 #[test]
-fn status_json_emits_valid_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+fn status_json_emits_extended_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
         .args(["status", "--json"])
         .output()?;
@@ -25,6 +30,180 @@ fn status_json_emits_valid_snapshot() -> Result<(), Box<dyn std::error::Error>> 
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert!(value.get("hostname").and_then(|v| v.as_str()).is_some());
     assert!(value.get("cpu_count").and_then(|v| v.as_u64()).is_some());
-    assert!(value.get("memory").is_some());
+    assert!(value.get("load_average").is_some());
+    assert!(value.pointer("/memory/cached_bytes").is_some());
+    assert!(value.pointer("/memory/available_bytes").is_some());
+    assert!(
+        value
+            .get("listening_ports")
+            .and_then(|v| v.as_array())
+            .is_some()
+    );
+    assert!(value.get("containers").and_then(|v| v.as_array()).is_some());
+    assert!(
+        value
+            .get("failed_user_units")
+            .and_then(|v| v.as_array())
+            .is_some()
+    );
+    assert!(
+        value
+            .get("top_memory_processes")
+            .and_then(|v| v.as_array())
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_cremlyn_defaults_to_status_dashboard() -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_cremlyn")).output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("CREMLYN"));
+    assert!(stdout.contains("SYSTEM VITALS"));
+    assert!(stdout.contains("DEV ENVIRONMENT"));
+    assert!(!stdout.contains('\x1b'));
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .arg("--json")
+        .output()?;
+    assert!(json_out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
+    assert!(value.get("hostname").is_some());
+    Ok(())
+}
+
+#[test]
+fn status_non_tty_renders_structured_panel_without_ansi() -> Result<(), Box<dyn std::error::Error>>
+{
+    let output = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .arg("status")
+        .output()?;
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("SYSTEM OBSERVATORY"));
+    assert!(stdout.contains("SYSTEM VITALS"));
+    assert!(stdout.contains("RAM"));
+    assert!(!stdout.contains('\x1b'));
+    Ok(())
+}
+
+#[test]
+fn refresh_dry_run_json_respects_ram_elevation_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let safe = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["refresh", "--dry-run", "--json"])
+        .output()?;
+    assert!(safe.status.success());
+    let safe_val: serde_json::Value = serde_json::from_slice(&safe.stdout)?;
+    assert_eq!(
+        safe_val.get("requires_elevation").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    let ram = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["refresh", "--ram", "--dry-run", "--json"])
+        .output()?;
+    assert!(ram.status.success());
+    let ram_val: serde_json::Value = serde_json::from_slice(&ram.stdout)?;
+    assert_eq!(
+        ram_val.get("requires_elevation").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    Ok(())
+}
+
+#[test]
+fn bloat_scans_and_cleans_temp_workspace_with_yes() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("cremlyn-cli-bloat-{}", std::process::id()));
+    let proj = temp.join("sample-node");
+    std::fs::create_dir_all(proj.join("node_modules/pkg"))?;
+    std::fs::write(proj.join("package.json"), "{}")?;
+    std::fs::write(proj.join("node_modules/pkg/data.bin"), [42u8; 4096])?;
+
+    let scan = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["bloat", "--min-mb", "0", "--json"])
+        .arg(&temp)
+        .output()?;
+    assert!(scan.status.success());
+    let scan_val: serde_json::Value = serde_json::from_slice(&scan.stdout)?;
+    assert_eq!(
+        scan_val
+            .get("entries")
+            .and_then(|e| e.as_array())
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let clean = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["bloat", "--min-mb", "0", "--clean", "--yes", "--json"])
+        .arg(&temp)
+        .output()?;
+    assert!(clean.status.success());
+    let clean_val: serde_json::Value = serde_json::from_slice(&clean.stdout)?;
+    assert_eq!(
+        clean_val.get("removed_dirs").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert!(!proj.join("node_modules").exists());
+    assert!(proj.join("package.json").is_file());
+
+    std::fs::remove_dir_all(&temp)?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_and_history_persist_to_isolated_sqlite_db() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("cremlyn-cli-db-{}", std::process::id()));
+    let db_path = temp.join("test.db");
+
+    let snap = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["snapshot", "--note", "smoke baseline", "--json", "--db"])
+        .arg(&db_path)
+        .output()?;
+    assert!(snap.status.success());
+    let snap_val: serde_json::Value = serde_json::from_slice(&snap.stdout)?;
+    assert_eq!(
+        snap_val.pointer("/snapshot/note").and_then(|v| v.as_str()),
+        Some("smoke baseline")
+    );
+
+    let hist = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["history", "--since", "24h", "--json", "--db"])
+        .arg(&db_path)
+        .output()?;
+    assert!(hist.status.success());
+    let hist_val: serde_json::Value = serde_json::from_slice(&hist.stdout)?;
+    assert_eq!(
+        hist_val
+            .pointer("/summary/sample_count")
+            .and_then(|v| v.as_u64()),
+        Some(1)
+    );
+
+    let hist_human = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["history", "--since", "24h", "--db"])
+        .arg(&db_path)
+        .output()?;
+    assert!(hist_human.status.success());
+    let text = String::from_utf8(hist_human.stdout)?;
+    assert!(text.contains("OBSERVATORY HISTORY"));
+    assert!(text.contains("smoke baseline"));
+    assert!(!text.contains('\x1b'));
+
+    let timer = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["timer", "status", "--json"])
+        .output()?;
+    assert!(timer.status.success());
+    let timer_val: serde_json::Value = serde_json::from_slice(&timer.stdout)?;
+    assert!(
+        timer_val
+            .get("installed")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+
+    std::fs::remove_dir_all(&temp)?;
     Ok(())
 }
