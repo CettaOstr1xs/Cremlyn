@@ -1,7 +1,7 @@
 //! Full-screen interactive Butter (`#FFEFB3`) & Deep Forest Green (`#013E37`) TUI.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,10 +10,14 @@ use anyhow::Result;
 use cremlyn_core::{
     AgentTurn, AutoSnapshotOutcome, ChatSessionSummary, DEFAULT_GEMINI_MODEL,
     DEFAULT_RETENTION_DAYS, GeminiGateway, GpuCollector, GpuSnapshot, HistoryStore, ListeningPort,
-    LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, SystemStatus,
-    build_diagnostic_context, default_api_key_path, default_db_path, default_systemd_user_dir,
-    default_workspace_root, inspect_process, new_chat_session_id, normalize_model, resolve_api_key,
-    scan_projects, terminate_process, timer_status,
+    LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport,
+    RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote, SyncDiffReport,
+    SyncItemKind, SystemStatus, UploadReport, build_diagnostic_context, default_api_key_path,
+    default_db_path, default_systemd_user_dir, default_workspaces_config_path, diff_remote,
+    discover_all_remotes, discover_project_remote, expand_tilde, inspect_process,
+    list_subdirectories, load_workspace_roots, new_chat_session_id, normalize_model,
+    pull_remote_changes, resolve_api_key, save_remote_link, save_workspace_roots, scan_workspaces,
+    terminate_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -44,6 +48,8 @@ const SLOW_REFRESH_EVERY_TICKS: u64 = 4;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const TYPING_TICK_MS: u64 = 25;
 const SPEED_PRESETS_MS: &[u64] = &[500, 1_000, 2_000, 5_000];
+const DIAMOND_PULSE: &[&str] = &["◇", "◈", "◆", "◈"];
+const DIAMOND_WAVE: &[&str] = &["◆◇◇", "◈◆◇", "◇◈◆", "◇◇◈", "◇◈◇", "◈◇◇"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
@@ -71,10 +77,81 @@ enum SortMode {
 }
 
 #[derive(Debug, Clone)]
+enum WorkspacePickerMode {
+    Saved,
+    Browse {
+        current_dir: PathBuf,
+        entries: Vec<PathBuf>,
+    },
+    AddPath {
+        input: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct WorkspacePicker {
+    mode: WorkspacePickerMode,
+    state: TableState,
+}
+
+#[derive(Debug, Clone)]
+enum ProjectSyncBadge {
+    Checking,
+    Status { pull: usize, push: usize },
+    Synced,
+    Error,
+}
+
+enum SyncWorkerMsg {
+    Diff {
+        project_path: PathBuf,
+        remote: Box<ResolvedRemote>,
+        result: std::result::Result<Box<SyncDiffReport>, String>,
+    },
+    Upload {
+        project_path: PathBuf,
+        result: std::result::Result<UploadReport, String>,
+    },
+    Pull {
+        project_path: PathBuf,
+        result: std::result::Result<PullReport, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum Overlay {
     None,
     Inspect(ProcessDetail),
     InspectProject(ProjectInfo),
+    ManageWorkspaces(WorkspacePicker),
+    SyncDiff {
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        report: SyncDiffReport,
+        state: TableState,
+    },
+    ConfirmUpload {
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        report: SyncDiffReport,
+    },
+    ConfirmPull {
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        report: SyncDiffReport,
+    },
+    RemotePassword {
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        input: String,
+    },
+    LinkRemote {
+        project_path: PathBuf,
+        project_name: String,
+        candidates: Vec<ResolvedRemote>,
+        state: TableState,
+        custom_uri: Option<String>,
+    },
     ConfirmKill {
         pid: u32,
         name: String,
@@ -167,10 +244,15 @@ struct App {
     toast: Option<Toast>,
     table_state: TableState,
     right_tab: RightTab,
-    projects_root: PathBuf,
+    workspace_roots: Vec<PathBuf>,
     projects: Vec<ProjectInfo>,
     projects_loaded: bool,
     project_table_state: TableState,
+    project_remotes: HashMap<PathBuf, ResolvedRemote>,
+    project_sync_badges: HashMap<PathBuf, ProjectSyncBadge>,
+    project_sync_cache: HashMap<PathBuf, (ResolvedRemote, SyncDiffReport)>,
+    sync_rx: Option<Receiver<SyncWorkerMsg>>,
+    sync_status_text: Option<String>,
     speed_idx: usize,
     tick_count: u64,
     chat_session_id: String,
@@ -220,10 +302,15 @@ impl App {
             toast: None,
             table_state: TableState::default(),
             right_tab: RightTab::Processes,
-            projects_root: default_workspace_root(),
+            workspace_roots: load_workspace_roots(),
             projects: Vec::new(),
             projects_loaded: false,
             project_table_state: TableState::default(),
+            project_remotes: HashMap::new(),
+            project_sync_badges: HashMap::new(),
+            project_sync_cache: HashMap::new(),
+            sync_rx: None,
+            sync_status_text: None,
             speed_idx,
             tick_count: 0,
             chat_session_id: new_chat_session_id("tui"),
@@ -244,18 +331,402 @@ impl App {
     }
 
     fn refresh_projects(&mut self) {
-        match scan_projects(&self.projects_root, &self.status.listening_ports) {
-            Ok(scan) => {
-                self.projects_root = scan.root;
-                self.projects = scan.projects;
-                self.projects_loaded = true;
-                self.clamp_project_selection();
-            }
-            Err(err) => {
-                self.projects_loaded = true;
-                self.set_toast(format!("▲ Project scan failed: {err}"), true);
+        let scan = scan_workspaces(&self.workspace_roots, &self.status.listening_ports);
+        self.project_remotes.clear();
+        for proj in &scan.projects {
+            if let Some(rem) = discover_project_remote(&proj.path) {
+                self.project_remotes.insert(proj.path.clone(), rem);
             }
         }
+        self.projects = scan.projects;
+        self.projects_loaded = true;
+        self.clamp_project_selection();
+    }
+
+    fn trigger_project_sync(&mut self, project: &ProjectInfo) {
+        if self.sync_rx.is_some() {
+            self.set_toast("Wait for current remote sync task to finish", true);
+            return;
+        }
+        let cached = self.project_remotes.get(&project.path).cloned();
+        let remote = match (discover_project_remote(&project.path), cached) {
+            (Some(mut fresh), Some(prev)) => {
+                // Keep any runtime-entered password if the fresh config does not store one.
+                if fresh.auth.password.is_none()
+                    && fresh.target.host == prev.target.host
+                    && fresh.target.port == prev.target.port
+                    && fresh.target.username == prev.target.username
+                {
+                    fresh.auth.password = prev.auth.password;
+                    fresh.auth.passphrase = prev.auth.passphrase;
+                }
+                self.project_remotes
+                    .insert(project.path.clone(), fresh.clone());
+                Some(fresh)
+            }
+            (Some(fresh), None) => {
+                self.project_remotes
+                    .insert(project.path.clone(), fresh.clone());
+                Some(fresh)
+            }
+            (None, prev) => prev,
+        };
+        if let Some(remote) = remote {
+            if remote.target.requires_password_prompt && remote.auth.password.is_none() {
+                self.overlay = Overlay::RemotePassword {
+                    project_path: project.path.clone(),
+                    remote,
+                    input: String::new(),
+                };
+            } else {
+                self.start_remote_diff(project.path.clone(), remote);
+            }
+        } else {
+            self.open_link_remote(&project.path, &project.name);
+        }
+    }
+
+    fn open_link_remote(&mut self, project_path: &std::path::Path, project_name: &str) {
+        let candidates = discover_all_remotes();
+        let mut state = TableState::default();
+        if !candidates.is_empty() {
+            state.select(Some(0));
+        }
+        self.overlay = Overlay::LinkRemote {
+            project_path: project_path.to_path_buf(),
+            project_name: project_name.to_string(),
+            candidates,
+            state,
+            custom_uri: None,
+        };
+    }
+
+    fn start_remote_diff(&mut self, project_path: PathBuf, mut remote: ResolvedRemote) {
+        // Reload `.vscode/sftp.json` fresh so edited `ignore` rules take effect immediately on `[r]` recheck.
+        if remote.target.source == RemoteSource::VsCodeSftp
+            && let Some(mut fresh) = discover_project_remote(&project_path)
+        {
+            if fresh.auth.password.is_none()
+                && fresh.target.host == remote.target.host
+                && fresh.target.port == remote.target.port
+                && fresh.target.username == remote.target.username
+            {
+                fresh.auth.password = remote.auth.password;
+                fresh.auth.passphrase = remote.auth.passphrase;
+            }
+            self.project_remotes
+                .insert(project_path.clone(), fresh.clone());
+            remote = fresh;
+        }
+        self.project_sync_badges
+            .insert(project_path.clone(), ProjectSyncBadge::Checking);
+        self.sync_status_text = Some(format!(
+            "Syncing {}://{}{}",
+            remote.target.protocol.label(),
+            remote.target.host,
+            remote.target.remote_path
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res = diff_remote(&remote.target, &remote.auth, &project_path)
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(SyncWorkerMsg::Diff {
+                project_path,
+                remote: Box::new(remote),
+                result: res,
+            });
+        });
+    }
+
+    fn start_remote_upload(
+        &mut self,
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        report: SyncDiffReport,
+    ) {
+        let count = report.pending_upload_count();
+        self.project_sync_badges
+            .insert(project_path.clone(), ProjectSyncBadge::Checking);
+        self.sync_status_text = Some(format!(
+            "Uploading {count} file(s) to {}",
+            remote.target.host
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res =
+                upload_pending(&remote.target, &remote.auth, &report).map_err(|e| e.to_string());
+            let _ = tx.send(SyncWorkerMsg::Upload {
+                project_path,
+                result: res,
+            });
+        });
+    }
+
+    fn start_remote_pull(
+        &mut self,
+        project_path: PathBuf,
+        remote: ResolvedRemote,
+        report: SyncDiffReport,
+    ) {
+        let count = report.pending_pull_count();
+        self.project_sync_badges
+            .insert(project_path.clone(), ProjectSyncBadge::Checking);
+        self.sync_status_text = Some(format!(
+            "Pulling {count} file(s) from {}",
+            remote.target.host
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res = pull_remote_changes(&remote.target, &remote.auth, &report)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(SyncWorkerMsg::Pull {
+                project_path,
+                result: res,
+            });
+        });
+    }
+
+    fn poll_sync_worker(&mut self) {
+        let Some(ref rx) = self.sync_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(SyncWorkerMsg::Diff {
+                project_path,
+                remote,
+                result,
+            }) => {
+                let remote = *remote;
+                self.sync_rx = None;
+                self.sync_status_text = None;
+                match result {
+                    Ok(report) => {
+                        let report = *report;
+                        let pull = report.pending_pull_count();
+                        let push = report.pending_upload_count();
+                        let badge = if pull == 0 && push == 0 {
+                            ProjectSyncBadge::Synced
+                        } else {
+                            ProjectSyncBadge::Status { pull, push }
+                        };
+                        self.project_sync_badges.insert(project_path.clone(), badge);
+                        self.project_sync_cache
+                            .insert(project_path.clone(), (remote.clone(), report.clone()));
+                        let mut state = TableState::default();
+                        if !report.items.is_empty() {
+                            state.select(Some(0));
+                        }
+                        self.toast = None;
+                        self.overlay = Overlay::SyncDiff {
+                            project_path,
+                            remote,
+                            report,
+                            state,
+                        };
+                    }
+                    Err(err) => {
+                        self.project_sync_badges
+                            .insert(project_path.clone(), ProjectSyncBadge::Error);
+                        // If authentication failed on SFTP/FTP without a password, offer the password prompt.
+                        if err.to_ascii_lowercase().contains("auth")
+                            || err.to_ascii_lowercase().contains("login")
+                            || err.to_ascii_lowercase().contains("permission denied")
+                        {
+                            self.set_toast("▲ Auth failed — enter password to retry", true);
+                            self.overlay = Overlay::RemotePassword {
+                                project_path,
+                                remote,
+                                input: String::new(),
+                            };
+                        } else {
+                            self.set_toast(format!("▲ {err}"), true);
+                        }
+                    }
+                }
+            }
+            Ok(SyncWorkerMsg::Upload {
+                project_path,
+                result,
+            }) => {
+                self.sync_rx = None;
+                self.sync_status_text = None;
+                match result {
+                    Ok(rep) => {
+                        if rep.errors.is_empty() {
+                            let badge = if let Some((_, cached)) =
+                                self.project_sync_cache.get_mut(&project_path)
+                            {
+                                let before = cached.items.len();
+                                cached.items.retain(|i| {
+                                    !matches!(
+                                        i.kind,
+                                        SyncItemKind::LocalNew | SyncItemKind::LocalNewer
+                                    )
+                                });
+                                let removed = before.saturating_sub(cached.items.len());
+                                cached.local_new_count = 0;
+                                cached.local_newer_count = 0;
+                                cached.upload_bytes = 0;
+                                cached.unchanged_count =
+                                    cached.unchanged_count.saturating_add(removed);
+                                let pull = cached.pending_pull_count();
+                                if pull > 0 {
+                                    ProjectSyncBadge::Status { pull, push: 0 }
+                                } else {
+                                    ProjectSyncBadge::Synced
+                                }
+                            } else {
+                                ProjectSyncBadge::Synced
+                            };
+                            self.project_sync_badges.insert(project_path, badge);
+                            self.set_toast(
+                                format!(
+                                    "✓ Uploaded {} file(s) ({})",
+                                    rep.uploaded_files,
+                                    format_bytes(rep.uploaded_bytes)
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.project_sync_badges
+                                .insert(project_path, ProjectSyncBadge::Error);
+                            self.set_toast(
+                                format!(
+                                    "▲ Uploaded {} with {} error(s): {}",
+                                    rep.uploaded_files,
+                                    rep.errors.len(),
+                                    rep.errors[0]
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.project_sync_badges
+                            .insert(project_path, ProjectSyncBadge::Error);
+                        self.set_toast(format!("▲ Upload failed: {err}"), true);
+                    }
+                }
+            }
+            Ok(SyncWorkerMsg::Pull {
+                project_path,
+                result,
+            }) => {
+                self.sync_rx = None;
+                self.sync_status_text = None;
+                match result {
+                    Ok(rep) => {
+                        if rep.errors.is_empty() {
+                            let badge = if let Some((_, cached)) =
+                                self.project_sync_cache.get_mut(&project_path)
+                            {
+                                let before = cached.items.len();
+                                cached.items.retain(|i| {
+                                    !matches!(
+                                        i.kind,
+                                        SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer
+                                    )
+                                });
+                                let removed = before.saturating_sub(cached.items.len());
+                                cached.remote_new_count = 0;
+                                cached.remote_newer_count = 0;
+                                cached.pull_bytes = 0;
+                                cached.unchanged_count =
+                                    cached.unchanged_count.saturating_add(removed);
+                                let push = cached.pending_upload_count();
+                                if push > 0 {
+                                    ProjectSyncBadge::Status { pull: 0, push }
+                                } else {
+                                    ProjectSyncBadge::Synced
+                                }
+                            } else {
+                                ProjectSyncBadge::Synced
+                            };
+                            self.project_sync_badges.insert(project_path, badge);
+                            self.set_toast(
+                                format!(
+                                    "✓ Pulled {} file(s) ({}) from server — press `Enter` to review or `s` to recheck",
+                                    rep.pulled_files,
+                                    format_bytes(rep.pulled_bytes)
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.project_sync_badges
+                                .insert(project_path, ProjectSyncBadge::Error);
+                            self.set_toast(
+                                format!(
+                                    "▲ Pulled {} with {} error(s): {}",
+                                    rep.pulled_files,
+                                    rep.errors.len(),
+                                    rep.errors[0]
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.project_sync_badges
+                            .insert(project_path, ProjectSyncBadge::Error);
+                        self.set_toast(format!("▲ Pull failed: {err}"), true);
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.sync_rx = None;
+                self.sync_status_text = None;
+                self.set_toast("▲ Remote sync worker disconnected", true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.anim_frame = self.anim_frame.wrapping_add(1);
+            }
+        }
+    }
+
+    fn toggle_workspace_root(&mut self, dir: PathBuf) -> bool {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if !canonical.is_dir() {
+            self.set_toast(format!("▲ Not a directory: {}", canonical.display()), true);
+            return false;
+        }
+        if let Some(pos) = self.workspace_roots.iter().position(|r| r == &canonical) {
+            if self.workspace_roots.len() <= 1 {
+                self.set_toast("▲ Keep at least one project folder", true);
+                return false;
+            }
+            self.workspace_roots.remove(pos);
+            let _ = save_workspace_roots(&self.workspace_roots);
+            self.refresh_projects();
+            self.set_toast(
+                format!("✓ Removed {}", compact_home_path(&canonical)),
+                false,
+            );
+            false
+        } else {
+            self.workspace_roots.push(canonical.clone());
+            let _ = save_workspace_roots(&self.workspace_roots);
+            self.refresh_projects();
+            self.set_toast(format!("✓ Added {}", compact_home_path(&canonical)), false);
+            true
+        }
+    }
+
+    fn open_workspace_picker(&mut self) {
+        let mut state = TableState::default();
+        if !self.workspace_roots.is_empty() {
+            state.select(Some(0));
+        }
+        self.overlay = Overlay::ManageWorkspaces(WorkspacePicker {
+            mode: WorkspacePickerMode::Saved,
+            state,
+        });
     }
 
     fn ensure_projects_loaded(&mut self) {
@@ -279,47 +750,123 @@ impl App {
                         || p.git_branch
                             .as_deref()
                             .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+                        || p.path
+                            .parent()
+                            .map(compact_home_path)
+                            .is_some_and(|f| f.to_ascii_lowercase().contains(&needle))
                 }
             })
             .collect()
     }
 
+    fn visible_project_rows(&self) -> Vec<ProjectListRow<'_>> {
+        let visible = self.visible_projects();
+        if visible.is_empty() {
+            return Vec::new();
+        }
+
+        // Group projects by their parent folder, ordered by configured `workspace_roots`.
+        let mut groups: Vec<(PathBuf, Vec<&ProjectInfo>)> = Vec::new();
+        for proj in visible {
+            let parent = proj
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| proj.path.clone());
+            if let Some((_, list)) = groups.iter_mut().find(|(dir, _)| *dir == parent) {
+                list.push(proj);
+            } else {
+                groups.push((parent, vec![proj]));
+            }
+        }
+
+        groups.sort_by(|(a, _), (b, _)| {
+            let rank = |dir: &PathBuf| {
+                self.workspace_roots
+                    .iter()
+                    .position(|root| root == dir || root.parent() == Some(dir.as_path()))
+                    .unwrap_or(usize::MAX)
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+
+        let mut rows = Vec::new();
+        for (dir, mut items) in groups {
+            items.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            });
+            rows.push(ProjectListRow::FolderHeader {
+                label: compact_home_path(&dir),
+                count: items.len(),
+            });
+            for proj in items {
+                rows.push(ProjectListRow::Project(proj));
+            }
+        }
+        rows
+    }
+
+    fn project_row_indices(&self) -> Vec<usize> {
+        self.visible_project_rows()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, row)| matches!(row, ProjectListRow::Project(_)).then_some(idx))
+            .collect()
+    }
+
     fn selected_project(&self) -> Option<ProjectInfo> {
         let idx = self.project_table_state.selected()?;
-        self.visible_projects().get(idx).copied().cloned()
+        match self.visible_project_rows().get(idx) {
+            Some(ProjectListRow::Project(p)) => Some((*p).clone()),
+            _ => None,
+        }
     }
 
     fn clamp_project_selection(&mut self) {
-        let len = self.visible_projects().len();
-        if len == 0 {
+        let indices = self.project_row_indices();
+        if indices.is_empty() {
             self.project_table_state.select(None);
+            return;
+        }
+        let current = self.project_table_state.selected().unwrap_or(0);
+        if indices.contains(&current) {
+            self.project_table_state.select(Some(current));
         } else {
-            let current = self.project_table_state.selected().unwrap_or(0);
-            self.project_table_state.select(Some(current.min(len - 1)));
+            let snapped = indices
+                .iter()
+                .copied()
+                .find(|&idx| idx >= current)
+                .or_else(|| indices.last().copied());
+            self.project_table_state.select(snapped);
         }
     }
 
     fn move_project_selection(&mut self, delta: isize) {
-        let len = self.visible_projects().len();
-        if len == 0 {
+        let indices = self.project_row_indices();
+        if indices.is_empty() {
             self.project_table_state.select(None);
             return;
         }
-        let current = self.project_table_state.selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
-        self.project_table_state.select(Some(next));
+        let cur_row = self.project_table_state.selected().unwrap_or(indices[0]);
+        let cur_pos = indices
+            .iter()
+            .position(|&idx| idx >= cur_row)
+            .unwrap_or(indices.len() - 1) as isize;
+        let next_pos = (cur_pos + delta).clamp(0, (indices.len() - 1) as isize) as usize;
+        self.project_table_state.select(Some(indices[next_pos]));
     }
 
     fn select_first_project(&mut self) {
-        if !self.visible_projects().is_empty() {
-            self.project_table_state.select(Some(0));
+        if let Some(&first) = self.project_row_indices().first() {
+            self.project_table_state.select(Some(first));
         }
     }
 
     fn select_last_project(&mut self) {
-        let len = self.visible_projects().len();
-        if len > 0 {
-            self.project_table_state.select(Some(len - 1));
+        if let Some(&last) = self.project_row_indices().last() {
+            self.project_table_state.select(Some(last));
         }
     }
 
@@ -557,7 +1104,7 @@ impl App {
             self.chat_messages.push(ChatEntry {
                 role: ChatRole::System,
                 text: format!(
-                    "🔒 Redacted payload preview ({} redactions, NOT sent):\n{}",
+                    "◆ Redacted payload preview ({} redactions, NOT sent):\n{}",
                     bundle.redactions,
                     bundle.text.trim()
                 ),
@@ -877,13 +1424,14 @@ fn event_loop(
 
     loop {
         app.poll_ai_reply(store);
+        app.poll_sync_worker();
         app.tick_typing();
         terminal.draw(|frame| draw_dashboard(frame, app))?;
 
         let tick_remaining = app.interval().saturating_sub(last_tick.elapsed());
         let timeout = if app.chat_typing.is_some() {
             tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
-        } else if app.chat_thinking {
+        } else if app.chat_thinking || app.sync_rx.is_some() {
             tick_remaining.min(Duration::from_millis(120))
         } else {
             tick_remaining
@@ -987,6 +1535,249 @@ fn handle_key(
         Overlay::InspectProject(_) => {
             if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 app.overlay = Overlay::None;
+            }
+            return false;
+        }
+        Overlay::ManageWorkspaces(picker) => {
+            let mut picker = picker.clone();
+            handle_workspace_picker_key(app, &mut picker, code);
+            return false;
+        }
+        Overlay::SyncDiff {
+            project_path,
+            remote,
+            report,
+            state,
+        } => {
+            let len = report.items.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Char('p') => {
+                    if report.pending_pull_count() == 0 {
+                        app.set_toast("✓ No newer or missing files on server to pull", false);
+                    } else {
+                        let (project_path, remote, report) =
+                            (project_path.clone(), remote.clone(), report.clone());
+                        app.overlay = Overlay::ConfirmPull {
+                            project_path,
+                            remote,
+                            report,
+                        };
+                    }
+                }
+                KeyCode::Char('u') => {
+                    if report.pending_upload_count() == 0 {
+                        app.set_toast("✓ No local files need uploading", false);
+                    } else {
+                        let (project_path, remote, report) =
+                            (project_path.clone(), remote.clone(), report.clone());
+                        app.overlay = Overlay::ConfirmUpload {
+                            project_path,
+                            remote,
+                            report,
+                        };
+                    }
+                }
+                KeyCode::Char('r') => {
+                    let (project_path, remote) = (project_path.clone(), remote.clone());
+                    app.overlay = Overlay::None;
+                    app.start_remote_diff(project_path, remote);
+                }
+                KeyCode::Char('l') => {
+                    let project_path = project_path.clone();
+                    let name = project_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| String::from("project"));
+                    app.open_link_remote(&project_path, &name);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::ConfirmUpload {
+            project_path,
+            remote,
+            report,
+        } => {
+            let (project_path, remote, report) =
+                (project_path.clone(), remote.clone(), report.clone());
+            match code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.overlay = Overlay::None;
+                    app.start_remote_upload(project_path, remote, report);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    let mut state = TableState::default();
+                    if !report.items.is_empty() {
+                        state.select(Some(0));
+                    }
+                    app.overlay = Overlay::SyncDiff {
+                        project_path,
+                        remote,
+                        report,
+                        state,
+                    };
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::ConfirmPull {
+            project_path,
+            remote,
+            report,
+        } => {
+            let (project_path, remote, report) =
+                (project_path.clone(), remote.clone(), report.clone());
+            match code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.overlay = Overlay::None;
+                    app.start_remote_pull(project_path, remote, report);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    let mut state = TableState::default();
+                    if !report.items.is_empty() {
+                        state.select(Some(0));
+                    }
+                    app.overlay = Overlay::SyncDiff {
+                        project_path,
+                        remote,
+                        report,
+                        state,
+                    };
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::RemotePassword {
+            project_path,
+            remote,
+            input,
+        } => {
+            match code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Enter => {
+                    let project_path = project_path.clone();
+                    let mut remote = remote.clone();
+                    remote.auth.password = Some(input.clone());
+                    app.overlay = Overlay::None;
+                    app.start_remote_diff(project_path, remote);
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    input.push(ch);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::LinkRemote {
+            project_path,
+            project_name,
+            candidates,
+            state,
+            custom_uri,
+        } => {
+            if let Some(uri) = custom_uri {
+                match code {
+                    KeyCode::Esc => {
+                        *custom_uri = None;
+                    }
+                    KeyCode::Enter => match parse_remote_uri(uri, project_path) {
+                        Ok(resolved) => {
+                            let project_path = project_path.clone();
+                            let _ = save_remote_link(
+                                &project_path,
+                                &resolved.target,
+                                resolved.auth.password.as_deref(),
+                            );
+                            app.project_remotes
+                                .insert(project_path.clone(), resolved.clone());
+                            app.overlay = Overlay::None;
+                            if resolved.target.requires_password_prompt {
+                                app.overlay = Overlay::RemotePassword {
+                                    project_path,
+                                    remote: resolved,
+                                    input: String::new(),
+                                };
+                            } else {
+                                app.start_remote_diff(project_path, resolved);
+                            }
+                        }
+                        Err(msg) => {
+                            app.set_toast(format!("▲ {msg}"), true);
+                        }
+                    },
+                    KeyCode::Backspace => {
+                        uri.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        uri.push(ch);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
+            let len = candidates.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Char('c') => {
+                    let _ = project_name;
+                    *custom_uri = Some(String::from("sftp://user@host/var/www/html"));
+                }
+                KeyCode::Enter => {
+                    if let Some(idx) = state.selected()
+                        && let Some(chosen) = candidates.get(idx).cloned()
+                    {
+                        let project_path = project_path.clone();
+                        let _ = save_remote_link(
+                            &project_path,
+                            &chosen.target,
+                            chosen.auth.password.as_deref(),
+                        );
+                        app.project_remotes
+                            .insert(project_path.clone(), chosen.clone());
+                        app.overlay = Overlay::None;
+                        if chosen.target.requires_password_prompt && chosen.auth.password.is_none()
+                        {
+                            app.overlay = Overlay::RemotePassword {
+                                project_path,
+                                remote: chosen,
+                                input: String::new(),
+                            };
+                        } else {
+                            app.start_remote_diff(project_path, chosen);
+                        }
+                    }
+                }
+                _ => {}
             }
             return false;
         }
@@ -1189,7 +1980,22 @@ fn handle_key(
             }
             RightTab::Projects => {
                 if let Some(project) = app.selected_project() {
-                    app.overlay = Overlay::InspectProject(project);
+                    if let Some((remote, report)) =
+                        app.project_sync_cache.get(&project.path).cloned()
+                    {
+                        let mut state = TableState::default();
+                        if !report.items.is_empty() {
+                            state.select(Some(0));
+                        }
+                        app.overlay = Overlay::SyncDiff {
+                            project_path: project.path,
+                            remote,
+                            report,
+                            state,
+                        };
+                    } else {
+                        app.overlay = Overlay::InspectProject(project);
+                    }
                 }
             }
             RightTab::Gpu | RightTab::AiChat => {}
@@ -1200,6 +2006,14 @@ fn handle_key(
                     pid: proc_.pid,
                     name: proc_.name,
                 };
+            }
+        }
+        KeyCode::Char('f') if app.right_tab == RightTab::Projects => {
+            app.open_workspace_picker();
+        }
+        KeyCode::Char('s') if app.right_tab == RightTab::Projects => {
+            if let Some(project) = app.selected_project() {
+                app.trigger_project_sync(&project);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => match app.right_tab {
@@ -1319,6 +2133,55 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         Overlay::InspectProject(project) => {
             let project = project.clone();
             draw_inspect_project_overlay(frame, area, &project);
+        }
+        Overlay::ManageWorkspaces(picker) => {
+            let mut picker = picker.clone();
+            draw_workspace_picker_overlay(frame, area, &mut picker, &app.workspace_roots);
+            app.overlay = Overlay::ManageWorkspaces(picker);
+        }
+        Overlay::SyncDiff {
+            remote,
+            report,
+            state,
+            ..
+        } => {
+            let remote = remote.clone();
+            let report = report.clone();
+            draw_sync_diff_overlay(frame, area, &remote, &report, state);
+        }
+        Overlay::ConfirmUpload { remote, report, .. } => {
+            let remote = remote.clone();
+            let report = report.clone();
+            draw_confirm_upload_overlay(frame, area, &remote, &report);
+        }
+        Overlay::ConfirmPull { remote, report, .. } => {
+            let remote = remote.clone();
+            let report = report.clone();
+            draw_confirm_pull_overlay(frame, area, &remote, &report);
+        }
+        Overlay::RemotePassword { remote, input, .. } => {
+            let remote = remote.clone();
+            let input = input.clone();
+            draw_remote_password_overlay(frame, area, &remote, &input);
+        }
+        Overlay::LinkRemote {
+            project_name,
+            candidates,
+            state,
+            custom_uri,
+            ..
+        } => {
+            let project_name = project_name.clone();
+            let candidates = candidates.clone();
+            let custom_uri = custom_uri.clone();
+            draw_link_remote_overlay(
+                frame,
+                area,
+                &project_name,
+                &candidates,
+                state,
+                custom_uri.as_deref(),
+            );
         }
         Overlay::ConfirmKill { pid, name } => {
             let (pid, name) = (*pid, name.clone());
@@ -2758,17 +3621,42 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
+enum ProjectListRow<'a> {
+    FolderHeader { label: String, count: usize },
+    Project(&'a ProjectInfo),
+}
+
 fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let visible = app.visible_projects();
-    let visible_len = visible.len();
-    let selected_pos = app
-        .project_table_state
-        .selected()
-        .map(|i| i + 1)
+    app.clamp_project_selection();
+    let display_rows = app.visible_project_rows();
+    let visible_len = display_rows
+        .iter()
+        .filter(|r| matches!(r, ProjectListRow::Project(_)))
+        .count();
+    let selected_row_idx = app.project_table_state.selected();
+    let selected_pos = selected_row_idx
+        .and_then(|sel| {
+            display_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches!(r, ProjectListRow::Project(_)))
+                .position(|(row_idx, _)| row_idx == sel)
+                .map(|p| p + 1)
+        })
         .unwrap_or(0);
     let total = app.projects.len();
 
-    let root_label = truncate(&app.projects_root.display().to_string(), 30);
+    let root_label = match app.workspace_roots.as_slice() {
+        [] => String::from("no folders selected"),
+        [only] => truncate(&compact_home_path(only), 32),
+        [first, rest @ ..] => {
+            format!(
+                "{} (+{})",
+                truncate(&compact_home_path(first), 24),
+                rest.len()
+            )
+        }
+    };
     let mut left_spans = vec![
         Span::styled(
             " ▸ DEV PROJECTS ",
@@ -2790,7 +3678,7 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let count_label = if !app.filter_query.is_empty() {
         format!(" {selected_pos}/{visible_len} filtered ({total} total) ")
     } else {
-        format!(" {selected_pos}/{total} projects · [r] rescan ")
+        format!(" {selected_pos}/{total} projects · [↵] open · [s] sync · [f] folders ")
     };
 
     let block = card_block(Line::from(left_spans)).title_bottom(
@@ -2798,13 +3686,12 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .alignment(Alignment::Right),
     );
 
-    if visible.is_empty() {
+    if display_rows.is_empty() {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let msg = if app.projects.is_empty() {
-            format!(
-                "No project folders found in {}. Press `r` to rescan.",
-                app.projects_root.display()
+            String::from(
+                "No project folders found in selected workspaces. Press `f` to pick folders or `r` to rescan.",
             )
         } else {
             String::from("No projects match the active filter. Press `Esc` to clear.")
@@ -2820,50 +3707,83 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         return;
     }
 
-    let rows: Vec<Row<'_>> = visible
+    let rows: Vec<Row<'_>> = display_rows
         .into_iter()
-        .map(|p| {
-            let stack_text = if p.stacks.is_empty() {
-                String::from("—")
-            } else {
-                truncate(&p.stacks.join("/"), 12)
-            };
-            let (git_text, git_color) = match &p.git_branch {
-                Some(branch) if p.git_dirty_count > 0 => (
-                    format!("{} *{}", truncate(branch, 11), p.git_dirty_count),
-                    AMBER,
-                ),
-                Some(branch) => (format!("{} ✓", truncate(branch, 13)), MINT),
-                None => (String::from("—"), SAGE),
-            };
-            let ports_text = if p.active_ports.is_empty() {
-                String::from("—")
-            } else {
-                p.active_ports
-                    .iter()
-                    .take(2)
-                    .map(|port| format!(":{port}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            let cache_text = if p.artifact_dirs.is_empty() {
-                String::from("clean")
-            } else {
-                truncate(&p.artifact_dirs.join(","), 14)
-            };
-
-            Row::new(vec![
-                Cell::from(truncate(&p.name, 20))
-                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                Cell::from(stack_text).style(Style::default().fg(MINT)),
-                Cell::from(git_text).style(Style::default().fg(git_color)),
-                Cell::from(ports_text).style(Style::default().fg(if p.active_ports.is_empty() {
-                    SAGE
+        .map(|entry| match entry {
+            ProjectListRow::FolderHeader { label, count } => Row::new(vec![
+                Cell::from(format!("◇ {}", truncate(&label, 24)))
+                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
+                Cell::from(format!("({count})")).style(Style::default().fg(SAGE)),
+                Cell::from(""),
+                Cell::from(""),
+                Cell::from(""),
+                Cell::from(""),
+            ]),
+            ProjectListRow::Project(p) => {
+                let stack_text = if p.stacks.is_empty() {
+                    String::from("—")
                 } else {
-                    BUTTER
-                })),
-                Cell::from(cache_text).style(Style::default().fg(SAGE)),
-            ])
+                    truncate(&p.stacks.join("/"), 12)
+                };
+                let (git_text, git_color) = match &p.git_branch {
+                    Some(branch) if p.git_dirty_count > 0 => (
+                        format!("{} *{}", truncate(branch, 11), p.git_dirty_count),
+                        AMBER,
+                    ),
+                    Some(branch) => (format!("{} ✓", truncate(branch, 13)), MINT),
+                    None => (String::from("—"), SAGE),
+                };
+                let ports_text = if p.active_ports.is_empty() {
+                    String::from("—")
+                } else {
+                    p.active_ports
+                        .iter()
+                        .take(2)
+                        .map(|port| format!(":{port}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let cache_text = if p.artifact_dirs.is_empty() {
+                    String::from("clean")
+                } else {
+                    truncate(&p.artifact_dirs.join(","), 14)
+                };
+
+                let (remote_text, remote_color) = match app.project_sync_badges.get(&p.path) {
+                    Some(ProjectSyncBadge::Checking) => {
+                        let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
+                        (format!("{wave} sync"), BUTTER)
+                    }
+                    Some(ProjectSyncBadge::Status { pull, push }) => match (*pull, *push) {
+                        (d, u) if d > 0 && u > 0 => (format!("↓{d} ↑{u}"), CORAL),
+                        (d, 0) if d > 0 => (format!("↓{d} srv"), CORAL),
+                        (0, u) if u > 0 => (format!("↑{u} loc"), AMBER),
+                        _ => (String::from("✓ sync"), MINT),
+                    },
+                    Some(ProjectSyncBadge::Synced) => (String::from("✓ sync"), MINT),
+                    Some(ProjectSyncBadge::Error) => (String::from("▲ err"), CORAL),
+                    None => match app.project_remotes.get(&p.path) {
+                        Some(rem) => (rem.target.protocol.label().to_string(), MINT),
+                        None => (String::from("—"), SAGE),
+                    },
+                };
+
+                Row::new(vec![
+                    Cell::from(format!("  {}", truncate(&p.name, 20)))
+                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                    Cell::from(stack_text).style(Style::default().fg(MINT)),
+                    Cell::from(git_text).style(Style::default().fg(git_color)),
+                    Cell::from(remote_text).style(Style::default().fg(remote_color)),
+                    Cell::from(ports_text).style(Style::default().fg(
+                        if p.active_ports.is_empty() {
+                            SAGE
+                        } else {
+                            BUTTER
+                        },
+                    )),
+                    Cell::from(cache_text).style(Style::default().fg(SAGE)),
+                ])
+            }
         })
         .collect();
 
@@ -2871,6 +3791,7 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Cell::from("PROJECT"),
         Cell::from("STACK"),
         Cell::from("GIT"),
+        Cell::from("REMOTE"),
         Cell::from("PORTS"),
         Cell::from("ARTIFACTS"),
     ])
@@ -2879,13 +3800,15 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Min(14),
-            Constraint::Length(12),
-            Constraint::Length(15),
-            Constraint::Length(11),
+            Constraint::Min(18),
             Constraint::Length(14),
+            Constraint::Length(14),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(12),
         ],
     )
+    .column_spacing(2)
     .header(header)
     .block(block)
     .row_highlight_style(
@@ -2901,17 +3824,13 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 
 fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let status_span = if app.chat_thinking {
-        let dots = match app.anim_frame % 4 {
-            0 => ".",
-            1 => "..",
-            2 => "...",
-            _ => "",
-        };
+        let gem = DIAMOND_PULSE[app.anim_frame % DIAMOND_PULSE.len()];
+        let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
         Span::styled(
-            format!(" ⏳ THINKING{dots:<3} "),
+            format!(" {gem} THINKING {wave} "),
             Style::default()
                 .fg(FOREST)
-                .bg(AMBER)
+                .bg(BUTTER)
                 .add_modifier(Modifier::BOLD),
         )
     } else if app.chat_typing.is_some() {
@@ -3149,6 +4068,31 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
+    if let Some(ref sync_msg) = app.sync_status_text {
+        let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {wave} "),
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {sync_msg} "),
+                Style::default()
+                    .fg(MINT)
+                    .bg(FOREST)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            area,
+        );
+        return;
+    }
+
     if let Some(ref toast) = app.toast {
         let fg = if toast.is_error { CORAL } else { MINT };
         let line = Line::from(vec![Span::styled(
@@ -3170,14 +4114,16 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(" ", Style::default().bg(FOREST)),
             key("1-4"),
             desc("tabs"),
+            key("s"),
+            desc("sync"),
+            key("f"),
+            desc("folders"),
             key("↵"),
-            desc("details"),
+            desc("sync/info"),
             key("/"),
             desc("filter"),
             key("r"),
             desc("rescan"),
-            key("v"),
-            desc("GPU"),
             key("a"),
             desc("AI chat"),
             key("q"),
@@ -3545,6 +4491,1074 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
     ];
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn handle_workspace_picker_key(app: &mut App, picker: &mut WorkspacePicker, code: KeyCode) {
+    match &mut picker.mode {
+        WorkspacePickerMode::Saved => {
+            let len = app.workspace_roots.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = picker.state.selected().unwrap_or(0);
+                    picker.state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = picker.state.selected().unwrap_or(0);
+                    picker.state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Char('b') | KeyCode::Enter => {
+                    let start = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    let entries = list_subdirectories(&start);
+                    picker.mode = WorkspacePickerMode::Browse {
+                        current_dir: start,
+                        entries,
+                    };
+                    picker.state.select(Some(0));
+                }
+                KeyCode::Char('a') => {
+                    picker.mode = WorkspacePickerMode::AddPath {
+                        input: String::from("~/"),
+                    };
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if let Some(idx) = picker.state.selected()
+                        && let Some(dir) = app.workspace_roots.get(idx).cloned()
+                    {
+                        app.toggle_workspace_root(dir);
+                        let new_len = app.workspace_roots.len();
+                        if new_len == 0 {
+                            picker.state.select(None);
+                        } else {
+                            picker.state.select(Some(idx.min(new_len - 1)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::ManageWorkspaces(picker.clone());
+        }
+        WorkspacePickerMode::Browse {
+            current_dir,
+            entries,
+        } => {
+            let has_parent = current_dir.parent().is_some();
+            let total_rows = entries.len() + usize::from(has_parent);
+            match code {
+                KeyCode::Esc => {
+                    picker.mode = WorkspacePickerMode::Saved;
+                    picker
+                        .state
+                        .select((!app.workspace_roots.is_empty()).then_some(0));
+                }
+                KeyCode::Down | KeyCode::Char('j') if total_rows > 0 => {
+                    let cur = picker.state.selected().unwrap_or(0);
+                    picker.state.select(Some((cur + 1).min(total_rows - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if total_rows > 0 => {
+                    let cur = picker.state.selected().unwrap_or(0);
+                    picker.state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Backspace | KeyCode::Left => {
+                    if let Some(parent) = current_dir.parent().map(PathBuf::from) {
+                        *entries = list_subdirectories(&parent);
+                        *current_dir = parent;
+                        picker.state.select(Some(0));
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right => {
+                    let sel = picker.state.selected().unwrap_or(0);
+                    if has_parent && sel == 0 {
+                        if let Some(parent) = current_dir.parent().map(PathBuf::from) {
+                            *entries = list_subdirectories(&parent);
+                            *current_dir = parent;
+                            picker.state.select(Some(0));
+                        }
+                    } else {
+                        let entry_idx = sel.saturating_sub(usize::from(has_parent));
+                        if let Some(next_dir) = entries.get(entry_idx).cloned() {
+                            *entries = list_subdirectories(&next_dir);
+                            *current_dir = next_dir;
+                            picker.state.select(Some(0));
+                        }
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    let sel = picker.state.selected().unwrap_or(0);
+                    if has_parent && sel == 0 {
+                        // Pressing space on `..` toggles the current directory itself.
+                        app.toggle_workspace_root(current_dir.clone());
+                    } else {
+                        let entry_idx = sel.saturating_sub(usize::from(has_parent));
+                        if let Some(target) = entries.get(entry_idx).cloned() {
+                            app.toggle_workspace_root(target);
+                        }
+                    }
+                }
+                KeyCode::Char('s') => {
+                    app.toggle_workspace_root(current_dir.clone());
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::ManageWorkspaces(picker.clone());
+        }
+        WorkspacePickerMode::AddPath { input } => {
+            match code {
+                KeyCode::Esc => {
+                    picker.mode = WorkspacePickerMode::Saved;
+                    picker
+                        .state
+                        .select((!app.workspace_roots.is_empty()).then_some(0));
+                }
+                KeyCode::Enter => {
+                    let expanded = expand_tilde(input);
+                    if expanded.is_dir() {
+                        let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+                        if !app.workspace_roots.contains(&canonical) {
+                            app.toggle_workspace_root(canonical);
+                        } else {
+                            app.set_toast("Folder already in project workspaces", false);
+                        }
+                        picker.mode = WorkspacePickerMode::Saved;
+                        picker
+                            .state
+                            .select((!app.workspace_roots.is_empty()).then_some(0));
+                    } else {
+                        app.set_toast(format!("▲ Folder not found: {}", expanded.display()), true);
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    input.push(ch);
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::ManageWorkspaces(picker.clone());
+        }
+    }
+}
+
+fn draw_workspace_picker_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    picker: &mut WorkspacePicker,
+    saved_roots: &[PathBuf],
+) {
+    let popup = centered_fixed_rect(78, 20, area);
+    frame.render_widget(Clear, popup);
+
+    match &picker.mode {
+        WorkspacePickerMode::Saved => {
+            let title = Line::from(vec![Span::styled(
+                format!(" ◆ PROJECT FOLDERS ({}) ", saved_roots.len()),
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            )]);
+            let footer = Line::from(vec![Span::styled(
+                " [b] browse · [a] type path · [d] remove · [Esc] done ",
+                Style::default().fg(SAGE),
+            )]);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BUTTER))
+                .style(Style::default().bg(CANVAS))
+                .title(title)
+                .title_bottom(footer.alignment(Alignment::Right));
+
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(2), Constraint::Min(4)])
+                .split(inner);
+
+            let cfg_hint = compact_home_path(&default_workspaces_config_path());
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled("  Saved in ", Style::default().fg(SAGE)),
+                        Span::styled(cfg_hint, Style::default().fg(MINT)),
+                        Span::styled(
+                            " · pick containers or single repos",
+                            Style::default().fg(SAGE),
+                        ),
+                    ]),
+                    Line::raw(""),
+                ]),
+                chunks[0],
+            );
+
+            let rows: Vec<Row<'_>> = saved_roots
+                .iter()
+                .map(|root| {
+                    Row::new(vec![
+                        Cell::from(" [✓]")
+                            .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
+                        Cell::from(truncate(&compact_home_path(root), 64))
+                            .style(Style::default().fg(BUTTER)),
+                    ])
+                })
+                .collect();
+
+            let table = Table::new(rows, [Constraint::Length(5), Constraint::Min(20)])
+                .row_highlight_style(
+                    Style::default()
+                        .bg(FOREST)
+                        .fg(BUTTER)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▸");
+            frame.render_stateful_widget(table, chunks[1], &mut picker.state);
+        }
+        WorkspacePickerMode::Browse {
+            current_dir,
+            entries,
+        } => {
+            let dir_label = truncate(&compact_home_path(current_dir), 42);
+            let title = Line::from(vec![
+                Span::styled(
+                    " ◆ BROWSE FOLDERS ",
+                    Style::default()
+                        .fg(FOREST)
+                        .bg(BUTTER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {dir_label} "), Style::default().fg(MINT)),
+            ]);
+            let footer = Line::from(vec![Span::styled(
+                " [Space] toggle · [s] select current · [↵/→] open · [←] up · [Esc] back ",
+                Style::default().fg(SAGE),
+            )]);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BUTTER))
+                .style(Style::default().bg(CANVAS))
+                .title(title)
+                .title_bottom(footer.alignment(Alignment::Right));
+
+            let mut rows = Vec::new();
+            if current_dir.parent().is_some() {
+                rows.push(Row::new(vec![
+                    Cell::from("  ↑ ").style(Style::default().fg(SAGE)),
+                    Cell::from("..  (parent folder)").style(Style::default().fg(SAGE)),
+                ]));
+            }
+            for entry in entries {
+                let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.clone());
+                let selected = saved_roots.contains(&canonical);
+                let name = entry
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.display().to_string());
+                let badge = if selected {
+                    Cell::from(" [✓]").style(Style::default().fg(MINT).add_modifier(Modifier::BOLD))
+                } else {
+                    Cell::from(" [ ]").style(Style::default().fg(SAGE))
+                };
+                rows.push(Row::new(vec![
+                    badge,
+                    Cell::from(format!("{}/", truncate(&name, 58))).style(Style::default().fg(
+                        if selected {
+                            BUTTER
+                        } else {
+                            Color::Rgb(210, 224, 218)
+                        },
+                    )),
+                ]));
+            }
+
+            let table = Table::new(rows, [Constraint::Length(5), Constraint::Min(20)])
+                .block(block)
+                .row_highlight_style(
+                    Style::default()
+                        .bg(FOREST)
+                        .fg(BUTTER)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▸");
+            frame.render_stateful_widget(table, popup, &mut picker.state);
+        }
+        WorkspacePickerMode::AddPath { input } => {
+            let title = Line::from(vec![Span::styled(
+                " ◆ ADD PROJECT FOLDER ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            )]);
+            let footer = Line::from(vec![Span::styled(
+                " [Enter] add & save · [Esc] cancel ",
+                Style::default().fg(SAGE),
+            )]);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BUTTER))
+                .style(Style::default().bg(CANVAS))
+                .title(title)
+                .title_bottom(footer.alignment(Alignment::Right));
+
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let lines = vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  Enter a workspace folder or standalone project path (supports ~/):",
+                    Style::default().fg(SAGE),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("  ▸ ", Style::default().fg(MINT)),
+                    Span::styled(
+                        input.as_str(),
+                        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("█", Style::default().fg(BUTTER)),
+                ]),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  Example: ~/Work, ~/Documents/School, or ~/Downloads/my-php-app",
+                    Style::default().fg(SAGE),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        }
+    }
+}
+
+fn compact_home_path(path: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        if let Ok(rel) = path.strip_prefix(&home_path) {
+            if rel.as_os_str().is_empty() {
+                return String::from("~");
+            }
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn parse_remote_uri(raw: &str, project_path: &std::path::Path) -> Result<ResolvedRemote, String> {
+    let trimmed = raw.trim();
+    let (protocol, rest) = if let Some(r) = trimmed.strip_prefix("sftp://") {
+        (RemoteProtocol::Sftp, r)
+    } else if let Some(r) = trimmed.strip_prefix("ftps://") {
+        (RemoteProtocol::Ftps, r)
+    } else if let Some(r) = trimmed.strip_prefix("ftp://") {
+        (RemoteProtocol::Ftp, r)
+    } else {
+        return Err(String::from(
+            "URI must start with sftp://, ftps://, or ftp://",
+        ));
+    };
+
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (username, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.trim().to_string(), hp.trim()),
+        None => (std::env::var("USER").unwrap_or_default(), authority.trim()),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() => {
+            let parsed_port = p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port `{p}`"))?;
+            (h.trim().to_string(), parsed_port)
+        }
+        _ => (host_port.to_string(), protocol.default_port()),
+    };
+
+    if host.is_empty() {
+        return Err(String::from("missing hostname in URI"));
+    }
+
+    let remote_path = if path_part.is_empty() {
+        String::from("/")
+    } else {
+        path_part.trim_end_matches('/').to_string()
+    };
+    let remote_path = if remote_path.is_empty() {
+        String::from("/")
+    } else {
+        remote_path
+    };
+
+    let canonical_local =
+        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    let name = format!("{host}:{remote_path}");
+    let id = format!(
+        "cremlyn:{}:{}:{}:{}",
+        protocol.label(),
+        host,
+        port,
+        canonical_local.display()
+    );
+
+    Ok(ResolvedRemote {
+        target: RemoteTarget {
+            id,
+            name,
+            source: RemoteSource::CremlynConfig,
+            protocol,
+            host,
+            port,
+            username,
+            remote_path,
+            local_path: Some(canonical_local),
+            private_key_path: None,
+            ignore_patterns: Vec::new(),
+            has_saved_password: false,
+            requires_password_prompt: protocol != RemoteProtocol::Sftp,
+        },
+        auth: RemoteAuth::default(),
+    })
+}
+
+fn draw_sync_diff_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    remote: &ResolvedRemote,
+    report: &SyncDiffReport,
+    state: &mut TableState,
+) {
+    let popup = centered_fixed_rect(86, 23, area);
+    frame.render_widget(Clear, popup);
+
+    let pending_pull = report.pending_pull_count();
+    let pending_push = report.pending_upload_count();
+    let badge = if pending_pull > 0 {
+        Span::styled(
+            format!(" ↓ {pending_pull} ON SERVER · PULL FIRST "),
+            Style::default()
+                .fg(CANVAS)
+                .bg(CORAL)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if pending_push > 0 {
+        Span::styled(
+            format!(" ↑ {pending_push} UNUPLOADED "),
+            Style::default()
+                .fg(CANVAS)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " ✓ IN SYNC ",
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" ◆ SERVER SYNC · {} ", truncate(&remote.target.name, 22)),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        badge,
+    ]);
+
+    let mut actions = Vec::new();
+    if pending_pull > 0 {
+        actions.push(format!("[p] pull ({pending_pull})"));
+    }
+    if pending_push > 0 {
+        actions.push(format!("[u] upload ({pending_push})"));
+    }
+    actions.push(String::from("[r] recheck"));
+    actions.push(String::from("[l] link"));
+    actions.push(String::from("[Esc] close"));
+    let footer = Line::from(vec![Span::styled(
+        format!(" {} ", actions.join(" · ")),
+        Style::default().fg(SAGE),
+    )]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if pending_pull > 0 { CORAL } else { BUTTER }))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(4)])
+        .split(inner);
+
+    let target_uri = format!(
+        "{}://{}@{}:{}{}",
+        report.protocol.label(),
+        remote.target.username,
+        report.host,
+        remote.target.port,
+        report.remote_path
+    );
+    let ignore_note = if remote.target.ignore_patterns.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} ignores", remote.target.ignore_patterns.len())
+    };
+    let summary = vec![
+        Line::from(vec![
+            Span::styled("  REMOTE  ", Style::default().fg(SAGE)),
+            Span::styled(truncate(&target_uri, 46), Style::default().fg(MINT)),
+            Span::styled(
+                format!(
+                    "  ({} · {} srv{ignore_note})",
+                    remote.target.source.label(),
+                    report.remote_file_count
+                ),
+                Style::default().fg(SAGE),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  DIFF    ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!("↓{} srv-mod", report.remote_newer_count),
+                Style::default()
+                    .fg(if report.remote_newer_count > 0 {
+                        CORAL
+                    } else {
+                        SAGE
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(
+                format!("↓{} srv-new", report.remote_new_count),
+                Style::default().fg(if report.remote_new_count > 0 {
+                    MINT
+                } else {
+                    SAGE
+                }),
+            ),
+            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(
+                format!("↑{} loc-new", report.local_new_count),
+                Style::default().fg(if report.local_new_count > 0 {
+                    BUTTER
+                } else {
+                    SAGE
+                }),
+            ),
+            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(
+                format!("↑{} loc-mod", report.local_newer_count),
+                Style::default().fg(if report.local_newer_count > 0 {
+                    AMBER
+                } else {
+                    SAGE
+                }),
+            ),
+            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(
+                format!("{} same", report.unchanged_count),
+                Style::default().fg(SAGE),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+    frame.render_widget(Paragraph::new(summary), chunks[0]);
+
+    if report.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  ✓ Local project and remote server are completely in sync!",
+                    Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                )),
+            ]),
+            chunks[1],
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = report
+        .items
+        .iter()
+        .map(|item| {
+            let (tag, color) = match item.kind {
+                SyncItemKind::RemoteNewer => (" ↓ SRV MOD", CORAL),
+                SyncItemKind::RemoteNew => (" ↓ SRV NEW", MINT),
+                SyncItemKind::LocalNew => (" ↑ LOC NEW", BUTTER),
+                SyncItemKind::LocalNewer => (" ↑ LOC MOD", AMBER),
+            };
+            let size_str = match (item.local_size, item.remote_size) {
+                (Some(l), None) => format_bytes(l),
+                (Some(l), Some(r)) if l == r => format!("{} (diff)", format_bytes(l)),
+                (Some(l), Some(r)) => {
+                    let ls = format_bytes(l);
+                    let rs = format_bytes(r);
+                    if ls == rs {
+                        let delta = (l as i128) - (r as i128);
+                        format!("{ls} ({delta:+} B)")
+                    } else {
+                        format!("{ls} / {rs}")
+                    }
+                }
+                (None, Some(r)) => format_bytes(r),
+                (None, None) => String::from("—"),
+            };
+            Row::new(vec![
+                Cell::from(tag).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(&item.relative_path, 48)).style(Style::default().fg(
+                    if matches!(item.kind, SyncItemKind::RemoteNewer) {
+                        CORAL
+                    } else {
+                        BUTTER
+                    },
+                )),
+                Cell::from(format!("{size_str:>18}")).style(Style::default().fg(SAGE)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from("  CHANGE"),
+        Cell::from("FILE PATH"),
+        Cell::from("       LOCAL / SRV"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(11),
+            Constraint::Min(24),
+            Constraint::Length(20),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, chunks[1], state);
+}
+
+fn draw_confirm_upload_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    remote: &ResolvedRemote,
+    report: &SyncDiffReport,
+) {
+    let popup = centered_fixed_rect(70, 11, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        " ▲ CONFIRM SERVER UPLOAD ",
+        Style::default()
+            .fg(CANVAS)
+            .bg(AMBER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(AMBER))
+        .style(Style::default().bg(CANVAS))
+        .title(title);
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let count = report.pending_upload_count();
+    let warn_line = if report.pending_pull_count() > 0 {
+        Line::from(Span::styled(
+            format!(
+                "▲ {} file(s) changed on server (pull with [p] first; server-newer files are skipped).",
+                report.pending_pull_count()
+            ),
+            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "Only new & locally-modified files are uploaded; remote files are never deleted.",
+            Style::default().fg(SAGE),
+        ))
+    };
+
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("Upload ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!("{count} file(s) ({})", format_bytes(report.upload_bytes)),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" to ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{}://{}{}",
+                    remote.target.protocol.label(),
+                    remote.target.host,
+                    remote.target.remote_path
+                ),
+                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("?", Style::default().fg(SAGE)),
+        ]),
+        warn_line,
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                " Enter / y ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(MINT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Upload Now    ", Style::default().fg(BUTTER)),
+            Span::styled(
+                " n / Esc ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Cancel", Style::default().fg(SAGE)),
+        ]),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn draw_confirm_pull_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    remote: &ResolvedRemote,
+    report: &SyncDiffReport,
+) {
+    let popup = centered_fixed_rect(70, 11, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        " ◆ CONFIRM PULL FROM SERVER ",
+        Style::default()
+            .fg(FOREST)
+            .bg(MINT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(MINT))
+        .style(Style::default().bg(CANVAS))
+        .title(title);
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let count = report.pending_pull_count();
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("Pull ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{count} file(s) ({} · {} new, {} newer)",
+                    format_bytes(report.pull_bytes),
+                    report.remote_new_count,
+                    report.remote_newer_count
+                ),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" from ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{}://{}",
+                    remote.target.protocol.label(),
+                    remote.target.host
+                ),
+                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("?", Style::default().fg(SAGE)),
+        ]),
+        Line::from(Span::styled(
+            "Downloads colleague/server updates to local; local-only files are never deleted.",
+            Style::default().fg(SAGE),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                " Enter / y ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(MINT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Pull to Local    ", Style::default().fg(BUTTER)),
+            Span::styled(
+                " n / Esc ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Cancel", Style::default().fg(SAGE)),
+        ]),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn draw_remote_password_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    remote: &ResolvedRemote,
+    input: &str,
+) {
+    let popup = centered_fixed_rect(64, 10, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        format!(
+            " ◆ REMOTE PASSWORD · {}@{} ",
+            remote.target.username, remote.target.host
+        ),
+        Style::default()
+            .fg(FOREST)
+            .bg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let footer = Line::from(vec![Span::styled(
+        " [Enter] connect · [Esc] cancel (RAM only, never saved) ",
+        Style::default().fg(SAGE),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let masked = "•".repeat(input.chars().count());
+    let lines = vec![
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!(
+                "  Enter {} password for {}:{}:",
+                remote.target.protocol.label().to_uppercase(),
+                remote.target.host,
+                remote.target.port
+            ),
+            Style::default().fg(SAGE),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  ▸ ", Style::default().fg(MINT)),
+            Span::styled(
+                masked,
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("█", Style::default().fg(BUTTER)),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_link_remote_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    project_name: &str,
+    candidates: &[ResolvedRemote],
+    state: &mut TableState,
+    custom_uri: Option<&str>,
+) {
+    let popup = centered_fixed_rect(78, 18, area);
+    frame.render_widget(Clear, popup);
+
+    if let Some(uri) = custom_uri {
+        let title = Line::from(vec![Span::styled(
+            format!(" ◆ CUSTOM REMOTE · {project_name} "),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        )]);
+        let footer = Line::from(vec![Span::styled(
+            " [Enter] link & check · [Esc] back ",
+            Style::default().fg(SAGE),
+        )]);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BUTTER))
+            .style(Style::default().bg(CANVAS))
+            .title(title)
+            .title_bottom(footer.alignment(Alignment::Right));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let lines = vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                "  Enter remote server URI (sftp://, ftps://, or ftp://):",
+                Style::default().fg(SAGE),
+            )),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled("  ▸ ", Style::default().fg(MINT)),
+                Span::styled(
+                    uri,
+                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("█", Style::default().fg(BUTTER)),
+            ]),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "  Examples: sftp://user@host/var/www/html  ·  ftps://user@host:21/public_html",
+                Style::default().fg(SAGE),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
+    let title = Line::from(vec![Span::styled(
+        format!(" ◆ LINK SERVER · {project_name} "),
+        Style::default()
+            .fg(FOREST)
+            .bg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let footer = Line::from(vec![Span::styled(
+        " [Enter] link & check · [c] custom URI · [Esc] cancel ",
+        Style::default().fg(SAGE),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    if candidates.is_empty() {
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  No FileZilla sites or .vscode/sftp.json profiles found yet.",
+                    Style::default().fg(SAGE),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("  Press ", Style::default().fg(SAGE)),
+                    Span::styled(
+                        " c ",
+                        Style::default()
+                            .fg(FOREST)
+                            .bg(BUTTER)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " to enter a custom sftp:// or ftps:// server URI.",
+                        Style::default().fg(BUTTER),
+                    ),
+                ]),
+            ])
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = candidates
+        .iter()
+        .map(|c| {
+            Row::new(vec![
+                Cell::from(format!(" {:<4}", c.target.protocol.label()))
+                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(&c.target.name, 22))
+                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(
+                    &format!(
+                        "{}@{}{}",
+                        c.target.username, c.target.host, c.target.remote_path
+                    ),
+                    30,
+                ))
+                .style(Style::default().fg(SAGE)),
+                Cell::from(c.target.source.label()).style(Style::default().fg(SAGE)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from(" PROTO"),
+        Cell::from("SITE"),
+        Cell::from("TARGET"),
+        Cell::from("SOURCE"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(7),
+            Constraint::Length(22),
+            Constraint::Min(20),
+            Constraint::Length(12),
+        ],
+    )
+    .header(header)
+    .block(block)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, popup, state);
 }
 
 fn draw_chat_history_overlay(
@@ -4636,6 +6650,137 @@ mod tests {
             .collect();
         assert!(hist_rendered.contains("CHAT HISTORY"));
         assert!(hist_rendered.contains("analyze fedora bloat"));
+
+        app.open_workspace_picker();
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let picker_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(picker_rendered.contains("PROJECT FOLDERS"));
+
+        // Verify SyncDiff, ConfirmUpload, and RemotePassword modals render cleanly
+        let demo_remote = ResolvedRemote {
+            target: RemoteTarget {
+                id: String::from("vscode:demo"),
+                name: String::from("Prod PHP"),
+                source: RemoteSource::VsCodeSftp,
+                protocol: RemoteProtocol::Sftp,
+                host: String::from("example.com"),
+                port: 22,
+                username: String::from("deploy"),
+                remote_path: String::from("/var/www/html"),
+                local_path: Some(PathBuf::from("/tmp/demo")),
+                private_key_path: None,
+                ignore_patterns: Vec::new(),
+                has_saved_password: false,
+                requires_password_prompt: false,
+            },
+            auth: RemoteAuth::default(),
+        };
+        let demo_report = SyncDiffReport {
+            target_name: String::from("Prod PHP"),
+            protocol: RemoteProtocol::Sftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/var/www/html"),
+            local_root: PathBuf::from("/tmp/demo"),
+            items: vec![
+                cremlyn_core::SyncItem {
+                    relative_path: String::from("colleague.php"),
+                    kind: SyncItemKind::RemoteNewer,
+                    local_size: Some(900),
+                    remote_size: Some(1_100),
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+                cremlyn_core::SyncItem {
+                    relative_path: String::from("index.php"),
+                    kind: SyncItemKind::LocalNew,
+                    local_size: Some(1_024),
+                    remote_size: None,
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+            ],
+            remote_newer_count: 1,
+            remote_new_count: 0,
+            local_new_count: 1,
+            local_newer_count: 0,
+            unchanged_count: 4,
+            remote_file_count: 5,
+            upload_bytes: 1_024,
+            pull_bytes: 1_100,
+        };
+        let mut sync_state = TableState::default();
+        sync_state.select(Some(0));
+        app.overlay = Overlay::SyncDiff {
+            project_path: PathBuf::from("/tmp/demo"),
+            remote: demo_remote.clone(),
+            report: demo_report.clone(),
+            state: sync_state,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let sync_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sync_rendered.contains("SERVER SYNC"));
+        assert!(sync_rendered.contains("colleague.php"));
+        assert!(sync_rendered.contains("index.php"));
+
+        app.overlay = Overlay::ConfirmPull {
+            project_path: PathBuf::from("/tmp/demo"),
+            remote: demo_remote.clone(),
+            report: demo_report.clone(),
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let pull_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(pull_rendered.contains("CONFIRM PULL FROM SERVER"));
+        assert!(pull_rendered.contains("Pull to Local"));
+
+        app.overlay = Overlay::ConfirmUpload {
+            project_path: PathBuf::from("/tmp/demo"),
+            remote: demo_remote.clone(),
+            report: demo_report,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let up_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(up_rendered.contains("CONFIRM SERVER UPLOAD"));
+        assert!(up_rendered.contains("Upload Now"));
+
+        app.overlay = Overlay::RemotePassword {
+            project_path: PathBuf::from("/tmp/demo"),
+            remote: demo_remote,
+            input: String::from("secret"),
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let pw_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(pw_rendered.contains("REMOTE PASSWORD"));
+        assert!(!pw_rendered.contains("secret"));
         Ok(())
     }
 
@@ -4770,6 +6915,129 @@ mod tests {
                 assert!(rendered.contains("eDP-1"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn project_folder_grouping_skips_headers_and_enter_reopens_cached_sync()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::new(sample_status(), 1);
+        app.workspace_roots = vec![PathBuf::from("/tmp/personal"), PathBuf::from("/tmp/work")];
+        app.projects_loaded = true;
+        app.projects = vec![
+            ProjectInfo {
+                name: String::from("Cremlyn"),
+                path: PathBuf::from("/tmp/personal/Cremlyn"),
+                stacks: vec![String::from("Rust")],
+                git_branch: Some(String::from("main")),
+                git_dirty_count: 1,
+                active_ports: Vec::new(),
+                artifact_dirs: vec![String::from("target")],
+            },
+            ProjectInfo {
+                name: String::from("hwp"),
+                path: PathBuf::from("/tmp/work/hwp"),
+                stacks: vec![String::from("PHP"), String::from("Container")],
+                git_branch: Some(String::from("master")),
+                git_dirty_count: 3,
+                active_ports: Vec::new(),
+                artifact_dirs: Vec::new(),
+            },
+        ];
+        app.right_tab = RightTab::Projects;
+        app.clamp_project_selection();
+
+        // First selectable row skips header 0 and selects row 1 (`Cremlyn`)
+        assert_eq!(
+            app.selected_project().map(|p| p.name),
+            Some(String::from("Cremlyn"))
+        );
+        // Moving down skips the `/tmp/work` header and lands on `hwp`
+        app.move_project_selection(1);
+        assert_eq!(
+            app.selected_project().map(|p| p.name),
+            Some(String::from("hwp"))
+        );
+
+        // Cache a sync report for `hwp`, then press Enter -> opens SyncDiff immediately!
+        let hwp_path = PathBuf::from("/tmp/work/hwp");
+        let cached_remote = ResolvedRemote {
+            target: RemoteTarget {
+                id: String::from("vscode:hwp"),
+                name: String::from("HWP cPanel"),
+                source: RemoteSource::VsCodeSftp,
+                protocol: RemoteProtocol::Ftp,
+                host: String::from("example.com"),
+                port: 21,
+                username: String::from("u"),
+                remote_path: String::from("/"),
+                local_path: Some(hwp_path.clone()),
+                private_key_path: None,
+                ignore_patterns: Vec::new(),
+                has_saved_password: true,
+                requires_password_prompt: false,
+            },
+            auth: RemoteAuth::default(),
+        };
+        let cached_report = SyncDiffReport {
+            target_name: String::from("HWP cPanel"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/"),
+            local_root: hwp_path.clone(),
+            items: Vec::new(),
+            remote_newer_count: 0,
+            remote_new_count: 0,
+            local_new_count: 0,
+            local_newer_count: 0,
+            unchanged_count: 42,
+            remote_file_count: 42,
+            upload_bytes: 0,
+            pull_bytes: 0,
+        };
+        app.project_sync_cache
+            .insert(hwp_path, (cached_remote, cached_report));
+
+        let mut collector = LiveCollector::new(16);
+        let mut gpu_collector = GpuCollector::new();
+        let mut last_tick = Instant::now();
+        handle_key(
+            &mut app,
+            &mut collector,
+            &mut gpu_collector,
+            None,
+            KeyCode::Enter,
+            &mut last_tick,
+        );
+        assert!(matches!(app.overlay, Overlay::SyncDiff { .. }));
+
+        // Closing modal and moving back up to unsynced `Cremlyn` opens InspectProject on Enter
+        app.overlay = Overlay::None;
+        app.move_project_selection(-1);
+        handle_key(
+            &mut app,
+            &mut collector,
+            &mut gpu_collector,
+            None,
+            KeyCode::Enter,
+            &mut last_tick,
+        );
+        assert!(matches!(app.overlay, Overlay::InspectProject(_)));
+
+        // Verify folder headers render cleanly
+        app.overlay = Overlay::None;
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("◇ /tmp/personal"));
+        assert!(rendered.contains("◇ /tmp/work"));
         Ok(())
     }
 }

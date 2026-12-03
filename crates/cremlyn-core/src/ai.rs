@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bloat::{DEFAULT_MIN_BLOAT_MIB, clean_bloat, default_bloat_root, scan_bloat};
-use crate::env::{default_workspace_root, scan_projects};
+use crate::env::{load_workspace_roots, scan_workspaces};
 use crate::error::CremlynError;
 use crate::refresh::{RefreshOptions, execute_refresh, plan_refresh};
 use crate::status::{SystemStatus, inspect_process, terminate_process};
@@ -616,21 +616,22 @@ fn execute_readonly_tool(name: &str, args: &Value) -> Result<(String, String), C
             Ok((summary, body))
         }
         "list_projects" => {
-            let root = default_workspace_root();
-            let scan = scan_projects(&root, &[])?;
+            let roots = load_workspace_roots();
+            let scan = scan_workspaces(&roots, &[]);
             let dirty = scan
                 .projects
                 .iter()
                 .filter(|p| p.git_dirty_count > 0)
                 .count();
             let summary = format!(
-                "{} project(s), {} dirty repo(s)",
+                "{} project(s) across {} folder(s), {} dirty",
                 scan.projects.len(),
+                scan.roots.len(),
                 dirty
             );
             let mut body = format!(
-                "Workspace ({}) — {} projects:\n",
-                scan.root.display(),
+                "Watched workspaces ({}) — {} projects:\n",
+                scan.roots.len(),
                 scan.projects.len()
             );
             for p in scan.projects.iter().take(25) {

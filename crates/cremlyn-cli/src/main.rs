@@ -14,17 +14,20 @@ use clap::{Args, Parser, Subcommand};
 use cremlyn_core::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_MIN_BLOAT_MIB, DEFAULT_RETENTION_DAYS,
     DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, GeminiGateway, HistoryStore,
-    RefreshOptions, build_diagnostic_context, clean_bloat, collect_status_with_top,
-    default_bloat_root, default_db_path, default_systemd_user_dir, default_workspace_root,
-    execute_refresh, install_timer, new_chat_session_id, parse_window_secs, plan_refresh,
-    plan_timer_install, remove_timer, scan_bloat, scan_projects, timer_status,
+    RefreshOptions, RemoteTarget, build_diagnostic_context, clean_bloat, collect_status_with_top,
+    default_bloat_root, default_db_path, default_systemd_user_dir, diff_remote,
+    discover_all_remotes, discover_project_remote, execute_refresh, install_timer,
+    load_workspace_roots, new_chat_session_id, parse_window_secs, plan_refresh, plan_timer_install,
+    pull_remote_changes, remove_timer, scan_bloat, scan_projects, scan_workspaces, timer_status,
+    upload_pending,
 };
 use serde::Serialize;
 
 use ui::{
     Palette, format_bytes, render_ai_preview, render_ai_reply, render_bloat_clean_report,
-    render_bloat_scan, render_history_report, render_refresh_plan, render_refresh_report,
-    render_snapshot_saved, render_status, render_timer_plan, render_timer_status,
+    render_bloat_scan, render_history_report, render_pull_report, render_refresh_plan,
+    render_refresh_report, render_remote_sites, render_snapshot_saved, render_status,
+    render_sync_diff, render_timer_plan, render_timer_status, render_upload_report,
     render_workspace_scan,
 };
 
@@ -56,6 +59,8 @@ enum Command {
     Bloat(BloatArgs),
     /// Inspect personal dev projects (stack, git status, active ports, build artifacts).
     Env(EnvArgs),
+    /// Check unuploaded local files against SFTP/FTP/FTPS servers (VS Code SFTP & FileZilla).
+    Sync(SyncArgs),
     /// Capture a live workstation snapshot into local SQLite history.
     Snapshot(SnapshotArgs),
     /// Show historical trends and recent snapshots from local SQLite history.
@@ -127,6 +132,37 @@ struct BloatArgs {
 struct EnvArgs {
     /// Workspace directory to scan (defaults to ~/Personal.Projects or current directory).
     path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct SyncArgs {
+    #[command(subcommand)]
+    action: Option<SyncAction>,
+
+    /// Local project directory to check (defaults to current working directory).
+    path: Option<PathBuf>,
+
+    /// Select a specific discovered remote by name (e.g. a FileZilla site name).
+    #[arg(long, value_name = "NAME")]
+    remote: Option<String>,
+
+    /// Preview and pull newer/missing files from server -> local (requires confirmation).
+    #[arg(long)]
+    pull: bool,
+
+    /// Preview and upload new/modified local files to the server (requires confirmation).
+    #[arg(long)]
+    upload: bool,
+
+    /// Skip interactive confirmation prompt when used with --pull or --upload.
+    #[arg(short = 'y', long)]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum SyncAction {
+    /// List all discovered VS Code SFTP, FileZilla, and linked Cremlyn remotes.
+    Sites,
 }
 
 #[derive(Debug, Args)]
@@ -230,6 +266,10 @@ fn main() -> Result<()> {
         Some(Command::Env(args)) => {
             reject_dashboard_flags(&cli.status)?;
             run_env(&args, cli.json, palette)
+        }
+        Some(Command::Sync(args)) => {
+            reject_dashboard_flags(&cli.status)?;
+            run_sync(&args, cli.json, palette)
         }
         Some(Command::Snapshot(args)) => {
             reject_dashboard_flags(&cli.status)?;
@@ -444,9 +484,11 @@ fn run_bloat(args: &BloatArgs, json: bool, palette: Palette) -> Result<()> {
 }
 
 fn run_env(args: &EnvArgs, json: bool, palette: Palette) -> Result<()> {
-    let root = args.path.clone().unwrap_or_else(default_workspace_root);
     let status = collect_status_with_top(0);
-    let scan = scan_projects(&root, &status.listening_ports)?;
+    let scan = match &args.path {
+        Some(path) => scan_projects(path, &status.listening_ports)?,
+        None => scan_workspaces(&load_workspace_roots(), &status.listening_ports),
+    };
 
     let mut stdout = io::stdout().lock();
     if json {
@@ -454,6 +496,164 @@ fn run_env(args: &EnvArgs, json: bool, palette: Palette) -> Result<()> {
         writeln!(stdout)?;
     } else {
         render_workspace_scan(&mut stdout, &scan, palette)?;
+    }
+    Ok(())
+}
+
+fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
+    if matches!(args.action, Some(SyncAction::Sites)) {
+        let remotes = discover_all_remotes();
+        let targets: Vec<RemoteTarget> = remotes.into_iter().map(|r| r.target).collect();
+        let mut stdout = io::stdout().lock();
+        if json {
+            serde_json::to_writer_pretty(&mut stdout, &targets)?;
+            writeln!(stdout)?;
+        } else {
+            render_remote_sites(&mut stdout, &targets, palette)?;
+        }
+        return Ok(());
+    }
+
+    let project_dir = args
+        .path
+        .clone()
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let mut resolved = if let Some(ref wanted) = args.remote {
+        let needle = wanted.to_ascii_lowercase();
+        discover_all_remotes()
+            .into_iter()
+            .find(|r| {
+                r.target.name.to_ascii_lowercase().contains(&needle)
+                    || r.target.host.to_ascii_lowercase().contains(&needle)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no discovered remote matching `{wanted}`"))?
+    } else {
+        discover_project_remote(&project_dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no SFTP/FTP remote configured for {} — add .vscode/sftp.json, set LocalDir in FileZilla, pass --remote NAME, or press `s` on the Projects tab in `cremlyn`",
+                project_dir.display()
+            )
+        })?
+    };
+
+    if resolved.target.requires_password_prompt && resolved.auth.password.is_none() {
+        if !io::stdin().is_terminal() {
+            bail!(
+                "remote `{}` requires a password (run interactively or configure SSH key auth)",
+                resolved.target.name
+            );
+        }
+        let mut stderr = io::stderr().lock();
+        write!(
+            stderr,
+            "Password for {}@{} (not saved): ",
+            resolved.target.username, resolved.target.host
+        )?;
+        stderr.flush()?;
+        let mut pass = String::new();
+        io::stdin().read_line(&mut pass)?;
+        resolved.auth.password = Some(pass.trim_end_matches(['\r', '\n']).to_string());
+    }
+
+    if !json {
+        writeln!(
+            io::stderr(),
+            "Comparing {} with {}://{}{}...",
+            project_dir.display(),
+            resolved.target.protocol.label(),
+            resolved.target.host,
+            resolved.target.remote_path
+        )?;
+    }
+
+    let report = diff_remote(&resolved.target, &resolved.auth, &project_dir)?;
+
+    if args.pull {
+        if report.pending_pull_count() == 0 {
+            let mut stdout = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut stdout, &report)?;
+                writeln!(stdout)?;
+            } else {
+                render_sync_diff(&mut stdout, &report, palette)?;
+            }
+            return Ok(());
+        }
+        if json && !args.yes {
+            bail!("non-interactive --json sync --pull requires --yes");
+        }
+        if !json {
+            let mut stdout = io::stdout().lock();
+            render_sync_diff(&mut stdout, &report, palette)?;
+            stdout.flush()?;
+        }
+        if !args.yes
+            && !confirm_prompt(&format!(
+                "Pull {} file(s) ({}) from {}://{}{} -> local? [y/N]: ",
+                report.pending_pull_count(),
+                format_bytes(report.pull_bytes),
+                resolved.target.protocol.label(),
+                resolved.target.host,
+                resolved.target.remote_path,
+            ))?
+        {
+            writeln!(io::stderr(), "Pull cancelled.")?;
+            return Ok(());
+        }
+        let pull_report = pull_remote_changes(&resolved.target, &resolved.auth, &report)?;
+        let mut stdout = io::stdout().lock();
+        if json {
+            serde_json::to_writer_pretty(&mut stdout, &pull_report)?;
+            writeln!(stdout)?;
+        } else {
+            render_pull_report(&mut stdout, &pull_report, palette)?;
+        }
+        return Ok(());
+    }
+
+    if !args.upload || report.pending_upload_count() == 0 {
+        let mut stdout = io::stdout().lock();
+        if json {
+            serde_json::to_writer_pretty(&mut stdout, &report)?;
+            writeln!(stdout)?;
+        } else {
+            render_sync_diff(&mut stdout, &report, palette)?;
+        }
+        return Ok(());
+    }
+
+    if json && !args.yes {
+        bail!("non-interactive --json sync --upload requires --yes");
+    }
+
+    if !json {
+        let mut stdout = io::stdout().lock();
+        render_sync_diff(&mut stdout, &report, palette)?;
+        stdout.flush()?;
+    }
+
+    if !args.yes
+        && !confirm_prompt(&format!(
+            "Upload {} file(s) ({}) to {}://{}{}? [y/N]: ",
+            report.pending_upload_count(),
+            format_bytes(report.upload_bytes),
+            resolved.target.protocol.label(),
+            resolved.target.host,
+            resolved.target.remote_path,
+        ))?
+    {
+        writeln!(io::stderr(), "Upload cancelled.")?;
+        return Ok(());
+    }
+
+    let upload_report = upload_pending(&resolved.target, &resolved.auth, &report)?;
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut stdout, &upload_report)?;
+        writeln!(stdout)?;
+    } else {
+        render_upload_report(&mut stdout, &upload_report, palette)?;
     }
     Ok(())
 }

@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cremlyn_core::{
     AiReply, BloatCleanReport, BloatScan, ContainerInfo, HistoryReport, ListeningPort, MemoryStats,
-    ProcessInfo, RedactionResult, RefreshPlan, RefreshReport, SnapshotRecord, SystemStatus,
-    TimerInstallPlan, TimerStatus, WorkspaceScan,
+    ProcessInfo, PullReport, RedactionResult, RefreshPlan, RefreshReport, RemoteTarget,
+    SnapshotRecord, SyncDiffReport, SyncItemKind, SystemStatus, TimerInstallPlan, TimerStatus,
+    UploadReport, WorkspaceScan,
 };
 
 const PANEL_WIDTH: usize = 78;
@@ -743,12 +744,21 @@ pub fn render_workspace_scan(
     )?;
     write_section_divider(out, palette)?;
 
+    let root_summary = if scan.roots.len() > 1 {
+        format!(
+            "{} (+{} more folders)",
+            scan.root.display(),
+            scan.roots.len() - 1
+        )
+    } else {
+        scan.root.display().to_string()
+    };
     write_row(
         out,
         &format!(
             "{}  {}",
             palette.sage("ROOT"),
-            palette.butter(&truncate(&scan.root.display().to_string(), INNER_WIDTH - 6)),
+            palette.butter(&truncate(&root_summary, INNER_WIDTH - 6)),
         ),
         palette,
     )?;
@@ -818,6 +828,270 @@ pub fn render_workspace_scan(
         "open `cremlyn` and press `2` or `e` for live Projects tab",
         palette,
     )?;
+    Ok(())
+}
+
+/// Render all discovered VS Code SFTP, FileZilla, and Cremlyn remotes for `cremlyn sync sites`.
+pub fn render_remote_sites(
+    out: &mut impl Write,
+    targets: &[RemoteTarget],
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let badge = palette.on_forest("1;38;2;92;201;154", &format!(" {} SITES ", targets.len()));
+    write_hero_banner(out, "REMOTE SERVERS", &badge, palette)?;
+    write_section_divider(out, palette)?;
+
+    if targets.is_empty() {
+        write_row(
+            out,
+            &palette.sage("No .vscode/sftp.json, FileZilla, or linked Cremlyn remotes found"),
+            palette,
+        )?;
+        write_footer_border(
+            out,
+            "open `cremlyn`, press `2` -> `s` on a project to link a server",
+            palette,
+        )?;
+        return Ok(());
+    }
+
+    let header = palette.sage(&format!(
+        "{:<5}  {:<18}  {:<28}  {:<13}",
+        "PROTO", "NAME", "TARGET", "SOURCE"
+    ));
+    write_row(out, &header, palette)?;
+
+    for t in targets {
+        let target_str = format!("{}@{}{}", t.username, t.host, t.remote_path);
+        let row = format!(
+            "{}  {}  {}  {}",
+            palette.mint(&format!("{:<5}", t.protocol.label())),
+            palette.butter_bold(&format!("{:<18}", truncate(&t.name, 18))),
+            palette.butter(&format!("{:<28}", truncate(&target_str, 28))),
+            palette.sage(&format!("{:<13}", truncate(t.source.label(), 13))),
+        );
+        write_row(out, &row, palette)?;
+    }
+
+    write_footer_border(
+        out,
+        "run `cremlyn sync [PATH]` to check unuploaded files",
+        palette,
+    )?;
+    Ok(())
+}
+
+/// Render the SFTP/FTP server diff report for `cremlyn sync`.
+pub fn render_sync_diff(
+    out: &mut impl Write,
+    report: &SyncDiffReport,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let pull_count = report.pending_pull_count();
+    let push_count = report.pending_upload_count();
+    let (badge_text, badge_fg) = if pull_count > 0 {
+        (
+            format!(" ↓ {} ON SERVER · PULL FIRST ", pull_count),
+            "1;38;2;232;116;97",
+        )
+    } else if push_count > 0 {
+        (
+            format!(" ↑ {} UNUPLOADED ", push_count),
+            "1;38;2;242;193;102",
+        )
+    } else {
+        (String::from(" ✓ IN SYNC "), "1;38;2;92;201;154")
+    };
+    write_hero_banner(
+        out,
+        "REMOTE SYNC DIFF",
+        &palette.on_forest(badge_fg, &badge_text),
+        palette,
+    )?;
+    write_section_divider(out, palette)?;
+
+    write_row(
+        out,
+        &format!(
+            "{}  {}://{}{} ({} srv files)",
+            palette.sage("REMOTE"),
+            report.protocol.label(),
+            report.host,
+            truncate(&report.remote_path, INNER_WIDTH - 36),
+            report.remote_file_count,
+        ),
+        palette,
+    )?;
+    write_row(
+        out,
+        &format!(
+            "{}  {}  {}  {}  {}  {}",
+            palette.sage("COUNTS"),
+            palette.coral(&format!("↓{} srv-mod", report.remote_newer_count)),
+            palette.mint(&format!("↓{} srv-new", report.remote_new_count)),
+            palette.butter(&format!("↑{} loc-new", report.local_new_count)),
+            palette.amber(&format!("↑{} loc-mod", report.local_newer_count)),
+            palette.sage(&format!("({} same)", report.unchanged_count)),
+        ),
+        palette,
+    )?;
+
+    if report.items.is_empty() {
+        write_section(out, "STATUS", palette)?;
+        write_row(
+            out,
+            &format!(
+                "{} {}",
+                palette.mint("✓"),
+                palette.mint("Local project and remote server are in sync"),
+            ),
+            palette,
+        )?;
+        write_footer_border(out, "cremlyn sync · SFTP/FTP observatory", palette)?;
+        return Ok(());
+    }
+
+    write_section(out, &format!("CHANGES ({})", report.items.len()), palette)?;
+    for item in report.items.iter().take(25) {
+        let (tag, path_styled) = match item.kind {
+            SyncItemKind::RemoteNewer => (
+                palette.coral("↓ SRV MOD"),
+                palette.coral(&truncate(&item.relative_path, 45)),
+            ),
+            SyncItemKind::RemoteNew => (
+                palette.mint("↓ SRV NEW"),
+                palette.butter(&truncate(&item.relative_path, 45)),
+            ),
+            SyncItemKind::LocalNew => (
+                palette.butter("↑ LOC NEW"),
+                palette.butter(&truncate(&item.relative_path, 45)),
+            ),
+            SyncItemKind::LocalNewer => (
+                palette.amber("↑ LOC MOD"),
+                palette.butter(&truncate(&item.relative_path, 45)),
+            ),
+        };
+        let size = item
+            .local_size
+            .or(item.remote_size)
+            .map(format_bytes)
+            .unwrap_or_else(|| String::from("—"));
+        write_row(
+            out,
+            &format!("{tag}  {path_styled:<45}  {size:>10}"),
+            palette,
+        )?;
+    }
+    if report.items.len() > 25 {
+        write_row(
+            out,
+            &palette.sage(&format!("... and {} more files", report.items.len() - 25)),
+            palette,
+        )?;
+    }
+
+    let footer = if pull_count > 0 {
+        format!(
+            "run `cremlyn sync --pull` first ({} files, {}) so colleague edits stay safe",
+            pull_count,
+            format_bytes(report.pull_bytes)
+        )
+    } else if push_count > 0 {
+        format!(
+            "run `cremlyn sync --upload` to upload {} ({} files)",
+            format_bytes(report.upload_bytes),
+            push_count
+        )
+    } else {
+        String::from("cremlyn sync · SFTP/FTP observatory")
+    };
+    write_footer_border(out, &footer, palette)?;
+    Ok(())
+}
+
+/// Render completion card after `cremlyn sync --pull`.
+pub fn render_pull_report(
+    out: &mut impl Write,
+    report: &PullReport,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let badge = palette.on_forest(
+        "1;38;2;92;201;154",
+        &format!(" ✓ {} PULLED ", report.pulled_files),
+    );
+    write_hero_banner(out, "REMOTE PULL COMPLETE", &badge, palette)?;
+    write_section_divider(out, palette)?;
+
+    write_row(
+        out,
+        &format!(
+            "{} Pulled {} file(s) ({}, {} local dirs created)",
+            palette.mint("✓"),
+            palette.butter_bold(&report.pulled_files.to_string()),
+            palette.butter_bold(&format_bytes(report.pulled_bytes)),
+            report.created_dirs,
+        ),
+        palette,
+    )?;
+
+    for err in &report.errors {
+        write_row(
+            out,
+            &format!(
+                "{} {}",
+                palette.amber("▲"),
+                palette.amber(&truncate(err, INNER_WIDTH - 3)),
+            ),
+            palette,
+        )?;
+    }
+
+    write_footer_border(out, "cremlyn sync --pull · remote -> local", palette)?;
+    Ok(())
+}
+
+/// Render completion card after `cremlyn sync --upload`.
+pub fn render_upload_report(
+    out: &mut impl Write,
+    report: &UploadReport,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let badge = palette.on_forest(
+        "1;38;2;92;201;154",
+        &format!(" ✓ {} UPLOADED ", report.uploaded_files),
+    );
+    write_hero_banner(out, "REMOTE UPLOAD COMPLETE", &badge, palette)?;
+    write_section_divider(out, palette)?;
+
+    write_row(
+        out,
+        &format!(
+            "{} Uploaded {} file(s) ({}, {} dirs created)",
+            palette.mint("✓"),
+            palette.butter_bold(&report.uploaded_files.to_string()),
+            palette.butter_bold(&format_bytes(report.uploaded_bytes)),
+            report.created_dirs,
+        ),
+        palette,
+    )?;
+
+    for err in &report.errors {
+        write_row(
+            out,
+            &format!(
+                "{} {}",
+                palette.amber("▲"),
+                palette.amber(&truncate(err, INNER_WIDTH - 3)),
+            ),
+            palette,
+        )?;
+    }
+
+    write_footer_border(out, "cremlyn sync · SFTP/FTP uploader", palette)?;
     Ok(())
 }
 

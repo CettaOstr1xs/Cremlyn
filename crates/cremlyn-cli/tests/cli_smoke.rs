@@ -15,6 +15,7 @@ fn help_flag_lists_status_and_refresh() -> Result<(), Box<dyn std::error::Error>
     assert!(stdout.contains("refresh"));
     assert!(stdout.contains("bloat"));
     assert!(stdout.contains("env"));
+    assert!(stdout.contains("sync"));
     assert!(stdout.contains("snapshot"));
     assert!(stdout.contains("history"));
     assert!(stdout.contains("timer"));
@@ -258,5 +259,18 @@ fn env_scans_temp_workspace_json_and_human() -> Result<(), Box<dyn std::error::E
     assert!(!text.contains('\x1b'));
 
     std::fs::remove_dir_all(&temp)?;
+    Ok(())
+}
+
+#[test]
+fn sync_sites_outputs_valid_json_without_passwords() -> Result<(), Box<dyn std::error::Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["sync", "sites", "--json"])
+        .output()?;
+    assert!(out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert!(val.is_array());
+    let raw = String::from_utf8(out.stdout)?;
+    assert!(!raw.contains("\"password\""));
     Ok(())
 }

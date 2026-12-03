@@ -17,6 +17,10 @@ pub enum CremlynError {
     #[error("ai gateway error: {0}")]
     Ai(String),
 
+    /// Remote SFTP / FTP connection, authentication, or transfer error.
+    #[error("remote sync error: {0}")]
+    Remote(String),
+
     /// System inspection or host metadata query failed.
     #[error("system query failed: {0}")]
     System(String),

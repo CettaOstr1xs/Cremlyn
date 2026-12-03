@@ -6,6 +6,7 @@ pub mod env;
 pub mod error;
 pub mod gpu;
 pub mod refresh;
+pub mod remote;
 pub mod status;
 pub mod store;
 pub mod timer;
@@ -19,11 +20,22 @@ pub use bloat::{
     BloatCleanReport, BloatEntry, BloatKind, BloatScan, DEFAULT_MIN_BLOAT_MIB, clean_bloat,
     default_bloat_root, scan_bloat,
 };
-pub use env::{ProjectInfo, WorkspaceScan, default_workspace_root, scan_projects};
+pub use env::{
+    ProjectInfo, WorkspaceScan, default_workspace_root, default_workspaces_config_path,
+    expand_tilde, list_subdirectories, load_workspace_roots, save_workspace_roots, scan_projects,
+    scan_workspaces,
+};
 pub use error::CremlynError;
 pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
 pub use refresh::{
     PlannedAction, RefreshOptions, RefreshPlan, RefreshReport, execute_refresh, plan_refresh,
+};
+pub use remote::{
+    PullReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote,
+    SyncDiffReport, SyncItem, SyncItemKind, UploadReport, default_filezilla_sitemanager_path,
+    default_remotes_config_path, diff_remote, discover_all_remotes, discover_project_remote,
+    load_filezilla_remotes, parse_filezilla_sitemanager, parse_vscode_sftp_json,
+    pull_remote_changes, save_remote_link, upload_pending,
 };
 pub use status::{
     BatteryStats, ContainerInfo, CpuPowerInfo, DEFAULT_TOP_PROCESSES, DiskIoRate, DiskStats,

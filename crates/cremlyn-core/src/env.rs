@@ -1,6 +1,7 @@
 //! Personal development workspace scanner (`cremlyn env` & TUI Projects tab).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,18 +31,212 @@ pub struct ProjectInfo {
     pub artifact_dirs: Vec<String>,
 }
 
-/// Read-only workspace scan result produced by [`scan_projects`].
+/// Read-only workspace scan result produced by [`scan_projects`] or [`scan_workspaces`].
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceScan {
-    /// Canonical root directory that was scanned.
+    /// Primary canonical root directory that was scanned.
     pub root: PathBuf,
-    /// Immediate project subdirectories sorted by active ports, git dirtiness, then name.
+    /// All canonical workspace roots included in this scan.
+    pub roots: Vec<PathBuf>,
+    /// Detected projects sorted by active ports, git dirtiness, then name.
     pub projects: Vec<ProjectInfo>,
 }
 
 /// Resolve the default workspace root (`~/Personal.Projects`, `~/Projects`, or current directory).
 pub fn default_workspace_root() -> PathBuf {
     default_bloat_root()
+}
+
+/// Resolve the XDG config path storing user-selected workspace folders (`~/.config/cremlyn/workspaces.txt`).
+pub fn default_workspaces_config_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("cremlyn").join("workspaces.txt");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("cremlyn")
+            .join("workspaces.txt");
+    }
+    PathBuf::from("workspaces.txt")
+}
+
+/// Expand a leading `~` or `~/` using `$HOME`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(home) = env::var_os("HOME") {
+        if trimmed == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Load persisted workspace roots from `~/.config/cremlyn/workspaces.txt`, falling back to
+/// [`default_workspace_root`] when none are configured yet.
+pub fn load_workspace_roots() -> Vec<PathBuf> {
+    load_workspace_roots_from(&default_workspaces_config_path())
+}
+
+/// Load persisted workspace roots from an explicit config file path.
+pub fn load_workspace_roots_from(config_path: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(content) = fs::read_to_string(config_path) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let expanded = expand_tilde(trimmed);
+            let canonical = fs::canonicalize(&expanded).unwrap_or(expanded);
+            if canonical.is_dir() && seen.insert(canonical.clone()) {
+                roots.push(canonical);
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        let fallback = default_workspace_root();
+        let canonical = fs::canonicalize(&fallback).unwrap_or(fallback);
+        roots.push(canonical);
+    }
+    roots
+}
+
+/// Persist user-selected workspace roots to `~/.config/cremlyn/workspaces.txt`.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Io`] if the config directory or file cannot be written.
+pub fn save_workspace_roots(roots: &[PathBuf]) -> Result<(), CremlynError> {
+    save_workspace_roots_to(&default_workspaces_config_path(), roots)
+}
+
+/// Persist workspace roots to an explicit config file path.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Io`] if the parent directory or file cannot be written.
+pub fn save_workspace_roots_to(config_path: &Path, roots: &[PathBuf]) -> Result<(), CremlynError> {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = String::from("# Cremlyn watched project folders (one path per line)\n");
+    for root in roots {
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if seen.insert(canonical.clone()) {
+            out.push_str(&canonical.display().to_string());
+            out.push('\n');
+        }
+    }
+    fs::write(config_path, out)?;
+    Ok(())
+}
+
+/// List immediate non-hidden subdirectories of `dir`, sorted alphabetically (for folder browsing).
+pub fn list_subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        dirs.push(entry.path());
+    }
+    dirs.sort_by(|a, b| {
+        a.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(
+                &b.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            )
+    });
+    dirs
+}
+
+/// Scan multiple user-selected workspace roots (supporting both container directories and
+/// standalone project folders) and return a deduplicated, sorted [`WorkspaceScan`].
+pub fn scan_workspaces(roots: &[PathBuf], listening_ports: &[ListeningPort]) -> WorkspaceScan {
+    let port_cwds = collect_port_cwds(listening_ports);
+    let mut canonical_roots = Vec::new();
+    let mut seen_roots = HashSet::new();
+    let mut seen_projects = HashSet::new();
+    let mut projects = Vec::new();
+
+    for root in roots {
+        let Ok(canonical_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        if !canonical_root.is_dir() || !seen_roots.insert(canonical_root.clone()) {
+            continue;
+        }
+        canonical_roots.push(canonical_root.clone());
+
+        // If the selected folder itself is a standalone project (has .git or stack markers),
+        // include it directly instead of treating its internal src/ folders as separate projects.
+        if is_standalone_project(&canonical_root) {
+            if seen_projects.insert(canonical_root.clone()) {
+                projects.push(inspect_project_dir(&canonical_root, &port_cwds));
+            }
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(&canonical_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if seen_projects.insert(path.clone()) {
+                projects.push(inspect_project_dir(&path, &port_cwds));
+            }
+        }
+    }
+
+    sort_projects(&mut projects);
+
+    let primary_root = canonical_roots
+        .first()
+        .cloned()
+        .unwrap_or_else(default_workspace_root);
+    WorkspaceScan {
+        root: primary_root,
+        roots: canonical_roots,
+        projects,
+    }
 }
 
 /// Scan immediate subdirectories of `root` for local dev projects, git status, active ports, and
@@ -68,38 +263,62 @@ pub fn scan_projects(
     let port_cwds = collect_port_cwds(listening_ports);
     let mut projects = Vec::new();
 
-    for entry in fs::read_dir(&canonical_root)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() || !file_type.is_dir() {
-            continue;
+    if is_standalone_project(&canonical_root) {
+        projects.push(inspect_project_dir(&canonical_root, &port_cwds));
+    } else {
+        for entry in fs::read_dir(&canonical_root)? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            projects.push(inspect_project_dir(&entry.path(), &port_cwds));
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-
-        let path = entry.path();
-        let stacks = detect_stacks(&path);
-        let (git_branch, git_dirty_count) = detect_git_status(&path);
-        let artifact_dirs = detect_artifact_dirs(&path);
-        let active_ports = match_active_ports(&path, &port_cwds);
-
-        projects.push(ProjectInfo {
-            name,
-            path,
-            stacks,
-            git_branch,
-            git_dirty_count,
-            active_ports,
-            artifact_dirs,
-        });
     }
 
+    sort_projects(&mut projects);
+
+    Ok(WorkspaceScan {
+        root: canonical_root.clone(),
+        roots: vec![canonical_root],
+        projects,
+    })
+}
+
+fn is_standalone_project(dir: &Path) -> bool {
+    dir.join(".git").exists() || !detect_stacks(dir).is_empty()
+}
+
+fn inspect_project_dir(path: &Path, port_cwds: &[(PathBuf, u16)]) -> ProjectInfo {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let stacks = detect_stacks(path);
+    let (git_branch, git_dirty_count) = detect_git_status(path);
+    let artifact_dirs = detect_artifact_dirs(path);
+    let active_ports = match_active_ports(path, port_cwds);
+
+    ProjectInfo {
+        name,
+        path: path.to_path_buf(),
+        stacks,
+        git_branch,
+        git_dirty_count,
+        active_ports,
+        artifact_dirs,
+    }
+}
+
+fn sort_projects(projects: &mut [ProjectInfo]) {
     projects.sort_by(|a, b| {
         a.active_ports
             .is_empty()
@@ -107,11 +326,6 @@ pub fn scan_projects(
             .then_with(|| (b.git_dirty_count > 0).cmp(&(a.git_dirty_count > 0)))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-
-    Ok(WorkspaceScan {
-        root: canonical_root,
-        projects,
-    })
 }
 
 fn collect_port_cwds(listening_ports: &[ListeningPort]) -> Vec<(PathBuf, u16)> {
@@ -170,8 +384,20 @@ fn detect_stacks(dir: &Path) -> Vec<String> {
     {
         stacks.push(String::from("Java"));
     }
+    if dir.join("composer.json").is_file()
+        || dir.join("index.php").is_file()
+        || dir.join("artisan").is_file()
+    {
+        stacks.push(String::from("PHP"));
+    }
+    if dir.join("Gemfile").is_file() {
+        stacks.push(String::from("Ruby"));
+    }
     if dir.join("CMakeLists.txt").is_file() {
         stacks.push(String::from("C/C++"));
+    }
+    if stacks.is_empty() && dir.join("index.html").is_file() {
+        stacks.push(String::from("Web"));
     }
     if dir.join("Containerfile").is_file()
         || dir.join("Dockerfile").is_file()
@@ -322,6 +548,42 @@ mod tests {
         assert_eq!(node_info.artifact_dirs, vec!["node_modules"]);
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn saves_loads_and_scans_multiple_workspace_roots_including_standalone_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = make_temp_root("multi")?;
+        let container = base.join("container");
+        let standalone = base.join("php-site");
+        let cfg = base.join("workspaces.txt");
+
+        fs::create_dir_all(container.join("api"))?;
+        fs::write(container.join("api/go.mod"), "module demo\n")?;
+
+        fs::create_dir_all(&standalone)?;
+        fs::write(standalone.join("index.php"), "<?php echo 'hi';")?;
+
+        save_workspace_roots_to(&cfg, &[container.clone(), standalone.clone()])?;
+        let loaded = load_workspace_roots_from(&cfg);
+        assert_eq!(loaded.len(), 2);
+
+        let scan = scan_workspaces(&loaded, &[]);
+        assert_eq!(scan.roots.len(), 2);
+        assert_eq!(scan.projects.len(), 2);
+        assert!(
+            scan.projects
+                .iter()
+                .any(|p| p.name == "api" && p.stacks == vec!["Go"])
+        );
+        assert!(
+            scan.projects
+                .iter()
+                .any(|p| p.name == "php-site" && p.stacks == vec!["PHP"])
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
