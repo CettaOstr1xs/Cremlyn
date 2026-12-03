@@ -6,9 +6,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cremlyn_core::{
-    BloatCleanReport, BloatScan, ContainerInfo, HistoryReport, ListeningPort, MemoryStats,
-    ProcessInfo, RefreshPlan, RefreshReport, SnapshotRecord, SystemStatus, TimerInstallPlan,
-    TimerStatus,
+    AiReply, BloatCleanReport, BloatScan, ContainerInfo, HistoryReport, ListeningPort, MemoryStats,
+    ProcessInfo, RedactionResult, RefreshPlan, RefreshReport, SnapshotRecord, SystemStatus,
+    TimerInstallPlan, TimerStatus, WorkspaceScan,
 };
 
 const PANEL_WIDTH: usize = 78;
@@ -713,6 +713,114 @@ pub fn render_bloat_clean_report(
     Ok(())
 }
 
+/// Render the personal development workspace summary card for `cremlyn env`.
+pub fn render_workspace_scan(
+    out: &mut impl Write,
+    scan: &WorkspaceScan,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let dirty_count = scan
+        .projects
+        .iter()
+        .filter(|p| p.git_dirty_count > 0)
+        .count();
+    let badge_text = if dirty_count > 0 {
+        format!(" {} PROJECTS · {} DIRTY ", scan.projects.len(), dirty_count)
+    } else {
+        format!(" {} PROJECTS ", scan.projects.len())
+    };
+    let badge_fg = if dirty_count > 0 {
+        "1;38;2;242;193;102"
+    } else {
+        "1;38;2;92;201;154"
+    };
+    write_hero_banner(
+        out,
+        "DEV WORKSPACE",
+        &palette.on_forest(badge_fg, &badge_text),
+        palette,
+    )?;
+    write_section_divider(out, palette)?;
+
+    write_row(
+        out,
+        &format!(
+            "{}  {}",
+            palette.sage("ROOT"),
+            palette.butter(&truncate(&scan.root.display().to_string(), INNER_WIDTH - 6)),
+        ),
+        palette,
+    )?;
+
+    if scan.projects.is_empty() {
+        write_section(out, "PROJECTS", palette)?;
+        write_row(
+            out,
+            &palette.sage("No project directories found in this workspace"),
+            palette,
+        )?;
+        write_footer_border(out, "cremlyn env [PATH] · press `2` in TUI", palette)?;
+        return Ok(());
+    }
+
+    write_section(out, &format!("PROJECTS ({})", scan.projects.len()), palette)?;
+    let header = palette.sage(&format!(
+        "{:<20}  {:<12}  {:<14}  {:<8}  {:<12}",
+        "PROJECT", "STACK", "GIT", "PORTS", "ARTIFACTS"
+    ));
+    write_row(out, &header, palette)?;
+
+    for project in &scan.projects {
+        let stack = if project.stacks.is_empty() {
+            String::from("—")
+        } else {
+            truncate(&project.stacks.join("/"), 12)
+        };
+        let git = match &project.git_branch {
+            Some(branch) if project.git_dirty_count > 0 => palette.amber(&format!(
+                "{:<14}",
+                format!("{} *{}", truncate(branch, 10), project.git_dirty_count)
+            )),
+            Some(branch) => palette.mint(&format!("{:<14}", format!("{} ✓", truncate(branch, 12)))),
+            None => palette.sage(&format!("{:<14}", "—")),
+        };
+        let ports = if project.active_ports.is_empty() {
+            palette.sage(&format!("{:<8}", "—"))
+        } else {
+            let text = project
+                .active_ports
+                .iter()
+                .take(2)
+                .map(|p| format!(":{p}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            palette.butter_bold(&format!("{:<8}", truncate(&text, 8)))
+        };
+        let artifacts = if project.artifact_dirs.is_empty() {
+            String::from("clean")
+        } else {
+            truncate(&project.artifact_dirs.join(","), 12)
+        };
+        let row = format!(
+            "{}  {}  {}  {}  {}",
+            palette.butter_bold(&format!("{:<20}", truncate(&project.name, 20))),
+            palette.mint(&format!("{:<12}", stack)),
+            git,
+            ports,
+            palette.sage(&format!("{:<12}", artifacts)),
+        );
+        write_row(out, &row, palette)?;
+    }
+
+    write_footer_border(
+        out,
+        "open `cremlyn` and press `2` or `e` for live Projects tab",
+        palette,
+    )?;
+    Ok(())
+}
+
 /// Render confirmation card after `cremlyn snapshot` persists a row to SQLite.
 pub fn render_snapshot_saved(
     out: &mut impl Write,
@@ -1054,6 +1162,109 @@ pub fn render_timer_status(
 
     write_footer_border(out, "cremlyn timer install · status · remove", palette)?;
     Ok(())
+}
+
+/// Render the redacted diagnostic payload preview for `cremlyn ask --preview`.
+pub fn render_ai_preview(
+    out: &mut impl Write,
+    bundle: &RedactionResult,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let badge = palette.on_forest(
+        "1;38;2;92;201;154",
+        &format!(" {} REDACTIONS · OFFLINE ", bundle.redactions),
+    );
+    write_hero_banner(out, "AI DIAGNOSTIC PREVIEW", &badge, palette)?;
+    write_section_divider(out, palette)?;
+
+    for line in bundle.text.lines() {
+        for wrapped in wrap_plain(line, INNER_WIDTH) {
+            write_row(out, &palette.butter(&wrapped), palette)?;
+        }
+    }
+
+    write_footer_border(
+        out,
+        "not sent · run `cremlyn ask \"...\"` or press `a` in TUI",
+        palette,
+    )?;
+    Ok(())
+}
+
+/// Render a one-shot Gemini AI reply card for `cremlyn ask`.
+pub fn render_ai_reply(out: &mut impl Write, reply: &AiReply, palette: Palette) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let badge = palette.on_forest(
+        "1;38;2;92;201;154",
+        &format!(" {} · {} REDACTED ", reply.model, reply.redactions_applied),
+    );
+    write_hero_banner(out, "CREMLYN AI", &badge, palette)?;
+    write_section_divider(out, palette)?;
+
+    if !reply.tools_used.is_empty() {
+        for tool in &reply.tools_used {
+            let line = format!(
+                "{} {}",
+                palette.mint("⚙"),
+                palette.sage(&truncate(
+                    &format!("{} · {}", tool.tool, tool.summary),
+                    INNER_WIDTH - 3
+                )),
+            );
+            write_row(out, &line, palette)?;
+        }
+        write_section_divider(out, palette)?;
+    }
+
+    for line in reply.text.lines() {
+        if line.trim().is_empty() {
+            write_row(out, "", palette)?;
+        } else {
+            for wrapped in wrap_plain(line, INNER_WIDTH) {
+                write_row(out, &palette.butter(&wrapped), palette)?;
+            }
+        }
+    }
+
+    write_footer_border(
+        out,
+        "suggestions only — never auto-executed · press `a` in TUI",
+        palette,
+    )?;
+    Ok(())
+}
+
+fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.chars().count() <= max_width {
+        return vec![text.to_string()];
+    }
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            if word_len <= max_width {
+                current.push_str(word);
+            } else {
+                rows.push(truncate(word, max_width));
+            }
+        } else if current.chars().count() + 1 + word_len <= max_width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            rows.push(std::mem::take(&mut current));
+            if word_len <= max_width {
+                current.push_str(word);
+            } else {
+                rows.push(truncate(word, max_width));
+            }
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
 }
 
 fn style_signed_delta(delta: i128, higher_is_better: bool, palette: Palette) -> String {
@@ -1546,6 +1757,8 @@ mod tests {
             cpu_usage_percent: 12.5,
             per_core_usage: vec![12.0, 8.0, 20.0, 15.0, 10.0, 11.0, 14.0, 10.0],
             cpu_temp_celsius: Some(62.0),
+            cpu_power: Default::default(),
+            thermal_sensors: Vec::new(),
             memory: MemoryStats {
                 total_bytes: 8 * 1024 * 1024 * 1024,
                 used_bytes: 4 * 1024 * 1024 * 1024,
@@ -1554,15 +1767,23 @@ mod tests {
                 swap_total_bytes: 8 * 1024 * 1024 * 1024,
                 swap_used_bytes: 1024 * 1024 * 1024,
             },
+            zram: None,
+            memory_pressure: None,
+            disk_io: None,
             battery: Some(BatteryStats {
                 percent: 100,
                 status: String::from("Full"),
                 power_watts: Some(11.4),
+                health_percent: Some(100),
+                cycle_count: Some(55),
+                time_remaining_mins: None,
             }),
             network: Some(NetworkInfo {
                 interface: String::from("wlp0s20f3"),
                 ipv4: String::from("192.168.1.58"),
             }),
+            net_traffic: None,
+            toolchains: Vec::new(),
             root_disk: Some(DiskStats {
                 mount_point: String::from("/"),
                 total_bytes: 500 * 1024 * 1024 * 1024,

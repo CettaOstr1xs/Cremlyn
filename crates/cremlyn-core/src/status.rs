@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
+use std::time::Instant;
 
 use serde::Serialize;
 use sysinfo::{
@@ -39,12 +40,26 @@ pub struct SystemStatus {
     pub per_core_usage: Vec<f32>,
     /// CPU package temperature in degrees Celsius, if readable from sysfs.
     pub cpu_temp_celsius: Option<f32>,
+    /// CPU frequency, governor, and scheduler task counts.
+    pub cpu_power: CpuPowerInfo,
+    /// Additional meaningful thermal zone readings (CPU, Board, Wi-Fi, NVMe, Skin).
+    pub thermal_sensors: Vec<ThermalReading>,
     /// RAM, Linux page cache, and swap usage in bytes.
     pub memory: MemoryStats,
+    /// Linux ZRAM swap compression statistics from `/sys/block/zram0/mm_stat`, if active.
+    pub zram: Option<ZramStats>,
+    /// Linux PSI memory pressure averages from `/proc/pressure/memory`, if exposed.
+    pub memory_pressure: Option<MemoryPressure>,
+    /// Live primary block-device read/write throughput from `/proc/diskstats`.
+    pub disk_io: Option<DiskIoRate>,
     /// Laptop battery charge and power state, if a battery is present.
     pub battery: Option<BatteryStats>,
     /// Primary active non-loopback IPv4 network interface, if connected.
     pub network: Option<NetworkInfo>,
+    /// Live network interface RX/TX throughput from `/proc/net/dev`.
+    pub net_traffic: Option<NetTrafficRate>,
+    /// Detected developer toolchains installed on this workstation (Rust, Python, Git, etc.).
+    pub toolchains: Vec<ToolchainInfo>,
     /// Root filesystem (`/`) capacity and available space in bytes, if mounted.
     pub root_disk: Option<DiskStats>,
     /// Mounted physical/user filesystems deduplicated by mount point.
@@ -89,6 +104,91 @@ pub struct MemoryStats {
     pub swap_used_bytes: u64,
 }
 
+/// CPU clock speed, governor, and kernel scheduler task summary.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CpuPowerInfo {
+    /// Average current frequency across online cores in MHz.
+    pub cur_freq_mhz: Option<u32>,
+    /// Maximum scaling frequency in MHz.
+    pub max_freq_mhz: Option<u32>,
+    /// Active cpufreq scaling governor (e.g. `powersave`, `performance`).
+    pub governor: Option<String>,
+    /// Currently runnable tasks reported by `/proc/loadavg`.
+    pub running_tasks: u32,
+    /// Total kernel tasks/threads reported by `/proc/loadavg`.
+    pub total_tasks: u32,
+}
+
+/// Named thermal zone temperature reading from `/sys/class/thermal`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThermalReading {
+    /// Friendly short sensor label (e.g. `CPU`, `Board`, `Wi-Fi`, `NVMe`).
+    pub label: String,
+    /// Sensor temperature in degrees Celsius.
+    pub temp_celsius: f32,
+}
+
+/// ZRAM swap compression metrics from `/sys/block/zram0/mm_stat`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ZramStats {
+    /// Uncompressed data size stored in ZRAM (bytes).
+    pub orig_bytes: u64,
+    /// Compressed RAM consumed by ZRAM (bytes).
+    pub compr_bytes: u64,
+    /// Compression ratio (`orig / compr`).
+    pub ratio: f32,
+}
+
+/// Linux Pressure Stall Information (PSI) for memory (`/proc/pressure/memory`).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MemoryPressure {
+    /// Percentage of time at least one task stalled on memory over the last 10s.
+    pub some_avg10: f32,
+    /// Percentage of time at least one task stalled on memory over the last 60s.
+    pub some_avg60: f32,
+    /// Percentage of time all tasks stalled on memory over the last 10s.
+    pub full_avg10: f32,
+}
+
+/// Live disk I/O throughput for the primary physical block device.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskIoRate {
+    /// Block device name (e.g. `nvme0n1`, `sda`).
+    pub device: String,
+    /// Current read throughput in bytes/sec.
+    pub read_bytes_per_sec: u64,
+    /// Current write throughput in bytes/sec.
+    pub write_bytes_per_sec: u64,
+    /// Cumulative bytes read since boot.
+    pub total_read_bytes: u64,
+    /// Cumulative bytes written since boot.
+    pub total_write_bytes: u64,
+}
+
+/// Live network traffic rate for the active network interface.
+#[derive(Debug, Clone, Serialize)]
+pub struct NetTrafficRate {
+    /// Interface name (e.g. `wlan0`, `enp3s0`).
+    pub interface: String,
+    /// Current receive rate in bytes/sec.
+    pub rx_bytes_per_sec: u64,
+    /// Current transmit rate in bytes/sec.
+    pub tx_bytes_per_sec: u64,
+    /// Cumulative received bytes since boot.
+    pub total_rx_bytes: u64,
+    /// Cumulative transmitted bytes since boot.
+    pub total_tx_bytes: u64,
+}
+
+/// Detected local developer toolchain summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolchainInfo {
+    /// Short tool name (e.g. `Rust`, `Python`, `Node`, `Git`, `Podman`).
+    pub name: String,
+    /// Compact version string (e.g. `1.100`, `3.14`, `2.49`).
+    pub version: String,
+}
+
 /// Laptop battery metrics read from `/sys/class/power_supply`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatteryStats {
@@ -98,6 +198,12 @@ pub struct BatteryStats {
     pub status: String,
     /// Live power draw or charge rate in watts, when exposed by firmware.
     pub power_watts: Option<f32>,
+    /// Battery health percentage (`energy_full / energy_full_design * 100`).
+    pub health_percent: Option<u8>,
+    /// Charge cycle count exposed by firmware, if available.
+    pub cycle_count: Option<u32>,
+    /// Estimated minutes remaining (discharge or time-to-full), when live wattage is available.
+    pub time_remaining_mins: Option<u32>,
 }
 
 /// Primary active network interface summary.
@@ -194,6 +300,29 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
     let disks = collect_disks();
     let root_disk = disks.iter().find(|disk| disk.mount_point == "/").cloned();
     let load = System::load_average();
+    let thermal_sensors = collect_thermal_sensors();
+    let cpu_temp_celsius =
+        select_preferred_cpu_temp_from_readings(&thermal_sensors).or_else(collect_cpu_temp_celsius);
+    let network = collect_primary_network();
+    let disk_io =
+        read_primary_disk_totals().map(|(device, total_read_bytes, total_write_bytes)| {
+            DiskIoRate {
+                device,
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                total_read_bytes,
+                total_write_bytes,
+            }
+        });
+    let net_traffic = read_net_totals(network.as_ref().map(|n| n.interface.as_str())).map(
+        |(interface, total_rx_bytes, total_tx_bytes)| NetTrafficRate {
+            interface,
+            rx_bytes_per_sec: 0,
+            tx_bytes_per_sec: 0,
+            total_rx_bytes,
+            total_tx_bytes,
+        },
+    );
 
     SystemStatus {
         hostname: System::host_name().unwrap_or_else(|| String::from("unknown")),
@@ -208,10 +337,17 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
         cpu_count: sys.cpus().len(),
         cpu_usage_percent: sys.global_cpu_usage(),
         per_core_usage: sys.cpus().iter().map(sysinfo::Cpu::cpu_usage).collect(),
-        cpu_temp_celsius: collect_cpu_temp_celsius(),
+        cpu_temp_celsius,
+        cpu_power: collect_cpu_power_info(),
+        thermal_sensors,
         memory: collect_memory_stats_with_fallback(&sys),
+        zram: collect_zram_stats(),
+        memory_pressure: collect_memory_pressure(),
+        disk_io,
         battery: collect_battery(),
-        network: collect_primary_network(),
+        network,
+        net_traffic,
+        toolchains: collect_toolchains(),
         root_disk,
         disks,
         listening_ports: collect_listening_ports(),
@@ -239,6 +375,9 @@ pub struct LiveCollector {
     listening_ports: Vec<ListeningPort>,
     containers: Vec<ContainerInfo>,
     failed_user_units: Vec<String>,
+    toolchains: Vec<ToolchainInfo>,
+    prev_disk: Option<(String, u64, u64, Instant)>,
+    prev_net: Option<(String, u64, u64, Instant)>,
     has_slow_sample: bool,
 }
 
@@ -258,6 +397,10 @@ impl LiveCollector {
             );
         }
 
+        let now = Instant::now();
+        let prev_disk = read_primary_disk_totals().map(|(d, r, w)| (d, r, w, now));
+        let prev_net = read_net_totals(None).map(|(i, rx, tx)| (i, rx, tx, now));
+
         Self {
             sys,
             max_processes,
@@ -269,6 +412,9 @@ impl LiveCollector {
             listening_ports: Vec::new(),
             containers: Vec::new(),
             failed_user_units: Vec::new(),
+            toolchains: Vec::new(),
+            prev_disk,
+            prev_net,
             has_slow_sample: false,
         }
     }
@@ -291,11 +437,67 @@ impl LiveCollector {
         if refresh_slow || !self.has_slow_sample {
             self.disks = collect_disks();
             self.network = collect_primary_network();
-            self.listening_ports = collect_listening_ports();
             self.containers = collect_running_containers();
             self.failed_user_units = query_failed_user_units();
+            if !self.has_slow_sample {
+                self.toolchains = collect_toolchains();
+            }
             self.has_slow_sample = true;
         }
+        // `ss -tlnpH` is fast (~2ms); sample every tick so newly launched dev servers appear immediately.
+        self.listening_ports = collect_listening_ports();
+
+        let now = Instant::now();
+        let disk_io = read_primary_disk_totals().map(|(device, total_r, total_w)| {
+            let (read_bps, write_bps) = match &self.prev_disk {
+                Some((prev_dev, prev_r, prev_w, prev_at)) if prev_dev == &device => {
+                    let secs = now.duration_since(*prev_at).as_secs_f64();
+                    if secs >= 0.05 {
+                        (
+                            (total_r.saturating_sub(*prev_r) as f64 / secs) as u64,
+                            (total_w.saturating_sub(*prev_w) as f64 / secs) as u64,
+                        )
+                    } else {
+                        (0, 0)
+                    }
+                }
+                _ => (0, 0),
+            };
+            self.prev_disk = Some((device.clone(), total_r, total_w, now));
+            DiskIoRate {
+                device,
+                read_bytes_per_sec: read_bps,
+                write_bytes_per_sec: write_bps,
+                total_read_bytes: total_r,
+                total_write_bytes: total_w,
+            }
+        });
+
+        let preferred_iface = self.network.as_ref().map(|n| n.interface.as_str());
+        let net_traffic = read_net_totals(preferred_iface).map(|(iface, total_rx, total_tx)| {
+            let (rx_bps, tx_bps) = match &self.prev_net {
+                Some((prev_if, prev_rx, prev_tx, prev_at)) if prev_if == &iface => {
+                    let secs = now.duration_since(*prev_at).as_secs_f64();
+                    if secs >= 0.05 {
+                        (
+                            (total_rx.saturating_sub(*prev_rx) as f64 / secs) as u64,
+                            (total_tx.saturating_sub(*prev_tx) as f64 / secs) as u64,
+                        )
+                    } else {
+                        (0, 0)
+                    }
+                }
+                _ => (0, 0),
+            };
+            self.prev_net = Some((iface.clone(), total_rx, total_tx, now));
+            NetTrafficRate {
+                interface: iface,
+                rx_bytes_per_sec: rx_bps,
+                tx_bytes_per_sec: tx_bps,
+                total_rx_bytes: total_rx,
+                total_tx_bytes: total_tx,
+            }
+        });
 
         let root_disk = self
             .disks
@@ -303,6 +505,9 @@ impl LiveCollector {
             .find(|disk| disk.mount_point == "/")
             .cloned();
         let load = System::load_average();
+        let thermal_sensors = collect_thermal_sensors();
+        let cpu_temp_celsius = select_preferred_cpu_temp_from_readings(&thermal_sensors)
+            .or_else(collect_cpu_temp_celsius);
 
         SystemStatus {
             hostname: self.hostname.clone(),
@@ -322,10 +527,17 @@ impl LiveCollector {
                 .iter()
                 .map(sysinfo::Cpu::cpu_usage)
                 .collect(),
-            cpu_temp_celsius: collect_cpu_temp_celsius(),
+            cpu_temp_celsius,
+            cpu_power: collect_cpu_power_info(),
+            thermal_sensors,
             memory: collect_memory_stats_with_fallback(&self.sys),
+            zram: collect_zram_stats(),
+            memory_pressure: collect_memory_pressure(),
+            disk_io,
             battery: collect_battery(),
             network: self.network.clone(),
+            net_traffic,
+            toolchains: self.toolchains.clone(),
             root_disk,
             disks: self.disks.clone(),
             listening_ports: self.listening_ports.clone(),
@@ -482,6 +694,334 @@ fn collect_top_processes(sys: &System, limit: usize) -> Vec<ProcessInfo> {
     procs
 }
 
+fn select_preferred_cpu_temp_from_readings(sensors: &[ThermalReading]) -> Option<f32> {
+    sensors
+        .iter()
+        .find(|s| s.label == "CPU")
+        .or_else(|| sensors.first())
+        .map(|s| s.temp_celsius)
+}
+
+fn collect_thermal_sensors() -> Vec<ThermalReading> {
+    let Ok(entries) = fs::read_dir("/sys/class/thermal") else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("thermal_zone")
+        {
+            continue;
+        }
+        let Ok(zone_type) = fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        let Ok(raw_temp) = fs::read_to_string(path.join("temp")) else {
+            continue;
+        };
+        if let Ok(millideg) = raw_temp.trim().parse::<i64>()
+            && (5_000..=130_000).contains(&millideg)
+        {
+            raw.push((zone_type.trim().to_string(), millideg as f32 / 1000.0));
+        }
+    }
+    classify_thermal_sensors(&raw)
+}
+
+fn classify_thermal_sensors(raw: &[(String, f32)]) -> Vec<ThermalReading> {
+    let mut picked: Vec<(u8, ThermalReading)> = Vec::new();
+    let mut seen_labels = HashSet::new();
+
+    for (kind, temp) in raw {
+        let lower = kind.to_ascii_lowercase();
+        let (prio, label) = if lower == "x86_pkg_temp"
+            || lower == "k10temp"
+            || lower == "coretemp"
+            || lower == "cpu_thermal"
+        {
+            (0u8, "CPU")
+        } else if lower == "tcpu" {
+            (1u8, "TCPU")
+        } else if lower.contains("nvme") {
+            (2u8, "NVMe")
+        } else if lower.contains("iwlwifi") || lower.contains("wifi") {
+            (3u8, "Wi-Fi")
+        } else if lower == "acpitz" {
+            (4u8, "Board")
+        } else if lower == "sen1" {
+            (5u8, "Skin1")
+        } else if lower == "sen2" {
+            (6u8, "Skin2")
+        } else {
+            continue;
+        };
+
+        if seen_labels.insert(label) {
+            picked.push((
+                prio,
+                ThermalReading {
+                    label: label.to_string(),
+                    temp_celsius: *temp,
+                },
+            ));
+        }
+    }
+
+    picked.sort_by_key(|(prio, _)| *prio);
+    // Avoid duplicating CPU + TCPU if both exist; keep the top 4 distinct zones.
+    let has_pkg = picked.iter().any(|(_, r)| r.label == "CPU");
+    let mut result: Vec<ThermalReading> = picked
+        .into_iter()
+        .filter(|(_, r)| !(has_pkg && r.label == "TCPU"))
+        .map(|(_, r)| r)
+        .collect();
+    result.truncate(4);
+    result
+}
+
+fn collect_cpu_power_info() -> CpuPowerInfo {
+    let mut cur_sum_khz = 0u64;
+    let mut cur_count = 0u64;
+    let mut max_khz = 0u64;
+
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("cpu") || !s[3..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let cpufreq = entry.path().join("cpufreq");
+            if let Some(cur) = read_sysfs_u64(&cpufreq.join("scaling_cur_freq"))
+                && cur > 0
+            {
+                cur_sum_khz = cur_sum_khz.saturating_add(cur);
+                cur_count += 1;
+            }
+            if let Some(max) = read_sysfs_u64(&cpufreq.join("scaling_max_freq")) {
+                max_khz = max_khz.max(max);
+            }
+        }
+    }
+
+    let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (running_tasks, total_tasks) = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|raw| parse_loadavg_tasks(&raw))
+        .unwrap_or((0, 0));
+
+    CpuPowerInfo {
+        cur_freq_mhz: (cur_count > 0).then_some(((cur_sum_khz / cur_count) / 1000) as u32),
+        max_freq_mhz: (max_khz > 0).then_some((max_khz / 1000) as u32),
+        governor,
+        running_tasks,
+        total_tasks,
+    }
+}
+
+fn parse_loadavg_tasks(raw: &str) -> Option<(u32, u32)> {
+    let tasks = raw.split_whitespace().nth(3)?;
+    let (running, total) = tasks.split_once('/')?;
+    Some((running.parse().ok()?, total.parse().ok()?))
+}
+
+fn collect_zram_stats() -> Option<ZramStats> {
+    let raw = fs::read_to_string("/sys/block/zram0/mm_stat").ok()?;
+    parse_zram_mm_stat(&raw)
+}
+
+fn parse_zram_mm_stat(raw: &str) -> Option<ZramStats> {
+    let mut parts = raw.split_whitespace();
+    let orig_bytes = parts.next()?.parse::<u64>().ok()?;
+    let compr_bytes = parts.next()?.parse::<u64>().ok()?;
+    if orig_bytes == 0 || compr_bytes == 0 {
+        return None;
+    }
+    Some(ZramStats {
+        orig_bytes,
+        compr_bytes,
+        ratio: orig_bytes as f32 / compr_bytes as f32,
+    })
+}
+
+fn collect_memory_pressure() -> Option<MemoryPressure> {
+    let raw = fs::read_to_string("/proc/pressure/memory").ok()?;
+    parse_memory_pressure(&raw)
+}
+
+fn parse_memory_pressure(raw: &str) -> Option<MemoryPressure> {
+    let mut some_avg10 = None;
+    let mut some_avg60 = None;
+    let mut full_avg10 = None;
+
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = parts.next()?;
+        for token in parts {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            let Ok(val) = v.parse::<f32>() else {
+                continue;
+            };
+            match (kind, k) {
+                ("some", "avg10") => some_avg10 = Some(val),
+                ("some", "avg60") => some_avg60 = Some(val),
+                ("full", "avg10") => full_avg10 = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    Some(MemoryPressure {
+        some_avg10: some_avg10?,
+        some_avg60: some_avg60.unwrap_or(0.0),
+        full_avg10: full_avg10.unwrap_or(0.0),
+    })
+}
+
+fn read_primary_disk_totals() -> Option<(String, u64, u64)> {
+    let raw = fs::read_to_string("/proc/diskstats").ok()?;
+    parse_primary_diskstats(&raw)
+}
+
+fn parse_primary_diskstats(raw: &str) -> Option<(String, u64, u64)> {
+    let mut best: Option<(String, u64, u64)> = None;
+
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let dev = cols[2];
+        if !is_primary_block_device(dev) {
+            continue;
+        }
+        let sectors_read = cols[5].parse::<u64>().ok()?;
+        let sectors_written = cols[9].parse::<u64>().ok()?;
+        let read_bytes = sectors_read.saturating_mul(512);
+        let write_bytes = sectors_written.saturating_mul(512);
+        let activity = read_bytes.saturating_add(write_bytes);
+        if best
+            .as_ref()
+            .is_none_or(|(_, r, w)| activity > r.saturating_add(*w))
+        {
+            best = Some((dev.to_string(), read_bytes, write_bytes));
+        }
+    }
+
+    best
+}
+
+fn is_primary_block_device(dev: &str) -> bool {
+    if dev.starts_with("nvme") {
+        // Whole NVMe namespaces look like `nvme0n1` (no `p<N>` partition suffix).
+        return !dev.contains('p');
+    }
+    if (dev.starts_with("sd") || dev.starts_with("vd") || dev.starts_with("hd"))
+        && dev.len() >= 3
+        && !dev.bytes().last().is_some_and(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if dev.starts_with("mmcblk") && !dev.contains('p') {
+        return true;
+    }
+    false
+}
+
+fn read_net_totals(preferred_iface: Option<&str>) -> Option<(String, u64, u64)> {
+    let raw = fs::read_to_string("/proc/net/dev").ok()?;
+    parse_proc_net_dev(&raw, preferred_iface)
+}
+
+fn parse_proc_net_dev(raw: &str, preferred_iface: Option<&str>) -> Option<(String, u64, u64)> {
+    let mut fallback: Option<(String, u64, u64)> = None;
+
+    for line in raw.lines().skip(2) {
+        let Some((iface_raw, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface_raw.trim();
+        if iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let rx_bytes = cols[0].parse::<u64>().ok()?;
+        let tx_bytes = cols[8].parse::<u64>().ok()?;
+
+        if preferred_iface == Some(iface) {
+            return Some((iface.to_string(), rx_bytes, tx_bytes));
+        }
+        let traffic = rx_bytes.saturating_add(tx_bytes);
+        if fallback
+            .as_ref()
+            .is_none_or(|(_, r, t)| traffic > r.saturating_add(*t))
+        {
+            fallback = Some((iface.to_string(), rx_bytes, tx_bytes));
+        }
+    }
+
+    fallback
+}
+
+fn collect_toolchains() -> Vec<ToolchainInfo> {
+    let candidates: &[(&str, &str, &[&str])] = &[
+        ("Rust", "rustc", &["--version"]),
+        ("Python", "python3", &["--version"]),
+        ("Node", "node", &["--version"]),
+        ("Go", "go", &["version"]),
+        ("Git", "git", &["--version"]),
+        ("Podman", "podman", &["--version"]),
+    ];
+
+    let mut found = Vec::new();
+    for &(label, bin, args) in candidates {
+        let Ok(out) = Command::new(bin).args(args).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(ver) = extract_compact_version(&text) {
+            found.push(ToolchainInfo {
+                name: label.to_string(),
+                version: ver,
+            });
+        }
+    }
+    found
+}
+
+fn extract_compact_version(raw: &str) -> Option<String> {
+    let line = raw.lines().next()?.trim();
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_start_matches(['v', 'g', 'o']);
+        let parts: Vec<&str> = cleaned.split('.').collect();
+        if parts.len() >= 2
+            && !parts[0].is_empty()
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && !parts[1].is_empty()
+            && parts[1].bytes().take_while(|b| b.is_ascii_digit()).count() > 0
+        {
+            let minor: String = parts[1].chars().take_while(char::is_ascii_digit).collect();
+            return Some(format!("{}.{minor}", parts[0]));
+        }
+    }
+    None
+}
+
 fn collect_cpu_temp_celsius() -> Option<f32> {
     let entries = fs::read_dir("/sys/class/thermal").ok()?;
     let mut readings = Vec::new();
@@ -554,20 +1094,58 @@ fn collect_battery() -> Option<BatteryStats> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("Unknown"));
 
-    let power_watts = read_sysfs_u64(&bat_dir.join("power_now"))
+    let power_uw = read_sysfs_u64(&bat_dir.join("power_now"))
         .filter(|&uw| uw > 0)
-        .map(|uw| uw as f32 / 1_000_000.0)
         .or_else(|| {
             let current = read_sysfs_u64(&bat_dir.join("current_now"))?;
             let voltage = read_sysfs_u64(&bat_dir.join("voltage_now"))?;
-            let watts = (current as f64 * voltage as f64) / 1_000_000_000_000.0;
-            (watts > 0.05).then_some(watts as f32)
+            let uw = (u128::from(current) * u128::from(voltage)) / 1_000_000;
+            u64::try_from(uw).ok().filter(|&v| v > 50_000)
         });
+    let power_watts = power_uw.map(|uw| uw as f32 / 1_000_000.0);
+
+    let energy_now = read_sysfs_u64(&bat_dir.join("energy_now"));
+    let energy_full = read_sysfs_u64(&bat_dir.join("energy_full"));
+    let energy_design = read_sysfs_u64(&bat_dir.join("energy_full_design"));
+
+    let health_percent = match (energy_full, energy_design) {
+        (Some(full), Some(design)) if design > 0 => {
+            Some(((full.saturating_mul(100)) / design).min(100) as u8)
+        }
+        _ => match (
+            read_sysfs_u64(&bat_dir.join("charge_full")),
+            read_sysfs_u64(&bat_dir.join("charge_full_design")),
+        ) {
+            (Some(full), Some(design)) if design > 0 => {
+                Some(((full.saturating_mul(100)) / design).min(100) as u8)
+            }
+            _ => None,
+        },
+    };
+
+    let cycle_count = read_sysfs_u64(&bat_dir.join("cycle_count"))
+        .and_then(|c| u32::try_from(c).ok())
+        .filter(|&c| c > 0);
+
+    let time_remaining_mins = match (power_uw, energy_now, energy_full, status.as_str()) {
+        (Some(uw), Some(now), _, "Discharging") if uw > 100_000 => {
+            let mins = ((now as f64 / uw as f64) * 60.0).round() as u32;
+            (mins > 0 && mins < 48 * 60).then_some(mins)
+        }
+        (Some(uw), Some(now), Some(full), "Charging") if uw > 100_000 && full > now => {
+            let mins = (((full - now) as f64 / uw as f64) * 60.0).round() as u32;
+            (mins > 0 && mins < 24 * 60).then_some(mins)
+        }
+        _ => None,
+    };
 
     Some(BatteryStats {
         percent: capacity,
         status,
         power_watts,
+        health_percent,
+        cycle_count,
+        time_remaining_mins,
     })
 }
 
@@ -959,5 +1537,59 @@ pg-dev\tUp 45 minutes\tdocker.io/library/postgres:16
         assert!(terminate_process(0).is_err());
         assert!(terminate_process(1).is_err());
         assert!(terminate_process(self_pid).is_err());
+    }
+
+    #[test]
+    fn parses_zram_pressure_diskstats_net_and_toolchains() {
+        let zram = parse_zram_mm_stat(
+            "3886567424 1289949216 1333030912 0 1709678592 19029 147827 19748 50428\n",
+        );
+        assert!(zram.is_some());
+        if let Some(z) = zram {
+            assert_eq!(z.orig_bytes, 3_886_567_424);
+            assert!(z.ratio > 2.9 && z.ratio < 3.2);
+        }
+
+        let psi = parse_memory_pressure(
+            "some avg10=1.25 avg60=0.80 avg300=0.40 total=6868773\n\
+             full avg10=0.15 avg60=0.10 avg300=0.05 total=6373717\n",
+        );
+        assert!(psi.is_some());
+        if let Some(p) = psi {
+            assert!((p.some_avg10 - 1.25).abs() < 0.01);
+            assert!((p.full_avg10 - 0.15).abs() < 0.01);
+        }
+
+        let disk = parse_primary_diskstats(
+            " 259 0 nvme0n1 444020 43120 2000 814067 318326 77467 1000 245077 0 0 0\n\
+             259 1 nvme0n1p1 268 1138 99999 1670 2 0 99999 0 0 0 0\n\
+             251 0 zram0 100 0 50000 0 100 0 50000 0 0 0 0\n",
+        );
+        assert_eq!(
+            disk,
+            Some((String::from("nvme0n1"), 2000 * 512, 1000 * 512))
+        );
+
+        let net = parse_proc_net_dev(
+            "Inter-| Receive | Transmit\n\
+             face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n\
+               lo: 9999 10 0 0 0 0 0 0 9999 10\n\
+             wlan0: 123456 100 0 0 0 0 0 0 654321 50\n",
+            Some("wlan0"),
+        );
+        assert_eq!(net, Some((String::from("wlan0"), 123_456, 654_321)));
+
+        assert_eq!(
+            parse_loadavg_tasks("0.78 0.77 0.74 2/1862 118\n"),
+            Some((2, 1862))
+        );
+        assert_eq!(
+            extract_compact_version("rustc 1.100.1 (abc 2026-01-01)"),
+            Some(String::from("1.100"))
+        );
+        assert_eq!(
+            extract_compact_version("v22.14.0"),
+            Some(String::from("22.14"))
+        );
     }
 }

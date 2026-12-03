@@ -1,12 +1,19 @@
 //! Full-screen interactive Butter (`#FFEFB3`) & Deep Forest Green (`#013E37`) TUI.
 
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use cremlyn_core::{
-    AutoSnapshotOutcome, DEFAULT_RETENTION_DAYS, HistoryStore, LiveCollector, ProcessDetail,
-    ProcessInfo, SystemStatus, default_db_path, inspect_process, terminate_process,
+    AgentTurn, AutoSnapshotOutcome, ChatSessionSummary, DEFAULT_GEMINI_MODEL,
+    DEFAULT_RETENTION_DAYS, GeminiGateway, GpuCollector, GpuSnapshot, HistoryStore, ListeningPort,
+    LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, SystemStatus,
+    build_diagnostic_context, default_api_key_path, default_db_path, default_systemd_user_dir,
+    default_workspace_root, inspect_process, new_chat_session_id, normalize_model, resolve_api_key,
+    scan_projects, terminate_process, timer_status,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -35,7 +42,27 @@ const HISTORY_CAP: usize = 90;
 const TUI_PROCESS_LIMIT: usize = 80;
 const SLOW_REFRESH_EVERY_TICKS: u64 = 4;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+const TYPING_TICK_MS: u64 = 25;
 const SPEED_PRESETS_MS: &[u64] = &[500, 1_000, 2_000, 5_000];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Processes,
+    Projects,
+    Gpu,
+    AiChat,
+}
+
+impl RightTab {
+    fn next(self) -> Self {
+        match self {
+            Self::Processes => Self::Projects,
+            Self::Projects => Self::Gpu,
+            Self::Gpu => Self::AiChat,
+            Self::AiChat => Self::Processes,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortMode {
@@ -47,7 +74,60 @@ enum SortMode {
 enum Overlay {
     None,
     Inspect(ProcessDetail),
-    ConfirmKill { pid: u32, name: String },
+    InspectProject(ProjectInfo),
+    ConfirmKill {
+        pid: u32,
+        name: String,
+    },
+    ApproveTool(PendingToolApproval),
+    ChatHistory {
+        sessions: Vec<ChatSessionSummary>,
+        state: TableState,
+    },
+}
+
+struct TypingAnimation {
+    full_text: String,
+    total_chars: usize,
+    shown_chars: usize,
+    chars_per_tick: usize,
+    last_step: Instant,
+}
+
+impl TypingAnimation {
+    fn new(full_text: String) -> Self {
+        let total_chars = full_text.chars().count();
+        let chars_per_tick = (total_chars / 45).clamp(3, 28);
+        Self {
+            full_text,
+            total_chars,
+            shown_chars: 0,
+            chars_per_tick,
+            last_step: Instant::now()
+                .checked_sub(Duration::from_millis(TYPING_TICK_MS))
+                .unwrap_or_else(Instant::now),
+        }
+    }
+
+    fn advance_if_due(&mut self) -> bool {
+        if self.last_step.elapsed() < Duration::from_millis(TYPING_TICK_MS) {
+            return false;
+        }
+        self.shown_chars = self
+            .shown_chars
+            .saturating_add(self.chars_per_tick)
+            .min(self.total_chars);
+        self.last_step = Instant::now();
+        true
+    }
+
+    fn visible_text(&self) -> String {
+        self.full_text.chars().take(self.shown_chars).collect()
+    }
+
+    fn is_done(&self) -> bool {
+        self.shown_chars >= self.total_chars
+    }
 }
 
 struct Toast {
@@ -56,17 +136,54 @@ struct Toast {
     shown_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatRole {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+#[derive(Debug, Clone)]
+struct ChatEntry {
+    role: ChatRole,
+    text: String,
+}
+
 struct App {
     status: SystemStatus,
     cpu_history: VecDeque<f64>,
+    ram_history: VecDeque<f64>,
+    net_history: VecDeque<u64>,
+    gpus: Vec<GpuSnapshot>,
+    gpu_idx: usize,
+    gpu_history: VecDeque<f64>,
+    known_ports: HashSet<u16>,
+    observatory_summary: String,
     sort_mode: SortMode,
     filter_query: String,
     filter_active: bool,
     overlay: Overlay,
     toast: Option<Toast>,
     table_state: TableState,
+    right_tab: RightTab,
+    projects_root: PathBuf,
+    projects: Vec<ProjectInfo>,
+    projects_loaded: bool,
+    project_table_state: TableState,
     speed_idx: usize,
     tick_count: u64,
+    chat_session_id: String,
+    chat_input: String,
+    chat_messages: Vec<ChatEntry>,
+    chat_scroll_from_bottom: u16,
+    chat_thinking: bool,
+    chat_typing: Option<TypingAnimation>,
+    chat_model: String,
+    chat_has_key: bool,
+    chat_interaction_id: Option<String>,
+    chat_rx: Option<Receiver<std::result::Result<AgentTurn, String>>>,
+    anim_frame: usize,
 }
 
 impl App {
@@ -77,28 +194,485 @@ impl App {
             .position(|&ms| ms >= target_ms)
             .unwrap_or(SPEED_PRESETS_MS.len() - 1);
 
+        let gateway = GeminiGateway::from_env(None).ok();
+        let chat_model = gateway
+            .as_ref()
+            .map(|g| g.model().to_string())
+            .unwrap_or_else(|| String::from(DEFAULT_GEMINI_MODEL));
+        let chat_has_key = gateway.is_some() || resolve_api_key().is_some();
+
+        let known_ports: HashSet<u16> = initial.listening_ports.iter().map(|p| p.port).collect();
+
         let mut app = Self {
             status: initial,
             cpu_history: VecDeque::with_capacity(HISTORY_CAP),
+            ram_history: VecDeque::with_capacity(HISTORY_CAP),
+            net_history: VecDeque::with_capacity(32),
+            gpus: Vec::new(),
+            gpu_idx: 0,
+            gpu_history: VecDeque::with_capacity(HISTORY_CAP),
+            known_ports,
+            observatory_summary: String::from("local sqlite · ready"),
             sort_mode: SortMode::Memory,
             filter_query: String::new(),
             filter_active: false,
             overlay: Overlay::None,
             toast: None,
             table_state: TableState::default(),
+            right_tab: RightTab::Processes,
+            projects_root: default_workspace_root(),
+            projects: Vec::new(),
+            projects_loaded: false,
+            project_table_state: TableState::default(),
             speed_idx,
             tick_count: 0,
+            chat_session_id: new_chat_session_id("tui"),
+            chat_input: String::new(),
+            chat_messages: Vec::new(),
+            chat_scroll_from_bottom: 0,
+            chat_thinking: false,
+            chat_typing: None,
+            chat_model,
+            chat_has_key,
+            chat_interaction_id: None,
+            chat_rx: None,
+            anim_frame: 0,
         };
         app.record_history();
         app.clamp_selection();
         app
     }
 
+    fn refresh_projects(&mut self) {
+        match scan_projects(&self.projects_root, &self.status.listening_ports) {
+            Ok(scan) => {
+                self.projects_root = scan.root;
+                self.projects = scan.projects;
+                self.projects_loaded = true;
+                self.clamp_project_selection();
+            }
+            Err(err) => {
+                self.projects_loaded = true;
+                self.set_toast(format!("▲ Project scan failed: {err}"), true);
+            }
+        }
+    }
+
+    fn ensure_projects_loaded(&mut self) {
+        if !self.projects_loaded {
+            self.refresh_projects();
+        }
+    }
+
+    fn visible_projects(&self) -> Vec<&ProjectInfo> {
+        let needle = self.filter_query.trim().to_ascii_lowercase();
+        self.projects
+            .iter()
+            .filter(|p| {
+                if needle.is_empty() {
+                    true
+                } else {
+                    p.name.to_ascii_lowercase().contains(&needle)
+                        || p.stacks
+                            .iter()
+                            .any(|s| s.to_ascii_lowercase().contains(&needle))
+                        || p.git_branch
+                            .as_deref()
+                            .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+                }
+            })
+            .collect()
+    }
+
+    fn selected_project(&self) -> Option<ProjectInfo> {
+        let idx = self.project_table_state.selected()?;
+        self.visible_projects().get(idx).copied().cloned()
+    }
+
+    fn clamp_project_selection(&mut self) {
+        let len = self.visible_projects().len();
+        if len == 0 {
+            self.project_table_state.select(None);
+        } else {
+            let current = self.project_table_state.selected().unwrap_or(0);
+            self.project_table_state.select(Some(current.min(len - 1)));
+        }
+    }
+
+    fn move_project_selection(&mut self, delta: isize) {
+        let len = self.visible_projects().len();
+        if len == 0 {
+            self.project_table_state.select(None);
+            return;
+        }
+        let current = self.project_table_state.selected().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+        self.project_table_state.select(Some(next));
+    }
+
+    fn select_first_project(&mut self) {
+        if !self.visible_projects().is_empty() {
+            self.project_table_state.select(Some(0));
+        }
+    }
+
+    fn select_last_project(&mut self) {
+        let len = self.visible_projects().len();
+        if len > 0 {
+            self.project_table_state.select(Some(len - 1));
+        }
+    }
+
+    fn tick_typing(&mut self) {
+        let Some(ref mut anim) = self.chat_typing else {
+            return;
+        };
+        if !anim.advance_if_due() {
+            return;
+        }
+        let visible = anim.visible_text();
+        let done = anim.is_done();
+        if let Some(last) = self.chat_messages.last_mut()
+            && last.role == ChatRole::Assistant
+        {
+            last.text = visible;
+        }
+        self.chat_scroll_from_bottom = 0;
+        if done {
+            self.chat_typing = None;
+        }
+    }
+
+    fn finish_typing(&mut self) {
+        if let Some(anim) = self.chat_typing.take() {
+            if let Some(last) = self.chat_messages.last_mut()
+                && last.role == ChatRole::Assistant
+            {
+                last.text = anim.full_text;
+            }
+            self.chat_scroll_from_bottom = 0;
+        }
+    }
+
+    fn open_chat_history(&mut self, store: Option<&HistoryStore>) {
+        let Some(store) = store else {
+            self.chat_messages.push(ChatEntry {
+                role: ChatRole::System,
+                text: String::from("▲ Local SQLite chat history store is unavailable."),
+            });
+            return;
+        };
+        match store.list_chat_sessions(25) {
+            Ok(sessions) if sessions.is_empty() => {
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: String::from(
+                        "No archived conversations yet. Send a message to start one!",
+                    ),
+                });
+            }
+            Ok(sessions) => {
+                let mut state = TableState::default();
+                state.select(Some(0));
+                self.overlay = Overlay::ChatHistory { sessions, state };
+            }
+            Err(err) => {
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: format!("▲ Failed to load chat history: {err}"),
+                });
+            }
+        }
+    }
+
+    fn load_chat_session(&mut self, store: &HistoryStore, session_id: &str) {
+        self.finish_typing();
+        match store.load_chat_session(session_id, 80) {
+            Ok(rows) => {
+                self.chat_messages.clear();
+                self.chat_interaction_id = None;
+                self.chat_session_id = session_id.to_string();
+                for row in rows {
+                    let role = if row.role == "user" {
+                        ChatRole::User
+                    } else {
+                        ChatRole::Assistant
+                    };
+                    if let Some(id) = row.interaction_id {
+                        self.chat_interaction_id = Some(id);
+                    }
+                    if let Some(model) = row.model {
+                        self.chat_model = model;
+                    }
+                    self.chat_messages.push(ChatEntry {
+                        role,
+                        text: row.content,
+                    });
+                }
+                self.chat_scroll_from_bottom = 0;
+                self.set_toast("✓ Loaded previous AI conversation", false);
+            }
+            Err(err) => {
+                self.set_toast(format!("▲ Failed to load session: {err}"), true);
+            }
+        }
+    }
+
+    fn poll_ai_reply(&mut self, store: Option<&HistoryStore>) {
+        let Some(ref rx) = self.chat_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(AgentTurn::Completed(reply))) => {
+                self.chat_thinking = false;
+                self.chat_rx = None;
+                self.chat_model = reply.model.clone();
+                self.chat_interaction_id = reply.interaction_id.clone();
+                for tool_log in &reply.tools_used {
+                    self.chat_messages.push(ChatEntry {
+                        role: ChatRole::Tool,
+                        text: format!("{} · {}", tool_log.tool, tool_log.summary),
+                    });
+                }
+                if let Some(s) = store {
+                    let _ = s.record_chat_message(
+                        &self.chat_session_id,
+                        "assistant",
+                        &reply.text,
+                        Some(&reply.model),
+                        reply.interaction_id.as_deref(),
+                    );
+                }
+                if reply.text.is_empty() {
+                    self.chat_messages.push(ChatEntry {
+                        role: ChatRole::Assistant,
+                        text: String::new(),
+                    });
+                } else {
+                    self.chat_messages.push(ChatEntry {
+                        role: ChatRole::Assistant,
+                        text: String::new(),
+                    });
+                    self.chat_typing = Some(TypingAnimation::new(reply.text));
+                }
+                self.chat_scroll_from_bottom = 0;
+            }
+            Ok(Ok(AgentTurn::NeedsApproval(pending))) => {
+                self.chat_thinking = false;
+                self.chat_rx = None;
+                self.chat_model = pending.model.clone();
+                self.chat_interaction_id = Some(pending.interaction_id.clone());
+                self.overlay = Overlay::ApproveTool(pending);
+                self.chat_scroll_from_bottom = 0;
+            }
+            Ok(Err(err_msg)) => {
+                self.chat_thinking = false;
+                self.chat_rx = None;
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: format!("▲ {err_msg}"),
+                });
+                self.chat_scroll_from_bottom = 0;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.chat_thinking = false;
+                self.chat_rx = None;
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: String::from("▲ AI worker disconnected unexpectedly"),
+                });
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.anim_frame = self.anim_frame.wrapping_add(1);
+            }
+        }
+    }
+
+    fn resolve_tool_approval(&mut self, pending: PendingToolApproval, approved: bool) {
+        let gateway = match GeminiGateway::from_env(Some(&pending.model)) {
+            Ok(gw) => gw,
+            Err(err) => {
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: format!("▲ {err}"),
+                });
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.chat_rx = Some(rx);
+        self.chat_thinking = true;
+        self.chat_scroll_from_bottom = 0;
+
+        thread::spawn(move || {
+            let res = gateway
+                .resolve_approval(&pending, approved)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn submit_chat_input(&mut self, store: Option<&HistoryStore>) {
+        let raw = self.chat_input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.chat_input.clear();
+        self.chat_scroll_from_bottom = 0;
+
+        if raw.eq_ignore_ascii_case("/clear") {
+            self.finish_typing();
+            self.chat_messages.clear();
+            self.chat_interaction_id = None;
+            self.chat_session_id = new_chat_session_id("tui");
+            self.chat_messages.push(ChatEntry {
+                role: ChatRole::System,
+                text: String::from(
+                    "✓ Started a fresh chat session (previous threads remain in /history).",
+                ),
+            });
+            return;
+        }
+
+        if raw.eq_ignore_ascii_case("/history") {
+            self.open_chat_history(store);
+            return;
+        }
+
+        if let Some(rest) = raw.strip_prefix("/model ") {
+            let chosen = normalize_model(rest);
+            self.chat_model = chosen.clone();
+            self.chat_interaction_id = None;
+            self.chat_messages.push(ChatEntry {
+                role: ChatRole::System,
+                text: format!("✓ Switched AI model to {chosen} (started fresh thread)."),
+            });
+            return;
+        }
+
+        if raw.eq_ignore_ascii_case("/preview") {
+            let history = store.and_then(|s| s.query_history(86_400, 10).ok());
+            let bundle = build_diagnostic_context(&self.status, history.as_ref());
+            self.chat_messages.push(ChatEntry {
+                role: ChatRole::System,
+                text: format!(
+                    "🔒 Redacted payload preview ({} redactions, NOT sent):\n{}",
+                    bundle.redactions,
+                    bundle.text.trim()
+                ),
+            });
+            return;
+        }
+
+        if self.chat_thinking {
+            self.set_toast("Wait for current Gemini reply to finish", true);
+            return;
+        }
+
+        let prompt = if raw.eq_ignore_ascii_case("/diag") {
+            String::from(
+                "Diagnose my Fedora workstation health right now. Highlight any memory, swap, \
+                 CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
+            )
+        } else {
+            raw
+        };
+
+        let gateway = match GeminiGateway::from_env(Some(&self.chat_model)) {
+            Ok(gw) => {
+                self.chat_has_key = true;
+                self.chat_model = gw.model().to_string();
+                gw
+            }
+            Err(err) => {
+                self.chat_has_key = false;
+                self.chat_messages.push(ChatEntry {
+                    role: ChatRole::System,
+                    text: format!("▲ {err}"),
+                });
+                return;
+            }
+        };
+
+        self.finish_typing();
+        self.chat_messages.push(ChatEntry {
+            role: ChatRole::User,
+            text: prompt.clone(),
+        });
+        if let Some(s) = store {
+            let _ = s.record_chat_message(&self.chat_session_id, "user", &prompt, None, None);
+        }
+
+        let status_snapshot = self.status.clone();
+        let history_snapshot = store.and_then(|s| s.query_history(86_400, 10).ok());
+        let prev_id = self.chat_interaction_id.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.chat_rx = Some(rx);
+        self.chat_thinking = true;
+
+        thread::spawn(move || {
+            let res = gateway
+                .run_agent_turn(
+                    &prompt,
+                    &status_snapshot,
+                    history_snapshot.as_ref(),
+                    prev_id.as_deref(),
+                )
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn interval(&self) -> Duration {
         Duration::from_millis(SPEED_PRESETS_MS[self.speed_idx])
     }
 
+    fn update_gpus(&mut self, next_gpus: Vec<GpuSnapshot>) {
+        self.gpus = next_gpus;
+        if self.gpu_idx >= self.gpus.len() {
+            self.gpu_idx = 0;
+        }
+        let sample = self.gpus.get(self.gpu_idx).map_or(0.0, |g| {
+            if let Some(busy) = g.busy_percent {
+                f64::from(busy).clamp(0.0, 100.0)
+            } else if let (Some(cur), Some(max)) = (g.cur_freq_mhz, g.max_freq_mhz)
+                && max > 0
+            {
+                ((f64::from(cur) / f64::from(max)) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        });
+        if self.gpu_history.len() == HISTORY_CAP {
+            self.gpu_history.pop_front();
+        }
+        self.gpu_history.push_back(sample);
+    }
+
     fn update(&mut self, next: SystemStatus) {
+        let next_ports: HashSet<u16> = next.listening_ports.iter().map(|p| p.port).collect();
+        // Notify user immediately when a local dev/user port opens or closes.
+        if let Some(opened) = next
+            .listening_ports
+            .iter()
+            .find(|p| !self.known_ports.contains(&p.port) && is_user_or_dev_port(p))
+        {
+            let label = opened
+                .process
+                .as_deref()
+                .unwrap_or_else(|| well_known_port_label(opened.port));
+            self.set_toast(format!("● Port :{} opened ({label})", opened.port), false);
+        } else if let Some(&closed_port) = self
+            .known_ports
+            .iter()
+            .find(|&&port| !next_ports.contains(&port) && port >= 1024 && port != 5355)
+        {
+            self.set_toast(format!("○ Port :{closed_port} closed"), false);
+        }
+        self.known_ports = next_ports;
+
         self.status = next;
         self.tick_count = self.tick_count.saturating_add(1);
         self.record_history();
@@ -118,12 +692,66 @@ impl App {
         });
     }
 
+    fn refresh_observatory_summary(&mut self, store: Option<&HistoryStore>) {
+        let timer = timer_status(&default_systemd_user_dir());
+        let timer_label = if timer.active_state == "active" {
+            "timer: active"
+        } else if timer.installed {
+            "timer: stopped"
+        } else {
+            "timer: off"
+        };
+
+        let hist_part = match store.and_then(|s| s.query_history(86_400, 30).ok()) {
+            Some(report) if report.summary.sample_count > 0 => {
+                let peak_temp = report
+                    .snapshots
+                    .iter()
+                    .filter_map(|s| s.cpu_temp_celsius)
+                    .fold(None, |acc: Option<f32>, t| {
+                        Some(acc.map_or(t, |cur| cur.max(t)))
+                    });
+                let temp_str = peak_temp
+                    .map(|t| format!(" · peak {t:.0}°C"))
+                    .unwrap_or_default();
+                format!(
+                    "{} snaps (24h avg {:.0}%{})",
+                    report.summary.sample_count, report.summary.avg_cpu_percent, temp_str
+                )
+            }
+            Some(_) => String::from("0 snaps (24h)"),
+            None => String::from("sqlite unavailable"),
+        };
+
+        self.observatory_summary = format!("{hist_part} · {timer_label}");
+    }
+
     fn record_history(&mut self) {
         let cpu = f64::from(self.status.cpu_usage_percent).clamp(0.0, 100.0);
         if self.cpu_history.len() == HISTORY_CAP {
             self.cpu_history.pop_front();
         }
         self.cpu_history.push_back(cpu);
+
+        let ram = ratio_percent(
+            self.status.memory.used_bytes,
+            self.status.memory.total_bytes,
+        )
+        .clamp(0.0, 100.0);
+        if self.ram_history.len() == HISTORY_CAP {
+            self.ram_history.pop_front();
+        }
+        self.ram_history.push_back(ram);
+
+        let net_bps = self
+            .status
+            .net_traffic
+            .as_ref()
+            .map_or(0, |n| n.rx_bytes_per_sec.saturating_add(n.tx_bytes_per_sec));
+        if self.net_history.len() == 32 {
+            self.net_history.pop_front();
+        }
+        self.net_history.push_back(net_bps);
     }
 
     fn visible_processes(&self) -> Vec<&ProcessInfo> {
@@ -212,17 +840,28 @@ impl App {
 /// Launch the full-screen interactive Cremlyn observatory TUI.
 pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
     let mut collector = LiveCollector::new(TUI_PROCESS_LIMIT);
-    // Prime one short interval so the very first frame already has real CPU/process deltas.
+    let mut gpu_collector = GpuCollector::new();
+    // Prime one short interval so the very first frame already has real CPU/GPU/process deltas.
     std::thread::sleep(Duration::from_millis(200));
     let initial = collector.sample(true);
     let mut app = App::new(initial, initial_interval_secs);
+    app.update_gpus(gpu_collector.sample(true));
 
-    // Best-effort local SQLite store for silent 15m baselines and anomaly event captures.
+    // Best-effort local SQLite store for silent 15m baselines, anomaly captures, and /history archive.
+    // Chat always starts fresh on launch; users can load any past thread via `/history`.
     let store = HistoryStore::open(&default_db_path()).ok();
     record_auto_snapshot_if_due(store.as_ref(), &mut app);
+    app.refresh_observatory_summary(store.as_ref());
+    app.ensure_projects_loaded();
 
     let mut terminal = ratatui::init();
-    let run_result = event_loop(&mut terminal, &mut collector, store.as_ref(), &mut app);
+    let run_result = event_loop(
+        &mut terminal,
+        &mut collector,
+        &mut gpu_collector,
+        store.as_ref(),
+        &mut app,
+    );
     ratatui::restore();
     run_result
 }
@@ -230,15 +869,26 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     collector: &mut LiveCollector,
+    gpu_collector: &mut GpuCollector,
     store: Option<&HistoryStore>,
     app: &mut App,
 ) -> Result<()> {
     let mut last_tick = Instant::now();
 
     loop {
+        app.poll_ai_reply(store);
+        app.tick_typing();
         terminal.draw(|frame| draw_dashboard(frame, app))?;
 
-        let timeout = app.interval().saturating_sub(last_tick.elapsed());
+        let tick_remaining = app.interval().saturating_sub(last_tick.elapsed());
+        let timeout = if app.chat_typing.is_some() {
+            tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
+        } else if app.chat_thinking {
+            tick_remaining.min(Duration::from_millis(120))
+        } else {
+            tick_remaining
+        };
+
         if event::poll(timeout)?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
@@ -247,7 +897,14 @@ fn event_loop(
                 break;
             }
 
-            if handle_key(app, collector, key.code, &mut last_tick) {
+            if handle_key(
+                app,
+                collector,
+                gpu_collector,
+                store,
+                key.code,
+                &mut last_tick,
+            ) {
                 break;
             }
         }
@@ -256,8 +913,10 @@ fn event_loop(
             let refresh_slow = (app.tick_count + 1).is_multiple_of(SLOW_REFRESH_EVERY_TICKS);
             let next = collector.sample(refresh_slow);
             app.update(next);
+            app.update_gpus(gpu_collector.sample(refresh_slow));
             if refresh_slow {
                 record_auto_snapshot_if_due(store, app);
+                app.refresh_observatory_summary(store);
             }
             last_tick = Instant::now();
         }
@@ -281,14 +940,16 @@ fn record_auto_snapshot_if_due(store: Option<&HistoryStore>, app: &mut App) {
 fn handle_key(
     app: &mut App,
     collector: &mut LiveCollector,
+    gpu_collector: &mut GpuCollector,
+    store: Option<&HistoryStore>,
     code: KeyCode,
     last_tick: &mut Instant,
 ) -> bool {
-    match &app.overlay {
+    match &mut app.overlay {
         Overlay::ConfirmKill { pid, name } => {
             let (pid, name) = (*pid, name.clone());
             match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     app.overlay = Overlay::None;
                     match terminate_process(pid) {
                         Ok(()) => {
@@ -323,7 +984,123 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::InspectProject(_) => {
+            if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                app.overlay = Overlay::None;
+            }
+            return false;
+        }
+        Overlay::ApproveTool(pending) => {
+            let pending = pending.clone();
+            match code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.overlay = Overlay::None;
+                    app.resolve_tool_approval(pending, true);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                    app.resolve_tool_approval(pending, false);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::ChatHistory { sessions, state } => {
+            let len = sessions.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Enter => {
+                    if let Some(idx) = state.selected()
+                        && let Some(chosen) = sessions.get(idx)
+                    {
+                        let session_id = chosen.session_id.clone();
+                        app.overlay = Overlay::None;
+                        if let Some(s) = store {
+                            app.load_chat_session(s, &session_id);
+                        }
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if let Some(idx) = state.selected()
+                        && let Some(chosen) = sessions.get(idx)
+                    {
+                        let session_id = chosen.session_id.clone();
+                        if let Some(s) = store
+                            && s.delete_chat_session(&session_id).is_ok()
+                        {
+                            sessions.remove(idx);
+                            if sessions.is_empty() {
+                                app.overlay = Overlay::None;
+                                app.set_toast("✓ Deleted archived conversation", false);
+                            } else {
+                                state.select(Some(idx.min(sessions.len() - 1)));
+                                app.set_toast("✓ Deleted archived conversation", false);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
+    }
+
+    if app.right_tab == RightTab::AiChat {
+        match code {
+            KeyCode::Esc => {
+                if app.chat_typing.is_some() {
+                    app.finish_typing();
+                } else {
+                    app.right_tab = RightTab::Processes;
+                }
+            }
+            KeyCode::Tab => {
+                app.right_tab = app.right_tab.next();
+            }
+            KeyCode::Enter => {
+                if app.chat_input.is_empty() && app.chat_typing.is_some() {
+                    app.finish_typing();
+                } else {
+                    app.submit_chat_input(store);
+                }
+            }
+            KeyCode::Char(' ') if app.chat_input.is_empty() && app.chat_typing.is_some() => {
+                app.finish_typing();
+            }
+            KeyCode::Backspace => {
+                app.chat_input.pop();
+            }
+            KeyCode::Up => {
+                app.chat_scroll_from_bottom = app.chat_scroll_from_bottom.saturating_add(2);
+            }
+            KeyCode::Down => {
+                app.chat_scroll_from_bottom = app.chat_scroll_from_bottom.saturating_sub(2);
+            }
+            KeyCode::PageUp => {
+                app.chat_scroll_from_bottom = app.chat_scroll_from_bottom.saturating_add(8);
+            }
+            KeyCode::PageDown => {
+                app.chat_scroll_from_bottom = app.chat_scroll_from_bottom.saturating_sub(8);
+            }
+            KeyCode::Char(ch) if !ch.is_control() => {
+                app.chat_input.push(ch);
+            }
+            _ => {}
+        }
+        return false;
     }
 
     if app.filter_active {
@@ -332,6 +1109,7 @@ fn handle_key(
                 app.filter_query.clear();
                 app.filter_active = false;
                 app.clamp_selection();
+                app.clamp_project_selection();
             }
             KeyCode::Enter => {
                 app.filter_active = false;
@@ -339,10 +1117,12 @@ fn handle_key(
             KeyCode::Backspace => {
                 app.filter_query.pop();
                 app.clamp_selection();
+                app.clamp_project_selection();
             }
             KeyCode::Char(ch) if !ch.is_control() => {
                 app.filter_query.push(ch);
                 app.clamp_selection();
+                app.clamp_project_selection();
             }
             _ => {}
         }
@@ -355,23 +1135,66 @@ fn handle_key(
             if !app.filter_query.is_empty() {
                 app.filter_query.clear();
                 app.clamp_selection();
+                app.clamp_project_selection();
             } else {
                 return true;
             }
         }
+        KeyCode::Char('1') | KeyCode::Char('p') => {
+            app.right_tab = RightTab::Processes;
+        }
+        KeyCode::Char('2') | KeyCode::Char('e') => {
+            app.right_tab = RightTab::Projects;
+            app.ensure_projects_loaded();
+        }
+        KeyCode::Char('3') | KeyCode::Char('v') => {
+            app.right_tab = RightTab::Gpu;
+        }
+        KeyCode::Char('4') | KeyCode::Char('a') => {
+            app.right_tab = RightTab::AiChat;
+            app.chat_scroll_from_bottom = 0;
+        }
+        KeyCode::Tab => {
+            app.right_tab = app.right_tab.next();
+            if app.right_tab == RightTab::Projects {
+                app.ensure_projects_loaded();
+            } else if app.right_tab == RightTab::AiChat {
+                app.chat_scroll_from_bottom = 0;
+            }
+        }
+        KeyCode::Left if app.right_tab == RightTab::Gpu && app.gpus.len() > 1 => {
+            app.gpu_idx = if app.gpu_idx == 0 {
+                app.gpus.len() - 1
+            } else {
+                app.gpu_idx - 1
+            };
+            app.gpu_history.clear();
+        }
+        KeyCode::Right if app.right_tab == RightTab::Gpu && app.gpus.len() > 1 => {
+            app.gpu_idx = (app.gpu_idx + 1) % app.gpus.len();
+            app.gpu_history.clear();
+        }
         KeyCode::Char('/') => {
             app.filter_active = true;
         }
-        KeyCode::Enter => {
-            if let Some(proc_) = app.selected_process() {
-                if let Some(detail) = inspect_process(proc_.pid) {
-                    app.overlay = Overlay::Inspect(detail);
-                } else {
-                    app.set_toast(format!("▲ Process {} already exited", proc_.pid), true);
+        KeyCode::Enter => match app.right_tab {
+            RightTab::Processes => {
+                if let Some(proc_) = app.selected_process() {
+                    if let Some(detail) = inspect_process(proc_.pid) {
+                        app.overlay = Overlay::Inspect(detail);
+                    } else {
+                        app.set_toast(format!("▲ Process {} already exited", proc_.pid), true);
+                    }
                 }
             }
-        }
-        KeyCode::Char('x') => {
+            RightTab::Projects => {
+                if let Some(project) = app.selected_project() {
+                    app.overlay = Overlay::InspectProject(project);
+                }
+            }
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::Char('x') if app.right_tab == RightTab::Processes => {
             if let Some(proc_) = app.selected_process() {
                 app.overlay = Overlay::ConfirmKill {
                     pid: proc_.pid,
@@ -379,19 +1202,55 @@ fn handle_key(
                 };
             }
         }
-        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-        KeyCode::PageDown => app.move_selection(10),
-        KeyCode::PageUp => app.move_selection(-10),
-        KeyCode::Home | KeyCode::Char('g') => app.select_first(),
-        KeyCode::End | KeyCode::Char('G') => app.select_last(),
-        KeyCode::Char('m') => app.sort_mode = SortMode::Memory,
-        KeyCode::Char('c') => app.sort_mode = SortMode::Cpu,
+        KeyCode::Down | KeyCode::Char('j') => match app.right_tab {
+            RightTab::Processes => app.move_selection(1),
+            RightTab::Projects => app.move_project_selection(1),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::Up | KeyCode::Char('k') => match app.right_tab {
+            RightTab::Processes => app.move_selection(-1),
+            RightTab::Projects => app.move_project_selection(-1),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::PageDown => match app.right_tab {
+            RightTab::Processes => app.move_selection(10),
+            RightTab::Projects => app.move_project_selection(10),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::PageUp => match app.right_tab {
+            RightTab::Processes => app.move_selection(-10),
+            RightTab::Projects => app.move_project_selection(-10),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::Home | KeyCode::Char('g') => match app.right_tab {
+            RightTab::Processes => app.select_first(),
+            RightTab::Projects => app.select_first_project(),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::End | KeyCode::Char('G') => match app.right_tab {
+            RightTab::Processes => app.select_last(),
+            RightTab::Projects => app.select_last_project(),
+            RightTab::Gpu | RightTab::AiChat => {}
+        },
+        KeyCode::Char('m') if app.right_tab == RightTab::Processes => {
+            app.sort_mode = SortMode::Memory;
+        }
+        KeyCode::Char('c') if app.right_tab == RightTab::Processes => {
+            app.sort_mode = SortMode::Cpu;
+        }
         KeyCode::Char('+') | KeyCode::Char('=') => app.faster(),
         KeyCode::Char('-') | KeyCode::Char('_') => app.slower(),
         KeyCode::Char('r') => {
             let next = collector.sample(true);
             app.update(next);
+            app.update_gpus(gpu_collector.sample(true));
+            if app.right_tab == RightTab::Projects {
+                app.refresh_projects();
+                app.set_toast(
+                    format!("✓ Rescanned {} project(s)", app.projects.len()),
+                    false,
+                );
+            }
             *last_tick = Instant::now();
         }
         _ => {}
@@ -431,19 +1290,47 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
 
     let left_stack = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(lower[0]);
 
     draw_memory_and_storage(frame, left_stack[0], app);
     draw_dev_environment(frame, left_stack[1], app);
-    draw_processes(frame, lower[1], app);
+
+    let right_stack = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(6)])
+        .split(lower[1]);
+    draw_right_tabs(frame, right_stack[0], app);
+    match app.right_tab {
+        RightTab::Processes => draw_processes(frame, right_stack[1], app),
+        RightTab::Projects => draw_projects(frame, right_stack[1], app),
+        RightTab::Gpu => draw_gpu(frame, right_stack[1], app),
+        RightTab::AiChat => draw_ai_chat(frame, right_stack[1], app),
+    }
 
     draw_footer_bar(frame, root[3], app);
 
-    match &app.overlay {
+    match &mut app.overlay {
         Overlay::None => {}
-        Overlay::Inspect(detail) => draw_inspect_overlay(frame, area, detail, app),
-        Overlay::ConfirmKill { pid, name } => draw_confirm_kill_overlay(frame, area, *pid, name),
+        Overlay::Inspect(detail) => {
+            let detail = detail.clone();
+            draw_inspect_overlay(frame, area, &detail, app);
+        }
+        Overlay::InspectProject(project) => {
+            let project = project.clone();
+            draw_inspect_project_overlay(frame, area, &project);
+        }
+        Overlay::ConfirmKill { pid, name } => {
+            let (pid, name) = (*pid, name.clone());
+            draw_confirm_kill_overlay(frame, area, pid, &name);
+        }
+        Overlay::ApproveTool(pending) => {
+            let pending = pending.clone();
+            draw_approve_tool_overlay(frame, area, &pending);
+        }
+        Overlay::ChatHistory { sessions, state } => {
+            draw_chat_history_overlay(frame, area, sessions, state);
+        }
     }
 }
 
@@ -618,21 +1505,46 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let title = Line::from(vec![Span::styled(
+    let title_left = Line::from(vec![Span::styled(
         format!(" ▸ CORES ({}) & POWER ", app.status.cpu_count),
         Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
     )]);
-    let block = card_block(title);
+
+    let mut right_spans = Vec::new();
+    if let Some(mhz) = app.status.cpu_power.cur_freq_mhz {
+        right_spans.push(Span::styled(
+            format!(" {:.2} GHz", f64::from(mhz) / 1000.0),
+            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(ref gov) = app.status.cpu_power.governor {
+        let prefix = if right_spans.is_empty() { " " } else { " · " };
+        right_spans.push(Span::styled(
+            format!("{prefix}{gov}"),
+            Style::default().fg(SAGE),
+        ));
+    }
+    if !right_spans.is_empty() {
+        right_spans.push(Span::raw(" "));
+    }
+
+    let mut block = card_block(title_left);
+    if !right_spans.is_empty() {
+        block = block.title_top(Line::from(right_spans).alignment(Alignment::Right));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let inner_w = usize::from(inner.width);
+    let inner_h = usize::from(inner.height);
     let mut lines = Vec::new();
     let cores = &app.status.per_core_usage;
-    let two_cols = inner.width >= 34 && cores.len() >= 4;
+    let two_cols = inner_w >= 34 && cores.len() >= 4;
     let bar_len = if two_cols {
-        (usize::from(inner.width).saturating_sub(20) / 2).clamp(4, 12)
+        // Stretch across the full container width: 2 * ("C0  " [4] + bar + " 100%" [5]) + gap [2] = 20
+        (inner_w.saturating_sub(20) / 2).clamp(4, 40)
     } else {
-        usize::from(inner.width).saturating_sub(12).clamp(6, 20)
+        inner_w.saturating_sub(11).clamp(6, 56)
     };
 
     if two_cols {
@@ -680,17 +1592,26 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
     }
 
-    if let Some(ref bat) = app.status.battery {
-        lines.push(Line::raw(""));
+    // Battery & power draw section
+    if let Some(ref bat) = app.status.battery
+        && lines.len() + 1 < inner_h
+    {
+        if lines.len() + 2 <= inner_h {
+            lines.push(Line::raw(""));
+        }
         let power = bat
             .power_watts
             .map(|w| format!(" · {w:.1}W"))
             .unwrap_or_default();
+        let right_label = format!(" {:>3}% {}{}", bat.percent, bat.status, power);
+        let bat_bar_len = inner_w
+            .saturating_sub(4 + right_label.chars().count())
+            .clamp(6, 42);
         let mut bat_spans = vec![Span::styled(
             "BAT ",
             Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
         )];
-        bat_spans.extend(battery_bar_spans(bat.percent, bar_len.max(8)));
+        bat_spans.extend(battery_bar_spans(bat.percent, bat_bar_len));
         bat_spans.push(Span::styled(
             format!(" {:>3}% ", bat.percent),
             Style::default()
@@ -702,6 +1623,84 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(SAGE),
         ));
         lines.push(Line::from(bat_spans));
+
+        // Battery health, cycle count & ETA row when space allows
+        if lines.len() < inner_h {
+            let mut meta = Vec::new();
+            if let Some(health) = bat.health_percent {
+                meta.push(format!("Health {health}%"));
+            }
+            if let Some(cycles) = bat.cycle_count {
+                meta.push(format!("{cycles} cycles"));
+            }
+            if let Some(mins) = bat.time_remaining_mins {
+                let verb = if bat.status.eq_ignore_ascii_case("charging") {
+                    "to full"
+                } else {
+                    "left"
+                };
+                meta.push(format!("~{} {verb}", format_eta(mins)));
+            }
+            if !meta.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("PWR ", Style::default().fg(SAGE)),
+                    Span::styled(
+                        truncate(&meta.join(" · "), inner_w.saturating_sub(4)),
+                        Style::default().fg(BUTTER),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    // Thermal sensors breakdown row when vertical space allows
+    if !app.status.thermal_sensors.is_empty() && lines.len() < inner_h {
+        if lines.len() + 2 < inner_h {
+            lines.push(Line::raw(""));
+        }
+        let mut therm_spans = vec![Span::styled(
+            "THM ",
+            Style::default().fg(SAGE).add_modifier(Modifier::BOLD),
+        )];
+        for (idx, sensor) in app.status.thermal_sensors.iter().enumerate() {
+            if idx > 0 {
+                therm_spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
+            }
+            therm_spans.push(Span::styled(
+                format!("{} ", sensor.label),
+                Style::default().fg(SAGE),
+            ));
+            therm_spans.push(Span::styled(
+                format!("{:.0}°C", sensor.temp_celsius),
+                Style::default()
+                    .fg(temp_color(sensor.temp_celsius))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(therm_spans));
+    }
+
+    // Scheduler / Clock boost summary row when vertical space allows
+    if lines.len() < inner_h {
+        let mut info_parts = Vec::new();
+        if app.status.cpu_power.total_tasks > 0 {
+            info_parts.push(format!(
+                "{} run / {} thr",
+                app.status.cpu_power.running_tasks, app.status.cpu_power.total_tasks
+            ));
+        }
+        if let Some(max_mhz) = app.status.cpu_power.max_freq_mhz {
+            info_parts.push(format!("Max {:.2} GHz", f64::from(max_mhz) / 1000.0));
+        }
+        info_parts.push(format!("Load {:.2}", app.status.load_average.one));
+
+        lines.push(Line::from(vec![
+            Span::styled("SYS ", Style::default().fg(SAGE)),
+            Span::styled(
+                truncate(&info_parts.join(" · "), inner_w.saturating_sub(4)),
+                Style::default().fg(SAGE),
+            ),
+        ]));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -713,7 +1712,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let cache_pct = ratio_percent(mem.cached_bytes, mem.total_bytes);
     let avail_pct = ratio_percent(mem.available_bytes, mem.total_bytes);
 
-    let title = Line::from(vec![
+    let title_left = Line::from(vec![
         Span::styled(
             " ▸ MEMORY & STORAGE ",
             Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
@@ -723,16 +1722,41 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(SAGE),
         ),
     ]);
-    let block = card_block(title);
+
+    let mut block = card_block(title_left);
+    if let Some(psi) = app.status.memory_pressure {
+        block = block.title_top(
+            Line::from(vec![
+                Span::styled(" PSI ", Style::default().fg(SAGE)),
+                Span::styled(
+                    format!("{:.1}% ", psi.some_avg10),
+                    Style::default()
+                        .fg(pressure_color(psi.some_avg10))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+            .alignment(Alignment::Right),
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let bar_w = usize::from(inner.width).saturating_sub(28).clamp(8, 22);
+    let inner_w = usize::from(inner.width);
+    let inner_h = usize::from(inner.height);
+    let label_w: usize = if inner_w >= 58 {
+        10
+    } else if inner_w >= 46 {
+        8
+    } else {
+        6
+    };
+    // Dynamic full-width bar: label_w + bar_w + " 100.0% " (8) + "330.2 GiB free" (15)
+    let bar_w = inner_w.saturating_sub(label_w + 23).clamp(8, 56);
     let mut lines = Vec::new();
 
     // RAM Used
     let mut used_row = vec![Span::styled(
-        "USED  ",
+        format!("{:<label_w$}", "USED"),
         Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
     )];
     used_row.extend(mini_bar_spans(used_pct, bar_w));
@@ -749,7 +1773,10 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     lines.push(Line::from(used_row));
 
     // RAM Cached
-    let mut cache_row = vec![Span::styled("CACHE ", Style::default().fg(SAGE))];
+    let mut cache_row = vec![Span::styled(
+        format!("{:<label_w$}", "CACHE"),
+        Style::default().fg(SAGE),
+    )];
     cache_row.extend(colored_bar_spans(cache_pct, bar_w, MINT));
     cache_row.push(Span::styled(
         format!(" {:>4.1}% ", cache_pct),
@@ -762,7 +1789,10 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     lines.push(Line::from(cache_row));
 
     // RAM Available
-    let mut avail_row = vec![Span::styled("AVAIL ", Style::default().fg(SAGE))];
+    let mut avail_row = vec![Span::styled(
+        format!("{:<label_w$}", "AVAIL"),
+        Style::default().fg(SAGE),
+    )];
     avail_row.extend(colored_bar_spans(avail_pct, bar_w, BUTTER));
     avail_row.push(Span::styled(
         format!(" {:>4.1}% ", avail_pct),
@@ -774,15 +1804,20 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     ));
     lines.push(Line::from(avail_row));
 
-    // Breathing room before Swap & Disks when vertical space allows
     let storage_rows = usize::from(mem.swap_total_bytes > 0) + app.status.disks.len();
-    if usize::from(inner.height) > 3 + storage_rows {
+    let extra_rows =
+        usize::from(app.status.zram.is_some()) + usize::from(app.status.disk_io.is_some());
+    let min_for_trend = 3 + storage_rows + extra_rows + 3; // data rows + 3 rows reserved for RAM TREND
+    if inner_h > min_for_trend {
         lines.push(Line::raw(""));
     }
 
     if mem.swap_total_bytes > 0 {
         let swap_pct = ratio_percent(mem.swap_used_bytes, mem.swap_total_bytes);
-        let mut s = vec![Span::styled("SWAP  ", Style::default().fg(SAGE))];
+        let mut s = vec![Span::styled(
+            format!("{:<label_w$}", "SWAP"),
+            Style::default().fg(SAGE),
+        )];
         s.extend(mini_bar_spans(swap_pct, bar_w));
         s.push(Span::styled(
             format!(" {:>4.1}% ", swap_pct),
@@ -793,14 +1828,18 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(SAGE),
         ));
         lines.push(Line::from(s));
+        if !app.status.disks.is_empty() && inner_h > min_for_trend + 1 {
+            lines.push(Line::raw(""));
+        }
     }
 
+    let mount_max = label_w.saturating_sub(1).max(5);
     for disk in &app.status.disks {
         let used = disk.total_bytes.saturating_sub(disk.available_bytes);
         let pct = ratio_percent(used, disk.total_bytes);
-        let mount = truncate(&disk.mount_point, 5);
+        let mount = truncate(&disk.mount_point, mount_max);
         let mut d = vec![Span::styled(
-            format!("{mount:<5} "),
+            format!("{mount:<label_w$}"),
             Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
         )];
         d.extend(mini_bar_spans(pct, bar_w));
@@ -815,46 +1854,253 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(d));
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    // ZRAM compression efficiency row
+    if let Some(zram) = app.status.zram
+        && lines.len() < inner_h
+    {
+        if inner_h > min_for_trend + 2 {
+            lines.push(Line::raw(""));
+        }
+        let saved = zram.orig_bytes.saturating_sub(zram.compr_bytes);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<label_w$}", "ZRAM"), Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{} → {} ",
+                    format_bytes(zram.orig_bytes),
+                    format_bytes(zram.compr_bytes)
+                ),
+                Style::default().fg(BUTTER),
+            ),
+            Span::styled(
+                format!("({:.1}x · saved {})", zram.ratio, format_bytes(saved)),
+                Style::default().fg(MINT),
+            ),
+        ]));
+    }
+
+    // Live Disk I/O throughput row
+    if let Some(ref io) = app.status.disk_io
+        && lines.len() < inner_h
+    {
+        let mut spans = vec![
+            Span::styled(
+                format!("{:<label_w$}", "DISK IO"),
+                Style::default().fg(SAGE),
+            ),
+            Span::styled(
+                format!("{} ", io.device),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("R ", Style::default().fg(SAGE)),
+            Span::styled(
+                format_rate(io.read_bytes_per_sec),
+                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  W ", Style::default().fg(SAGE)),
+            Span::styled(
+                format_rate(io.write_bytes_per_sec),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if inner_w >= 58 {
+            spans.push(Span::styled(
+                format!(
+                    "  (tot R {} / W {})",
+                    format_bytes(io.total_read_bytes),
+                    format_bytes(io.total_write_bytes)
+                ),
+                Style::default().fg(SAGE),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let top_rows = lines.len().min(inner_h) as u16;
+    let remaining_h = inner.height.saturating_sub(top_rows);
+
+    if remaining_h >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_rows),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+
+        frame.render_widget(Paragraph::new(lines), chunks[0]);
+
+        let peak_ram = app.ram_history.iter().copied().fold(used_pct, f64::max);
+        let header_line = format!("─ RAM TREND · peak {peak_ram:.1}% ");
+        let fill_len = inner_w.saturating_sub(header_line.chars().count());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(header_line, Style::default().fg(SAGE)),
+                Span::styled("─".repeat(fill_len), Style::default().fg(FOREST)),
+            ])),
+            chunks[1],
+        );
+
+        let samples: Vec<f64> = app.ram_history.iter().copied().collect();
+        let max_x = (HISTORY_CAP.saturating_sub(1)) as f64;
+        let offset = HISTORY_CAP.saturating_sub(samples.len()) as f64;
+        let ram_canvas = Canvas::default()
+            .background_color(CANVAS)
+            .marker(Marker::Braille)
+            .x_bounds([0.0, max_x])
+            .y_bounds([0.0, 100.0])
+            .paint(move |ctx| {
+                ctx.draw(&CanvasLine {
+                    x1: 0.0,
+                    y1: 50.0,
+                    x2: max_x,
+                    y2: 50.0,
+                    color: FOREST,
+                });
+                let mut calm_pts = Vec::new();
+                let mut warm_pts = Vec::new();
+                let mut hot_pts = Vec::new();
+                for (i, &val) in samples.iter().enumerate() {
+                    let x = offset + i as f64;
+                    let steps = ((val / 10.0).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let y = (val * (s as f64 / steps as f64)).clamp(1.0, 100.0);
+                        if val >= 85.0 {
+                            hot_pts.push((x, y));
+                        } else if val >= 68.0 {
+                            warm_pts.push((x, y));
+                        } else {
+                            calm_pts.push((x, y));
+                        }
+                    }
+                }
+                if !calm_pts.is_empty() {
+                    ctx.draw(&Points {
+                        coords: &calm_pts,
+                        color: MINT,
+                    });
+                }
+                if !warm_pts.is_empty() {
+                    ctx.draw(&Points {
+                        coords: &warm_pts,
+                        color: BUTTER,
+                    });
+                }
+                if !hot_pts.is_empty() {
+                    ctx.draw(&Points {
+                        coords: &hot_pts,
+                        color: CORAL,
+                    });
+                }
+            });
+        frame.render_widget(ram_canvas, chunks[2]);
+    } else {
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let title = Line::from(vec![Span::styled(
+    let title_left = Line::from(vec![Span::styled(
         " ▸ DEV ENVIRONMENT ",
         Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
     )]);
-    let block = card_block(title);
+    let mut block = card_block(title_left);
+    if let Some(ref net) = app.status.net_traffic {
+        block = block.title_top(
+            Line::from(vec![
+                Span::styled(" ↓ ", Style::default().fg(MINT)),
+                Span::styled(
+                    format_rate(net.rx_bytes_per_sec),
+                    Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ↑ ", Style::default().fg(BUTTER)),
+                Span::styled(
+                    format!("{} ", format_rate(net.tx_bytes_per_sec)),
+                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                ),
+            ])
+            .alignment(Alignment::Right),
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let max_val = usize::from(inner.width).saturating_sub(11).max(8);
+    let inner_w = usize::from(inner.width);
+    let inner_h = usize::from(inner.height);
+    let max_val = inner_w.saturating_sub(10).max(8);
     let mut lines = Vec::new();
 
-    // Network
+    // Network interface + live throughput + sparkline
     let net_str = app
         .status
         .network
         .as_ref()
         .map(|n| format!("{} · {}", n.interface, n.ipv4))
         .unwrap_or_else(|| String::from("offline / local"));
-    lines.push(Line::from(vec![
+    let mut net_spans = vec![
         Span::styled("NET       ", Style::default().fg(SAGE)),
         Span::styled(truncate(&net_str, max_val), Style::default().fg(MINT)),
-    ]));
+    ];
+    if let Some(ref traffic) = app.status.net_traffic
+        && inner_w >= 54
+    {
+        net_spans.push(Span::styled(
+            format!(
+                "  (tot ↓{} ↑{})",
+                format_bytes(traffic.total_rx_bytes),
+                format_bytes(traffic.total_tx_bytes)
+            ),
+            Style::default().fg(SAGE),
+        ));
+    }
+    lines.push(Line::from(net_spans));
 
-    // Listening Ports (up to 2 compact lines so devs see active services immediately)
-    if app.status.listening_ports.is_empty() {
+    if let Some(ref traffic) = app.status.net_traffic
+        && lines.len() + 4 < inner_h
+    {
+        let spark_w = inner_w.saturating_sub(36).clamp(8, 28);
+        let spark = sparkline_string(&app.net_history, spark_w);
+        lines.push(Line::from(vec![
+            Span::styled("TRAFFIC   ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!("↓{:<10}", format_rate(traffic.rx_bytes_per_sec)),
+                Style::default().fg(MINT),
+            ),
+            Span::styled(
+                format!("↑{:<10}", format_rate(traffic.tx_bytes_per_sec)),
+                Style::default().fg(BUTTER),
+            ),
+            Span::styled(spark, Style::default().fg(MINT)),
+        ]));
+    }
+
+    // Listening Ports — prioritize user-owned & dev ports (e.g. :8080, :3000) first so active
+    // localhost servers are always visible even when many system sockets are open.
+    let per_row = if inner_w >= 58 { 3 } else { 2 };
+    let max_port_rows = if inner_h >= 12 { 4 } else { 3 };
+    let ordered_ports = prioritized_ports(&app.status.listening_ports);
+    if ordered_ports.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("PORTS     ", Style::default().fg(SAGE)),
             Span::styled("none listening", Style::default().fg(SAGE)),
         ]));
     } else {
-        for (row_i, chunk) in app.status.listening_ports.chunks(2).take(3).enumerate() {
+        let total_ports = ordered_ports.len();
+        let max_shown = per_row * max_port_rows;
+        let overflow = total_ports.saturating_sub(max_shown);
+        let port_label_padded = format!("{:<10}", format!("PORTS {total_ports}"));
+
+        let chunks: Vec<&[&ListeningPort]> =
+            ordered_ports.chunks(per_row).take(max_port_rows).collect();
+        let last_row_idx = chunks.len().saturating_sub(1);
+
+        for (row_i, chunk) in chunks.into_iter().enumerate() {
             let mut spans = vec![Span::styled(
                 if row_i == 0 {
-                    "PORTS     "
+                    port_label_padded.clone()
                 } else {
-                    "          "
+                    String::from("          ")
                 },
                 Style::default().fg(SAGE),
             )];
@@ -862,14 +2108,29 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 if idx > 0 {
                     spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
                 }
-                let proc_name = p.process.as_deref().unwrap_or("tcp");
+                let proc_name = p
+                    .process
+                    .as_deref()
+                    .unwrap_or_else(|| well_known_port_label(p.port));
+                let is_dev = is_user_or_dev_port(p);
+                if is_dev {
+                    spans.push(Span::styled("●", Style::default().fg(MINT)));
+                }
                 spans.push(Span::styled(
                     format!(":{}", p.port),
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(if is_dev { BUTTER } else { SAGE })
+                        .add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled(
-                    format!(" {}", truncate(proc_name, 11)),
-                    Style::default().fg(SAGE),
+                    format!(" {}", truncate(proc_name, 10)),
+                    Style::default().fg(if is_dev { MINT } else { SAGE }),
+                ));
+            }
+            if row_i == last_row_idx && overflow > 0 {
+                spans.push(Span::styled(
+                    format!(" +{overflow} more"),
+                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
                 ));
             }
             lines.push(Line::from(spans));
@@ -917,6 +2178,68 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(vec![
             Span::styled("SYSTEMD   ", Style::default().fg(SAGE)),
             Span::styled(truncate(&failed, max_val), Style::default().fg(AMBER)),
+        ]));
+    }
+
+    // Detected developer toolchains strip
+    if !app.status.toolchains.is_empty() && lines.len() < inner_h {
+        if lines.len() + 3 < inner_h {
+            lines.push(Line::raw(""));
+        }
+        let stack_summary = app
+            .status
+            .toolchains
+            .iter()
+            .map(|t| format!("{} {}", t.name, t.version))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        lines.push(Line::from(vec![
+            Span::styled("STACK     ", Style::default().fg(SAGE)),
+            Span::styled(
+                truncate(&stack_summary, max_val),
+                Style::default().fg(BUTTER),
+            ),
+        ]));
+    }
+
+    // Workspace projects quick summary
+    if app.projects_loaded && lines.len() < inner_h {
+        let dirty = app
+            .projects
+            .iter()
+            .filter(|p| p.git_dirty_count > 0)
+            .count();
+        let summary = if app.projects.is_empty() {
+            String::from("0 repos · press [2] to view")
+        } else if dirty > 0 {
+            format!(
+                "{} repo(s) · {} dirty · press [2] or [e]",
+                app.projects.len(),
+                dirty
+            )
+        } else {
+            format!(
+                "{} repo(s) · all clean · press [2] or [e]",
+                app.projects.len()
+            )
+        };
+        lines.push(Line::from(vec![
+            Span::styled("PROJECTS  ", Style::default().fg(SAGE)),
+            Span::styled(
+                truncate(&summary, max_val),
+                Style::default().fg(if dirty > 0 { AMBER } else { MINT }),
+            ),
+        ]));
+    }
+
+    // Cremlyn SQLite history & background timer status
+    if lines.len() < inner_h {
+        lines.push(Line::from(vec![
+            Span::styled("HISTORY   ", Style::default().fg(SAGE)),
+            Span::styled(
+                truncate(&app.observatory_summary, max_val),
+                Style::default().fg(SAGE),
+            ),
         ]));
     }
 
@@ -1015,6 +2338,759 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
+fn draw_right_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let tab_span = |label: &str, active: bool| -> Span<'static> {
+        if active {
+            Span::styled(
+                format!(" ◆ {label} "),
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!("   {label} "), Style::default().fg(SAGE).bg(FOREST))
+        }
+    };
+
+    let tabs = Line::from(vec![
+        tab_span("1 PROCESSES", app.right_tab == RightTab::Processes),
+        Span::styled(" ", Style::default().bg(CANVAS)),
+        tab_span("2 PROJECTS", app.right_tab == RightTab::Projects),
+        Span::styled(" ", Style::default().bg(CANVAS)),
+        tab_span("3 GPU", app.right_tab == RightTab::Gpu),
+        Span::styled(" ", Style::default().bg(CANVAS)),
+        tab_span("4 AI CHAT", app.right_tab == RightTab::AiChat),
+    ]);
+
+    let hint = Line::from(Span::styled("Tab ↹ ", Style::default().fg(SAGE)));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(38), Constraint::Length(8)])
+        .split(area);
+    frame.render_widget(Paragraph::new(tabs), cols[0]);
+    frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), cols[1]);
+}
+
+fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(gpu) = app.gpus.get(app.gpu_idx) else {
+        let block = card_block(Line::from(Span::styled(
+            " ▸ GPU MONITOR ",
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        )));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  No DRM or NVIDIA GPU telemetry exposed in /sys/class/drm.",
+                    Style::default().fg(SAGE),
+                )),
+            ])
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    };
+
+    let sections = if area.height >= 20 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Length(10),
+                Constraint::Min(5),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Length(5),
+                Constraint::Min(3),
+            ])
+            .split(area)
+    };
+
+    // 1. Live GPU Activity Braille Waveform
+    let busy_val = gpu
+        .busy_percent
+        .map(f64::from)
+        .or_else(|| {
+            let (cur, max) = (gpu.cur_freq_mhz?, gpu.max_freq_mhz?);
+            (max > 0).then(|| (f64::from(cur) / f64::from(max)) * 100.0)
+        })
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0);
+
+    let clock_str = match (gpu.cur_freq_mhz, gpu.max_freq_mhz) {
+        (Some(cur), Some(max)) => format!(" · {cur}/{max} MHz"),
+        (Some(cur), None) => format!(" · {cur} MHz"),
+        _ => String::new(),
+    };
+    let wave_left = Line::from(vec![
+        Span::styled(
+            " ▸ GPU WAVEFORM ",
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{busy_val:>4.1}%"),
+            Style::default()
+                .fg(level_color(busy_val))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{clock_str} "), Style::default().fg(MINT)),
+    ]);
+
+    let state_label = gpu.runtime_status.as_deref().unwrap_or("ready");
+    let switch_hint = if app.gpus.len() > 1 {
+        format!(" [{}/{} ←/→]", app.gpu_idx + 1, app.gpus.len())
+    } else {
+        String::new()
+    };
+    let wave_right = Line::from(Span::styled(
+        format!(
+            " {} ({}) · {state_label}{switch_hint} ",
+            gpu.vendor, gpu.driver
+        ),
+        Style::default().fg(SAGE),
+    ));
+
+    let wave_block = card_block(wave_left).title_top(wave_right.alignment(Alignment::Right));
+    let samples: Vec<f64> = app.gpu_history.iter().copied().collect();
+    let max_x = (HISTORY_CAP.saturating_sub(1)) as f64;
+    let offset = HISTORY_CAP.saturating_sub(samples.len()) as f64;
+
+    let canvas = Canvas::default()
+        .block(wave_block)
+        .background_color(CANVAS)
+        .marker(Marker::Braille)
+        .x_bounds([0.0, max_x])
+        .y_bounds([0.0, 100.0])
+        .paint(move |ctx| {
+            ctx.draw(&CanvasLine {
+                x1: 0.0,
+                y1: 50.0,
+                x2: max_x,
+                y2: 50.0,
+                color: FOREST,
+            });
+            let mut calm_pts = Vec::new();
+            let mut warm_pts = Vec::new();
+            let mut hot_pts = Vec::new();
+
+            for (i, &val) in samples.iter().enumerate() {
+                let x = offset + i as f64;
+                let steps = ((val / 8.0).ceil() as usize).max(1);
+                for s in 0..=steps {
+                    let y = (val * (s as f64 / steps as f64)).clamp(1.0, 100.0);
+                    if val >= 85.0 {
+                        hot_pts.push((x, y));
+                    } else if val >= 60.0 {
+                        warm_pts.push((x, y));
+                    } else {
+                        calm_pts.push((x, y));
+                    }
+                }
+            }
+            if !calm_pts.is_empty() {
+                ctx.draw(&Points {
+                    coords: &calm_pts,
+                    color: MINT,
+                });
+            }
+            if !warm_pts.is_empty() {
+                ctx.draw(&Points {
+                    coords: &warm_pts,
+                    color: BUTTER,
+                });
+            }
+            if !hot_pts.is_empty() {
+                ctx.draw(&Points {
+                    coords: &hot_pts,
+                    color: CORAL,
+                });
+            }
+        });
+    frame.render_widget(canvas, sections[0]);
+
+    // 2. GPU Hardware, Clocks, VRAM/Shared, Throttle & Displays
+    let hw_title = Line::from(vec![
+        Span::styled(
+            " ▸ GPU TELEMETRY ",
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{} ", gpu.card_id), Style::default().fg(SAGE)),
+    ]);
+    let mut hw_block = card_block(hw_title);
+    if let Some(ref slot) = gpu.pci_slot {
+        hw_block = hw_block.title_top(
+            Line::from(Span::styled(
+                format!(" PCI {slot} "),
+                Style::default().fg(SAGE),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+    let hw_inner = hw_block.inner(sections[1]);
+    frame.render_widget(hw_block, sections[1]);
+
+    let hw_w = usize::from(hw_inner.width);
+    let max_val = hw_w.saturating_sub(11).max(12);
+    let bar_w = hw_w.saturating_sub(34).clamp(8, 44);
+    let mut hw_lines = Vec::new();
+
+    hw_lines.push(Line::from(vec![
+        Span::styled("MODEL     ", Style::default().fg(SAGE)),
+        Span::styled(
+            truncate(&gpu.name, max_val),
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    // Busy bar
+    let mut busy_row = vec![Span::styled("BUSY      ", Style::default().fg(SAGE))];
+    busy_row.extend(mini_bar_spans(busy_val, bar_w));
+    let busy_src = if gpu.busy_percent.is_some() {
+        "RC6 / hardware"
+    } else {
+        "clock estimate"
+    };
+    busy_row.push(Span::styled(
+        format!(" {:>5.1}% ", busy_val),
+        Style::default()
+            .fg(level_color(busy_val))
+            .add_modifier(Modifier::BOLD),
+    ));
+    busy_row.push(Span::styled(busy_src, Style::default().fg(SAGE)));
+    hw_lines.push(Line::from(busy_row));
+
+    // Clock bar
+    if let (Some(cur), Some(max)) = (gpu.cur_freq_mhz, gpu.max_freq_mhz) {
+        let clk_pct = if max > 0 {
+            (f64::from(cur) / f64::from(max)) * 100.0
+        } else {
+            0.0
+        };
+        let mut clk_row = vec![Span::styled("CLOCK     ", Style::default().fg(SAGE))];
+        clk_row.extend(colored_bar_spans(clk_pct, bar_w, MINT));
+        let req = gpu
+            .req_freq_mhz
+            .map(|r| format!(" (req {r})"))
+            .unwrap_or_default();
+        clk_row.push(Span::styled(
+            format!(" {cur:>4} / {max} MHz"),
+            Style::default().fg(BUTTER),
+        ));
+        clk_row.push(Span::styled(req, Style::default().fg(SAGE)));
+        hw_lines.push(Line::from(clk_row));
+    }
+
+    // VRAM (discrete) or Shared Memory (integrated)
+    if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+        let vram_pct = ratio_percent(used, total);
+        let mut vr = vec![Span::styled("VRAM      ", Style::default().fg(SAGE))];
+        vr.extend(mini_bar_spans(vram_pct, bar_w));
+        vr.push(Span::styled(
+            format!(" {:>4.1}% ", vram_pct),
+            Style::default().fg(level_color(vram_pct)),
+        ));
+        vr.push(Span::styled(
+            format!("{} / {}", format_bytes(used), format_bytes(total)),
+            Style::default().fg(BUTTER),
+        ));
+        hw_lines.push(Line::from(vr));
+    } else {
+        hw_lines.push(Line::from(vec![
+            Span::styled("MEMORY    ", Style::default().fg(SAGE)),
+            Span::styled("Shared System RAM", Style::default().fg(BUTTER)),
+            Span::styled(
+                format!(
+                    " (Integrated iGPU · {} host RAM available)",
+                    format_bytes(app.status.memory.available_bytes)
+                ),
+                Style::default().fg(SAGE),
+            ),
+        ]));
+    }
+
+    // Thermals, Power & Throttle status
+    let mut stat_spans = vec![Span::styled("STATUS    ", Style::default().fg(SAGE))];
+    if gpu.throttle_reasons.is_empty() {
+        stat_spans.push(Span::styled("✓ no throttling", Style::default().fg(MINT)));
+    } else {
+        stat_spans.push(Span::styled(
+            format!("▲ throttled: {}", gpu.throttle_reasons.join(", ")),
+            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(t) = gpu.temp_celsius {
+        stat_spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
+        stat_spans.push(Span::styled(
+            format!("{t:.0}°C"),
+            Style::default()
+                .fg(temp_color(t))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(w) = gpu.power_watts {
+        stat_spans.push(Span::styled(
+            format!(" · {w:.1}W"),
+            Style::default().fg(BUTTER),
+        ));
+    }
+    hw_lines.push(Line::from(stat_spans));
+
+    // Hardware Engines
+    if !gpu.engines.is_empty() {
+        hw_lines.push(Line::from(vec![
+            Span::styled("ENGINES   ", Style::default().fg(SAGE)),
+            Span::styled(
+                truncate(&gpu.engines.join(" · "), max_val),
+                Style::default().fg(MINT),
+            ),
+        ]));
+    }
+
+    // Displays
+    if !gpu.displays.is_empty() {
+        let connected: Vec<String> = gpu
+            .displays
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| match &d.mode {
+                Some(m) => format!("● {} ({m})", d.connector),
+                None => format!("● {}", d.connector),
+            })
+            .collect();
+        let disconn = gpu.displays.iter().filter(|d| !d.connected).count();
+        let mut disp_text = if connected.is_empty() {
+            String::from("no active display")
+        } else {
+            connected.join(" · ")
+        };
+        if disconn > 0 {
+            disp_text.push_str(&format!(" · {disconn} disconnected"));
+        }
+        hw_lines.push(Line::from(vec![
+            Span::styled("DISPLAYS  ", Style::default().fg(SAGE)),
+            Span::styled(truncate(&disp_text, max_val), Style::default().fg(BUTTER)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(hw_lines), hw_inner);
+
+    // 3. Active GPU Clients Table (from /proc/<pid>/fdinfo)
+    let proc_title = Line::from(vec![
+        Span::styled(
+            " ▸ GPU CLIENTS ",
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("({} active) ", gpu.processes.len()),
+            Style::default().fg(SAGE),
+        ),
+    ]);
+    let proc_block = card_block(proc_title);
+
+    if gpu.processes.is_empty() {
+        let p_inner = proc_block.inner(sections[2]);
+        frame.render_widget(proc_block, sections[2]);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  No user DRM render clients currently active (apps like Brave, GNOME Shell, or games appear here).",
+                    Style::default().fg(SAGE),
+                )),
+            ])
+            .wrap(Wrap { trim: true }),
+            p_inner,
+        );
+    } else {
+        let rows: Vec<Row<'_>> = gpu
+            .processes
+            .iter()
+            .map(|p| {
+                let mem = if p.memory_bytes > 0 {
+                    format_bytes(p.memory_bytes)
+                } else {
+                    String::from("shared")
+                };
+                let render = if p.render_ns > 0 {
+                    format_duration_ns(p.render_ns)
+                } else {
+                    String::from("—")
+                };
+                Row::new(vec![
+                    Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
+                    Cell::from(truncate(&p.name, 26))
+                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                    Cell::from(format!("{mem:>10}")).style(Style::default().fg(MINT)),
+                    Cell::from(format!("{render:>10}")).style(Style::default().fg(SAGE)),
+                ])
+            })
+            .collect();
+
+        let header = Row::new(vec![
+            Cell::from("   PID"),
+            Cell::from("CLIENT PROCESS"),
+            Cell::from("   GPU MEM"),
+            Cell::from("    RENDER"),
+        ])
+        .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(7),
+                Constraint::Min(16),
+                Constraint::Length(11),
+                Constraint::Length(11),
+            ],
+        )
+        .header(header)
+        .block(proc_block);
+
+        frame.render_widget(table, sections[2]);
+    }
+}
+
+fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let visible = app.visible_projects();
+    let visible_len = visible.len();
+    let selected_pos = app
+        .project_table_state
+        .selected()
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let total = app.projects.len();
+
+    let root_label = truncate(&app.projects_root.display().to_string(), 30);
+    let mut left_spans = vec![
+        Span::styled(
+            " ▸ DEV PROJECTS ",
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {root_label} "), Style::default().fg(SAGE)),
+    ];
+    if app.filter_active || !app.filter_query.is_empty() {
+        let cursor = if app.filter_active { "█" } else { "" };
+        left_spans.push(Span::styled(
+            format!(" /{}{cursor} ", app.filter_query),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let count_label = if !app.filter_query.is_empty() {
+        format!(" {selected_pos}/{visible_len} filtered ({total} total) ")
+    } else {
+        format!(" {selected_pos}/{total} projects · [r] rescan ")
+    };
+
+    let block = card_block(Line::from(left_spans)).title_bottom(
+        Line::from(Span::styled(count_label, Style::default().fg(SAGE)))
+            .alignment(Alignment::Right),
+    );
+
+    if visible.is_empty() {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let msg = if app.projects.is_empty() {
+            format!(
+                "No project folders found in {}. Press `r` to rescan.",
+                app.projects_root.display()
+            )
+        } else {
+            String::from("No projects match the active filter. Press `Esc` to clear.")
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(format!("  {msg}"), Style::default().fg(SAGE))),
+            ])
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = visible
+        .into_iter()
+        .map(|p| {
+            let stack_text = if p.stacks.is_empty() {
+                String::from("—")
+            } else {
+                truncate(&p.stacks.join("/"), 12)
+            };
+            let (git_text, git_color) = match &p.git_branch {
+                Some(branch) if p.git_dirty_count > 0 => (
+                    format!("{} *{}", truncate(branch, 11), p.git_dirty_count),
+                    AMBER,
+                ),
+                Some(branch) => (format!("{} ✓", truncate(branch, 13)), MINT),
+                None => (String::from("—"), SAGE),
+            };
+            let ports_text = if p.active_ports.is_empty() {
+                String::from("—")
+            } else {
+                p.active_ports
+                    .iter()
+                    .take(2)
+                    .map(|port| format!(":{port}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let cache_text = if p.artifact_dirs.is_empty() {
+                String::from("clean")
+            } else {
+                truncate(&p.artifact_dirs.join(","), 14)
+            };
+
+            Row::new(vec![
+                Cell::from(truncate(&p.name, 20))
+                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                Cell::from(stack_text).style(Style::default().fg(MINT)),
+                Cell::from(git_text).style(Style::default().fg(git_color)),
+                Cell::from(ports_text).style(Style::default().fg(if p.active_ports.is_empty() {
+                    SAGE
+                } else {
+                    BUTTER
+                })),
+                Cell::from(cache_text).style(Style::default().fg(SAGE)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from("PROJECT"),
+        Cell::from("STACK"),
+        Cell::from("GIT"),
+        Cell::from("PORTS"),
+        Cell::from("ARTIFACTS"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length(15),
+            Constraint::Length(11),
+            Constraint::Length(14),
+        ],
+    )
+    .header(header)
+    .block(block)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+
+    frame.render_stateful_widget(table, area, &mut app.project_table_state);
+}
+
+fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let status_span = if app.chat_thinking {
+        let dots = match app.anim_frame % 4 {
+            0 => ".",
+            1 => "..",
+            2 => "...",
+            _ => "",
+        };
+        Span::styled(
+            format!(" ⏳ THINKING{dots:<3} "),
+            Style::default()
+                .fg(FOREST)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.chat_typing.is_some() {
+        Span::styled(
+            " ● TYPING · Enter skips ",
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.chat_has_key {
+        Span::styled(" ● READY · REDACTED ", Style::default().fg(MINT))
+    } else {
+        Span::styled(" ▲ SET GEMINI_API_KEY ", Style::default().fg(AMBER))
+    };
+
+    let title_left = Line::from(vec![
+        Span::styled(
+            " ◆ CREMLYN AI ",
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {} ", app.chat_model), Style::default().fg(SAGE)),
+    ]);
+
+    let block = card_block(title_left)
+        .border_style(Style::default().fg(BUTTER))
+        .title_top(Line::from(vec![status_span]).alignment(Alignment::Right));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(3)])
+        .split(inner);
+
+    let view_width = usize::from(chunks[0].width).max(20);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if app.chat_messages.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Welcome to ", Style::default().fg(SAGE)),
+            Span::styled(
+                "Cremlyn AI Agent",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" — live Fedora diagnostics.", Style::default().fg(SAGE)),
+        ]));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Auto-tools: ", Style::default().fg(SAGE)),
+            Span::styled(
+                "projects · bloat · ~/.cache · 24h history · journalctl · dnf5",
+                Style::default().fg(MINT),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Guarded:    ", Style::default().fg(SAGE)),
+            Span::styled(
+                "clean bloat · kill PID · refresh (always asks [Enter/y])",
+                Style::default().fg(AMBER),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Shortcuts:  ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/diag",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/history",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/preview",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/model <name>",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/clear",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if !app.chat_has_key {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("  ▲ No API key detected: ", Style::default().fg(AMBER)),
+                Span::styled("export GEMINI_API_KEY=...", Style::default().fg(BUTTER)),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("    or save your key to ", Style::default().fg(SAGE)),
+                Span::styled(
+                    default_api_key_path().display().to_string(),
+                    Style::default().fg(BUTTER),
+                ),
+            ]));
+        }
+    } else {
+        let last_idx = app.chat_messages.len().saturating_sub(1);
+        for (idx, msg) in app.chat_messages.iter().enumerate() {
+            let show_cursor =
+                idx == last_idx && msg.role == ChatRole::Assistant && app.chat_typing.is_some();
+            match msg.role {
+                ChatRole::User => push_user_bubble(&mut lines, &msg.text, view_width),
+                ChatRole::Assistant => {
+                    push_ai_message(&mut lines, &msg.text, view_width, show_cursor);
+                }
+                ChatRole::Tool => push_tool_line(&mut lines, &msg.text, view_width),
+                ChatRole::System => push_system_message(&mut lines, &msg.text, view_width),
+            }
+        }
+
+        if app.chat_thinking {
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    " AI ",
+                    Style::default()
+                        .fg(BUTTER)
+                        .bg(FOREST)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " Running diagnostics & analyzing your Fedora workstation...",
+                    Style::default().fg(AMBER),
+                ),
+            ]));
+        }
+    }
+
+    // Because every line is pre-wrapped to `view_width`, `lines.len()` is the exact rendered height.
+    let view_height = usize::from(chunks[0].height);
+    let max_scroll = lines.len().saturating_sub(view_height);
+    let scroll_y = max_scroll
+        .saturating_sub(usize::from(app.chat_scroll_from_bottom))
+        .min(usize::from(u16::MAX)) as u16;
+
+    let history_view = Paragraph::new(lines).scroll((scroll_y, 0));
+    frame.render_widget(history_view, chunks[0]);
+
+    // Interactive prompt input box
+    let prompt_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if app.chat_thinking { AMBER } else { BORDER }))
+        .style(Style::default().bg(CANVAS))
+        .title(Span::styled(
+            " ▸ Ask Cremlyn AI (Enter to send) ",
+            Style::default().fg(SAGE),
+        ));
+
+    let prompt_text = if app.chat_input.is_empty() && !app.chat_thinking {
+        Line::from(vec![
+            Span::styled("█", Style::default().fg(BUTTER)),
+            Span::styled(
+                " type a question, /diag, /history, /preview, or /clear",
+                Style::default().fg(SAGE),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(&app.chat_input, Style::default().fg(BUTTER)),
+            Span::styled("█", Style::default().fg(BUTTER)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(prompt_text).block(prompt_block), chunks[1]);
+}
+
 fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let key = |k: &str| {
         Span::styled(
@@ -1026,6 +3102,29 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )
     };
     let desc = |d: &str| Span::styled(format!(" {d}  "), Style::default().fg(BUTTER).bg(FOREST));
+
+    if app.right_tab == RightTab::AiChat {
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(FOREST)),
+            key("Enter"),
+            desc("send"),
+            key("↑↓/PgUp"),
+            desc("scroll"),
+            key("/history"),
+            desc("past chats"),
+            key("/diag"),
+            desc("diagnose"),
+            key("/clear"),
+            desc("new chat"),
+            key("Esc/Tab"),
+            desc("dashboard"),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            area,
+        );
+        return;
+    }
 
     if app.filter_active {
         let line = Line::from(vec![
@@ -1066,31 +3165,65 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let line = Line::from(vec![
-        Span::styled(" ", Style::default().bg(FOREST)),
-        key("q"),
-        desc("quit"),
-        key("/"),
-        desc("filter"),
-        key("↵"),
-        desc("inspect"),
-        key("x"),
-        desc("kill"),
-        key("m"),
-        desc(if app.sort_mode == SortMode::Memory {
-            "RAM*"
-        } else {
-            "RAM"
-        }),
-        key("c"),
-        desc(if app.sort_mode == SortMode::Cpu {
-            "CPU*"
-        } else {
-            "CPU"
-        }),
-        key("+/-"),
-        desc("speed"),
-    ]);
+    let line = match app.right_tab {
+        RightTab::Projects => Line::from(vec![
+            Span::styled(" ", Style::default().bg(FOREST)),
+            key("1-4"),
+            desc("tabs"),
+            key("↵"),
+            desc("details"),
+            key("/"),
+            desc("filter"),
+            key("r"),
+            desc("rescan"),
+            key("v"),
+            desc("GPU"),
+            key("a"),
+            desc("AI chat"),
+            key("q"),
+            desc("quit"),
+        ]),
+        RightTab::Gpu => Line::from(vec![
+            Span::styled(" ", Style::default().bg(FOREST)),
+            key("1-4"),
+            desc("tabs"),
+            key("←/→"),
+            desc("switch GPU"),
+            key("r"),
+            desc("refresh"),
+            key("+/-"),
+            desc("speed"),
+            key("a"),
+            desc("AI chat"),
+            key("q"),
+            desc("quit"),
+        ]),
+        RightTab::Processes | RightTab::AiChat => Line::from(vec![
+            Span::styled(" ", Style::default().bg(FOREST)),
+            key("1-4"),
+            desc("tabs"),
+            key("e"),
+            desc("projects"),
+            key("v"),
+            desc("GPU"),
+            key("a"),
+            desc("AI chat"),
+            key("/"),
+            desc("filter"),
+            key("↵"),
+            desc("inspect"),
+            key("x"),
+            desc("kill"),
+            key("m/c"),
+            desc(if app.sort_mode == SortMode::Memory {
+                "RAM*"
+            } else {
+                "CPU*"
+            }),
+            key("q"),
+            desc("quit"),
+        ]),
+    };
 
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(FOREST)),
@@ -1184,7 +3317,7 @@ fn draw_inspect_overlay(frame: &mut Frame<'_>, area: Rect, detail: &ProcessDetai
 }
 
 fn draw_confirm_kill_overlay(frame: &mut Frame<'_>, area: Rect, pid: u32, name: &str) {
-    let popup = centered_rect(60, 26, area);
+    let popup = centered_fixed_rect(58, 9, area);
     frame.render_widget(Clear, popup);
 
     let title = Line::from(vec![Span::styled(
@@ -1222,7 +3355,7 @@ fn draw_confirm_kill_overlay(frame: &mut Frame<'_>, area: Rect, pid: u32, name: 
         Line::raw(""),
         Line::from(vec![
             Span::styled(
-                " y ",
+                " Enter / y ",
                 Style::default()
                     .fg(CANVAS)
                     .bg(CORAL)
@@ -1246,6 +3379,553 @@ fn draw_confirm_kill_overlay(frame: &mut Frame<'_>, area: Rect, pid: u32, name: 
             .wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+fn draw_approve_tool_overlay(frame: &mut Frame<'_>, area: Rect, pending: &PendingToolApproval) {
+    let popup = centered_fixed_rect(72, 13, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        format!(" ▲ AI PERMISSION REQUIRED · {} ", pending.tool_name),
+        Style::default()
+            .fg(CANVAS)
+            .bg(AMBER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(AMBER))
+        .style(Style::default().bg(CANVAS))
+        .title(title);
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Action: ", Style::default().fg(SAGE)),
+            Span::styled(
+                &pending.action_title,
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+    for line in pending.impact_preview.lines() {
+        lines.push(Line::from(Span::styled(line, Style::default().fg(BUTTER))));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " Enter / y ",
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Allow & Run    ", Style::default().fg(BUTTER)),
+        Span::styled(
+            " n / Esc ",
+            Style::default()
+                .fg(CANVAS)
+                .bg(CORAL)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Deny", Style::default().fg(SAGE)),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &ProjectInfo) {
+    let popup = centered_fixed_rect(74, 14, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        format!(" ◆ PROJECT · {} ", project.name),
+        Style::default()
+            .fg(FOREST)
+            .bg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let footer = Line::from(vec![Span::styled(
+        " [Esc / Enter] close ",
+        Style::default().fg(SAGE),
+    )]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let stacks = if project.stacks.is_empty() {
+        String::from("none detected")
+    } else {
+        project.stacks.join(", ")
+    };
+    let (git_text, git_color) = match &project.git_branch {
+        Some(branch) if project.git_dirty_count > 0 => (
+            format!(
+                "{branch} ({} uncommitted change(s))",
+                project.git_dirty_count
+            ),
+            AMBER,
+        ),
+        Some(branch) => (format!("{branch} (clean)"), MINT),
+        None => (String::from("not a git repository"), SAGE),
+    };
+    let ports = if project.active_ports.is_empty() {
+        String::from("none listening")
+    } else {
+        project
+            .active_ports
+            .iter()
+            .map(|p| format!(":{p}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let artifacts = if project.artifact_dirs.is_empty() {
+        String::from("clean (no target/node_modules/.venv found)")
+    } else {
+        project.artifact_dirs.join(", ")
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("PATH       ", Style::default().fg(SAGE)),
+            Span::styled(
+                project.path.display().to_string(),
+                Style::default().fg(BUTTER),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("STACK      ", Style::default().fg(SAGE)),
+            Span::styled(
+                stacks,
+                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("GIT        ", Style::default().fg(SAGE)),
+            Span::styled(git_text, Style::default().fg(git_color)),
+        ]),
+        Line::from(vec![
+            Span::styled("PORTS      ", Style::default().fg(SAGE)),
+            Span::styled(
+                ports,
+                Style::default().fg(if project.active_ports.is_empty() {
+                    SAGE
+                } else {
+                    BUTTER
+                }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("ARTIFACTS  ", Style::default().fg(SAGE)),
+            Span::styled(artifacts, Style::default().fg(SAGE)),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                "TIP  ",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Run `cremlyn bloat --clean` or ask Cremlyn AI to reclaim build caches.",
+                Style::default().fg(SAGE),
+            ),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_chat_history_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    sessions: &[ChatSessionSummary],
+    state: &mut TableState,
+) {
+    let popup = centered_fixed_rect(76, 18, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        format!(" ◆ CHAT HISTORY ({}) ", sessions.len()),
+        Style::default()
+            .fg(FOREST)
+            .bg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let footer = Line::from(vec![Span::styled(
+        " [Enter] load · [d] delete · [Esc] close ",
+        Style::default().fg(SAGE),
+    )]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let rows: Vec<Row<'_>> = sessions
+        .iter()
+        .map(|s| {
+            let age = format_relative_age(s.last_message_at);
+            let preview = truncate(s.title.trim(), 46);
+            Row::new(vec![
+                Cell::from(format!("{age:>8}")).style(Style::default().fg(SAGE)),
+                Cell::from(preview).style(Style::default().fg(BUTTER)),
+                Cell::from(format!("{:>4}", s.message_count)).style(Style::default().fg(MINT)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from("     AGE"),
+        Cell::from("CONVERSATION"),
+        Cell::from("MSGS"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(9),
+            Constraint::Min(24),
+            Constraint::Length(5),
+        ],
+    )
+    .header(header)
+    .block(block)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+
+    frame.render_stateful_widget(table, popup, state);
+}
+
+/// Right-aligned user message bubble (`YOU` badge + right-aligned wrapped text).
+fn push_user_bubble(lines: &mut Vec<Line<'static>>, text: &str, view_width: usize) {
+    let max_bubble = ((view_width * 72) / 100)
+        .max(16)
+        .min(view_width.saturating_sub(4));
+
+    lines.push(
+        Line::from(vec![
+            Span::styled(
+                " YOU ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ])
+        .alignment(Alignment::Right),
+    );
+
+    for raw_line in text.lines() {
+        for wrapped in wrap_words(raw_line, max_bubble) {
+            lines.push(
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {wrapped} "),
+                        Style::default().fg(BUTTER).bg(FOREST),
+                    ),
+                    Span::raw(" "),
+                ])
+                .alignment(Alignment::Right),
+            );
+        }
+    }
+    lines.push(Line::raw(""));
+}
+
+/// Left-aligned AI message with clean uniform indents, bullets, bold, and inline code pills.
+fn push_ai_message(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    view_width: usize,
+    show_cursor: bool,
+) {
+    let body_color = Color::Rgb(235, 244, 240);
+    let max_body = view_width.saturating_sub(4).max(16);
+
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            " AI ",
+            Style::default()
+                .fg(BUTTER)
+                .bg(FOREST)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    let header_idx = lines.len();
+
+    let mut in_code_block = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if trimmed.is_empty() {
+            // Avoid double blank lines
+            if !lines.last().is_some_and(|l| l.spans.is_empty()) {
+                lines.push(Line::raw(""));
+            }
+            continue;
+        }
+
+        if in_code_block {
+            for wrapped in wrap_words(trimmed, max_body.saturating_sub(2)) {
+                lines.push(Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled(format!(" {wrapped} "), Style::default().fg(MINT).bg(FOREST)),
+                ]));
+            }
+            continue;
+        }
+
+        // Heading (# / ## / ###)
+        if let Some(heading) = strip_markdown_heading(trimmed) {
+            for wrapped in wrap_words(heading, max_body) {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        wrapped,
+                        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+            continue;
+        }
+
+        // Bullet item (* / -) with crisp 4-space hanging indent
+        if let Some(bullet_body) = trimmed
+            .strip_prefix("* ")
+            .or_else(|| trimmed.strip_prefix("- "))
+        {
+            let bullet_width = max_body.saturating_sub(2).max(12);
+            for (idx, wrapped) in wrap_words(bullet_body.trim(), bullet_width)
+                .into_iter()
+                .enumerate()
+            {
+                let mut spans = if idx == 0 {
+                    vec![
+                        Span::raw("  "),
+                        Span::styled("• ", Style::default().fg(MINT)),
+                    ]
+                } else {
+                    vec![Span::raw("    ")]
+                };
+                spans.extend(parse_inline_markdown(&wrapped, body_color));
+                lines.push(Line::from(spans));
+            }
+            continue;
+        }
+
+        // Regular paragraph line (uniform 2-space left margin)
+        for wrapped in wrap_words(trimmed, max_body) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(parse_inline_markdown(&wrapped, body_color));
+            lines.push(Line::from(spans));
+        }
+    }
+    if show_cursor {
+        let cursor = Span::styled("▍", Style::default().fg(BUTTER));
+        if lines.len() > header_idx
+            && let Some(last) = lines.last_mut()
+            && !last.spans.is_empty()
+        {
+            last.spans.push(cursor);
+        } else {
+            lines.push(Line::from(vec![Span::raw("  "), cursor]));
+        }
+    }
+    lines.push(Line::raw(""));
+}
+
+fn push_tool_line(lines: &mut Vec<Line<'static>>, text: &str, view_width: usize) {
+    let max_w = view_width.saturating_sub(6).max(14);
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("⚙ ", Style::default().fg(MINT)),
+        Span::styled(truncate(text, max_w), Style::default().fg(SAGE)),
+    ]));
+}
+
+fn push_system_message(lines: &mut Vec<Line<'static>>, text: &str, view_width: usize) {
+    let max_w = view_width.saturating_sub(4).max(16);
+    for raw_line in text.lines() {
+        for wrapped in wrap_words(raw_line, max_w) {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(wrapped, Style::default().fg(SAGE)),
+            ]));
+        }
+    }
+    lines.push(Line::raw(""));
+}
+
+fn strip_markdown_heading(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+        Some(line[hashes + 1..].trim())
+    } else {
+        None
+    }
+}
+
+/// Convert lightweight inline `**bold**` and `` `code` `` markdown into styled Ratatui spans.
+fn parse_inline_markdown(text: &str, base_color: Color) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+
+        let bold_first = match (next_bold, next_code) {
+            (Some(b), Some(c)) => b < c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        if bold_first && let Some(b) = next_bold {
+            if b > 0 {
+                spans.push(Span::styled(
+                    rest[..b].to_string(),
+                    Style::default().fg(base_color),
+                ));
+            }
+            let after_open = &rest[b + 2..];
+            if let Some(close) = after_open.find("**") {
+                spans.push(Span::styled(
+                    after_open[..close].to_string(),
+                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                ));
+                rest = &after_open[close + 2..];
+            } else {
+                spans.push(Span::styled(
+                    after_open.to_string(),
+                    Style::default().fg(base_color),
+                ));
+                break;
+            }
+        } else if let Some(c) = next_code {
+            if c > 0 {
+                spans.push(Span::styled(
+                    rest[..c].to_string(),
+                    Style::default().fg(base_color),
+                ));
+            }
+            let after_open = &rest[c + 1..];
+            if let Some(close) = after_open.find('`') {
+                spans.push(Span::styled(
+                    format!(" {} ", &after_open[..close]),
+                    Style::default().fg(MINT).bg(FOREST),
+                ));
+                rest = &after_open[close + 1..];
+            } else {
+                spans.push(Span::styled(
+                    after_open.to_string(),
+                    Style::default().fg(base_color),
+                ));
+                break;
+            }
+        } else {
+            spans.push(Span::styled(
+                rest.to_string(),
+                Style::default().fg(base_color),
+            ));
+            break;
+        }
+    }
+
+    spans
+}
+
+/// Word-wrap text cleanly to `max_width` columns (counting visible chars after stripping `**`).
+fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut current_vis = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_vis = word.replace("**", "").chars().count();
+        if current.is_empty() {
+            if word_vis <= max_width {
+                current.push_str(word);
+                current_vis = word_vis;
+            } else {
+                rows.push(truncate(word, max_width));
+            }
+        } else if current_vis + 1 + word_vis <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_vis += 1 + word_vis;
+        } else {
+            rows.push(std::mem::take(&mut current));
+            if word_vis <= max_width {
+                current.push_str(word);
+                current_vis = word_vis;
+            } else {
+                rows.push(truncate(word, max_width));
+                current_vis = 0;
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
+fn centered_fixed_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let popup_w = width.min(area.width.saturating_sub(2).max(1));
+    let popup_h = height.min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    Rect::new(x, y, popup_w, popup_h)
+}
+
+fn format_relative_age(epoch_secs: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(epoch_secs);
+    let diff = now.saturating_sub(epoch_secs).max(0);
+    if diff < 60 {
+        String::from("now")
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1276,39 +3956,99 @@ fn card_block(title: Line<'_>) -> Block<'_> {
         .title(title)
 }
 
+/// Signature Cremlyn gradient telemetry meter (`▰▰▰▰◆┄┄┄┄`) with Mint -> Butter -> Amber -> Coral ramp.
 fn mini_bar_spans(percent: f64, width: usize) -> Vec<Span<'static>> {
-    colored_bar_spans(percent, width, level_color(percent.clamp(0.0, 100.0)))
+    if width == 0 {
+        return Vec::new();
+    }
+    let clamped = percent.clamp(0.0, 100.0);
+    let lit = ((clamped / 100.0) * width as f64).round() as usize;
+    let lit = if clamped > 0.5 { lit.max(1) } else { 0 }.min(width);
+    let empty = width.saturating_sub(lit);
+
+    if lit == 0 {
+        return vec![Span::styled("┄".repeat(width), Style::default().fg(FOREST))];
+    }
+
+    let body_count = lit.saturating_sub(1);
+    let mut spans = Vec::with_capacity(5);
+    let mut run_color: Option<Color> = None;
+    let mut run_len = 0usize;
+
+    for i in 0..body_count {
+        let pos_pct = ((i + 1) as f64 / width as f64) * 100.0;
+        let seg_color = if pos_pct >= 85.0 {
+            CORAL
+        } else if pos_pct >= 65.0 {
+            AMBER
+        } else if pos_pct >= 35.0 {
+            BUTTER
+        } else {
+            MINT
+        };
+        if run_color == Some(seg_color) {
+            run_len += 1;
+        } else {
+            if let Some(c) = run_color {
+                spans.push(Span::styled("▰".repeat(run_len), Style::default().fg(c)));
+            }
+            run_color = Some(seg_color);
+            run_len = 1;
+        }
+    }
+    if let Some(c) = run_color {
+        spans.push(Span::styled("▰".repeat(run_len), Style::default().fg(c)));
+    }
+
+    // Cremlyn's signature diamond needle tip at the live reading position.
+    let tip_color = if clamped >= 85.0 {
+        CORAL
+    } else if clamped >= 65.0 {
+        AMBER
+    } else {
+        BUTTER
+    };
+    spans.push(Span::styled(
+        "◆",
+        Style::default().fg(tip_color).add_modifier(Modifier::BOLD),
+    ));
+    if empty > 0 {
+        spans.push(Span::styled("┄".repeat(empty), Style::default().fg(FOREST)));
+    }
+    spans
 }
 
+/// Single-accent Cremlyn telemetry meter (`▰▰▰▰◆┄┄┄┄`) for dedicated categories (Cache, Avail, Clock, Battery).
 fn colored_bar_spans(percent: f64, width: usize, color: Color) -> Vec<Span<'static>> {
-    const PARTIALS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    let clamped = percent.clamp(0.0, 100.0);
-    let eighths = ((clamped / 100.0) * (width * 8) as f64).round() as usize;
-    let full = (eighths / 8).min(width);
-    let rem = if full == width { 0 } else { eighths % 8 };
-
-    let mut filled = "█".repeat(full);
-    if rem > 0 {
-        filled.push(PARTIALS[rem]);
+    if width == 0 {
+        return Vec::new();
     }
-    let empty = "─".repeat(width.saturating_sub(full + usize::from(rem > 0)));
-    vec![
-        Span::styled(filled, Style::default().fg(color)),
-        Span::styled(empty, Style::default().fg(FOREST)),
-    ]
+    let clamped = percent.clamp(0.0, 100.0);
+    let lit = ((clamped / 100.0) * width as f64).round() as usize;
+    let lit = if clamped > 0.5 { lit.max(1) } else { 0 }.min(width);
+    let empty = width.saturating_sub(lit);
+
+    if lit == 0 {
+        return vec![Span::styled("┄".repeat(width), Style::default().fg(FOREST))];
+    }
+
+    let body = "▰".repeat(lit.saturating_sub(1));
+    let mut spans = Vec::with_capacity(3);
+    if !body.is_empty() {
+        spans.push(Span::styled(body, Style::default().fg(color)));
+    }
+    spans.push(Span::styled(
+        "◆",
+        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+    ));
+    if empty > 0 {
+        spans.push(Span::styled("┄".repeat(empty), Style::default().fg(FOREST)));
+    }
+    spans
 }
 
 fn battery_bar_spans(percent: u8, width: usize) -> Vec<Span<'static>> {
-    let filled_count = ((f64::from(percent.min(100)) / 100.0) * width as f64).round() as usize;
-    let filled_count = filled_count.min(width);
-    let empty_count = width - filled_count;
-    vec![
-        Span::styled(
-            "█".repeat(filled_count),
-            Style::default().fg(battery_color(percent)),
-        ),
-        Span::styled("─".repeat(empty_count), Style::default().fg(FOREST)),
-    ]
+    colored_bar_spans(f64::from(percent.min(100)), width, battery_color(percent))
 }
 
 fn share_bar_string(percent: f64) -> String {
@@ -1336,6 +4076,114 @@ fn temp_color(temp_c: f32) -> Color {
     } else {
         MINT
     }
+}
+
+fn pressure_color(avg10: f32) -> Color {
+    if avg10 >= 20.0 {
+        CORAL
+    } else if avg10 >= 5.0 {
+        AMBER
+    } else {
+        MINT
+    }
+}
+
+fn format_rate(bytes_per_sec: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes_per_sec as f64;
+    if b >= MIB {
+        format!("{:.1} MiB/s", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB/s", b / KIB)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+fn format_eta(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn is_user_or_dev_port(p: &ListeningPort) -> bool {
+    p.pid.is_some() || (p.port >= 1024 && p.port != 5355)
+}
+
+fn prioritized_ports(ports: &[ListeningPort]) -> Vec<&ListeningPort> {
+    let mut ordered: Vec<&ListeningPort> = ports.iter().collect();
+    ordered.sort_by(|a, b| {
+        let rank = |p: &ListeningPort| -> u8 {
+            if p.pid.is_some() {
+                0
+            } else if p.port >= 1024 && p.port != 5355 {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.port.cmp(&b.port))
+    });
+    ordered
+}
+
+fn format_duration_ns(ns: u64) -> String {
+    let ms = ns as f64 / 1_000_000.0;
+    if ms >= 60_000.0 {
+        format!("{:.1}m", ms / 60_000.0)
+    } else if ms >= 1_000.0 {
+        format!("{:.1}s", ms / 1_000.0)
+    } else {
+        format!("{ms:.0}ms")
+    }
+}
+
+fn well_known_port_label(port: u16) -> &'static str {
+    match port {
+        22 => "ssh",
+        53 => "dns",
+        80 => "http",
+        443 => "https",
+        631 => "cups",
+        3000 => "dev-http",
+        3306 => "mysql",
+        5173 => "vite",
+        5355 => "llmnr",
+        5432 => "postgres",
+        6379 => "redis",
+        8000 | 8080 => "http-alt",
+        27017 => "mongodb",
+        _ => "tcp",
+    }
+}
+
+fn sparkline_string(samples: &VecDeque<u64>, width: usize) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if width == 0 {
+        return String::new();
+    }
+    let slice: Vec<u64> = if samples.len() > width {
+        samples
+            .iter()
+            .skip(samples.len() - width)
+            .copied()
+            .collect()
+    } else {
+        samples.iter().copied().collect()
+    };
+    let peak = slice.iter().copied().max().unwrap_or(0).max(1);
+    let pad = width.saturating_sub(slice.len());
+    let mut out = "▁".repeat(pad);
+    for val in slice {
+        let idx = (((val as f64 / peak as f64) * 7.0).round() as usize).min(7);
+        out.push(BLOCKS[idx]);
+    }
+    out
 }
 
 fn battery_color(percent: u8) -> Color {
@@ -1380,8 +4228,9 @@ fn truncate(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use cremlyn_core::{
-        BatteryStats, ContainerInfo, DiskStats, ListeningPort, LoadAverage, MemoryStats,
-        NetworkInfo,
+        BatteryStats, ContainerInfo, CpuPowerInfo, DiskIoRate, DiskStats, ListeningPort,
+        LoadAverage, MemoryPressure, MemoryStats, NetTrafficRate, NetworkInfo, ThermalReading,
+        ToolchainInfo, ZramStats,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1401,6 +4250,27 @@ mod tests {
             cpu_usage_percent: 18.4,
             per_core_usage: vec![12.0, 24.0, 8.0, 31.0, 15.0, 19.0, 22.0, 16.0],
             cpu_temp_celsius: Some(58.0),
+            cpu_power: CpuPowerInfo {
+                cur_freq_mhz: Some(2_840),
+                max_freq_mhz: Some(4_400),
+                governor: Some(String::from("powersave")),
+                running_tasks: 2,
+                total_tasks: 1_840,
+            },
+            thermal_sensors: vec![
+                ThermalReading {
+                    label: String::from("CPU"),
+                    temp_celsius: 58.0,
+                },
+                ThermalReading {
+                    label: String::from("Wi-Fi"),
+                    temp_celsius: 36.0,
+                },
+                ThermalReading {
+                    label: String::from("Board"),
+                    temp_celsius: 45.0,
+                },
+            ],
             memory: MemoryStats {
                 total_bytes: 8 * 1024 * 1024 * 1024,
                 used_bytes: 5 * 1024 * 1024 * 1024,
@@ -1409,15 +4279,52 @@ mod tests {
                 swap_total_bytes: 8 * 1024 * 1024 * 1024,
                 swap_used_bytes: 2 * 1024 * 1024 * 1024,
             },
+            zram: Some(ZramStats {
+                orig_bytes: 3 * 1024 * 1024 * 1024,
+                compr_bytes: 1024 * 1024 * 1024,
+                ratio: 3.0,
+            }),
+            memory_pressure: Some(MemoryPressure {
+                some_avg10: 0.4,
+                some_avg60: 0.2,
+                full_avg10: 0.0,
+            }),
+            disk_io: Some(DiskIoRate {
+                device: String::from("nvme0n1"),
+                read_bytes_per_sec: 12 * 1024 * 1024,
+                write_bytes_per_sec: 3 * 1024 * 1024,
+                total_read_bytes: 12 * 1024 * 1024 * 1024,
+                total_write_bytes: 7 * 1024 * 1024 * 1024,
+            }),
             battery: Some(BatteryStats {
                 percent: 96,
                 status: String::from("Full"),
                 power_watts: Some(9.5),
+                health_percent: Some(100),
+                cycle_count: Some(55),
+                time_remaining_mins: Some(165),
             }),
             network: Some(NetworkInfo {
                 interface: String::from("wlp0s20f3"),
                 ipv4: String::from("192.168.1.58"),
             }),
+            net_traffic: Some(NetTrafficRate {
+                interface: String::from("wlp0s20f3"),
+                rx_bytes_per_sec: 512 * 1024,
+                tx_bytes_per_sec: 64 * 1024,
+                total_rx_bytes: 400 * 1024 * 1024,
+                total_tx_bytes: 45 * 1024 * 1024,
+            }),
+            toolchains: vec![
+                ToolchainInfo {
+                    name: String::from("Rust"),
+                    version: String::from("1.100"),
+                },
+                ToolchainInfo {
+                    name: String::from("Git"),
+                    version: String::from("2.49"),
+                },
+            ],
             root_disk: Some(DiskStats {
                 mount_point: String::from("/"),
                 total_bytes: 500 * 1024 * 1024 * 1024,
@@ -1463,7 +4370,7 @@ mod tests {
     fn tui_renders_full_dashboard_across_standard_and_compact_sizes()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut app = App::new(sample_status(), 1);
-        for (w, h) in [(130, 36), (80, 24)] {
+        for (w, h) in [(180, 50), (130, 36), (80, 24)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend)?;
             terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
@@ -1475,6 +4382,16 @@ mod tests {
             assert!(rendered.contains("MEMORY & STORAGE"));
             assert!(rendered.contains("DEV ENVIRONMENT"));
             assert!(rendered.contains("PROCESSES"));
+            if w >= 180 {
+                assert!(rendered.contains("2.84 GHz"));
+                assert!(rendered.contains("55 cycles"));
+                assert!(rendered.contains("ZRAM"));
+                assert!(rendered.contains("DISK IO"));
+                assert!(rendered.contains("RAM TREND"));
+                assert!(rendered.contains("TRAFFIC"));
+                assert!(rendered.contains("Rust 1.100"));
+                assert!(rendered.contains("HISTORY"));
+            }
         }
         Ok(())
     }
@@ -1550,6 +4467,309 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(confirm_rendered.contains("CONFIRM SIGTERM"));
+
+        // Verify AI chat pane renders cleanly (both welcome screen and /preview output)
+        app.overlay = Overlay::None;
+        app.right_tab = RightTab::AiChat;
+        assert!(app.chat_messages.is_empty());
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let chat_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(chat_rendered.contains("CREMLYN AI"));
+        assert!(chat_rendered.contains("/history"));
+
+        app.chat_input = String::from("/preview");
+        app.submit_chat_input(None);
+        assert_eq!(app.chat_messages.len(), 1);
+        assert!(
+            app.chat_messages[0]
+                .text
+                .contains("Redacted payload preview")
+        );
+
+        let md_spans = parse_inline_markdown("High **Swap** from `agy` process", BUTTER);
+        let joined: String = md_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!joined.contains("**"));
+        assert!(!joined.contains('`'));
+        assert!(joined.contains("Swap"));
+        assert!(joined.contains("agy"));
+
+        app.overlay = Overlay::ApproveTool(PendingToolApproval {
+            interaction_id: String::from("v1_test"),
+            model: String::from(DEFAULT_GEMINI_MODEL),
+            call_id: String::from("fc_1"),
+            tool_name: String::from("clean_dev_bloat"),
+            arguments: serde_json::json!({}),
+            action_title: String::from("Clean Dev Build Bloat"),
+            impact_preview: String::from("Delete 1 build artifact dir (899 MiB)"),
+            tools_so_far: Vec::new(),
+            redactions_applied: 0,
+        });
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let approve_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(approve_rendered.contains("AI PERMISSION REQUIRED"));
+        assert!(approve_rendered.contains("Allow & Run"));
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_kill_shows_buttons_even_on_compact_80x24_terminal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::new(sample_status(), 1);
+        app.overlay = Overlay::ConfirmKill {
+            pid: 12508,
+            name: String::from("kilo"),
+        };
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("CONFIRM SIGTERM"));
+        assert!(rendered.contains("kilo (PID 12508)"));
+        assert!(rendered.contains("Confirm"));
+        assert!(rendered.contains("Cancel"));
+        Ok(())
+    }
+
+    #[test]
+    fn typing_animation_reveals_incrementally_and_skips_cleanly() {
+        let mut app = App::new(sample_status(), 1);
+        app.chat_messages.push(ChatEntry {
+            role: ChatRole::Assistant,
+            text: String::new(),
+        });
+        app.chat_typing = Some(TypingAnimation::new(String::from(
+            "Fedora workstation healthy with 5.0 GiB used.",
+        )));
+
+        app.tick_typing();
+        assert!(app.chat_typing.is_some());
+        assert!(!app.chat_messages[0].text.is_empty());
+        assert!(app.chat_messages[0].text.len() < 45);
+
+        app.finish_typing();
+        assert!(app.chat_typing.is_none());
+        assert_eq!(
+            app.chat_messages[0].text,
+            "Fedora workstation healthy with 5.0 GiB used."
+        );
+    }
+
+    #[test]
+    fn projects_tab_and_chat_history_modal_render_cleanly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut app = App::new(sample_status(), 1);
+        app.projects_loaded = true;
+        app.projects = vec![ProjectInfo {
+            name: String::from("Cremlyn"),
+            path: PathBuf::from("/home/cee/Personal.Projects/Cremlyn"),
+            stacks: vec![String::from("Rust")],
+            git_branch: Some(String::from("main")),
+            git_dirty_count: 2,
+            active_ports: vec![3000],
+            artifact_dirs: vec![String::from("target")],
+        }];
+        app.clamp_project_selection();
+        app.right_tab = RightTab::Projects;
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let proj_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(proj_rendered.contains("DEV PROJECTS"));
+        assert!(proj_rendered.contains("Cremlyn"));
+        assert!(proj_rendered.contains("Rust"));
+
+        app.overlay = Overlay::InspectProject(app.projects[0].clone());
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let detail_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(detail_rendered.contains("PROJECT · Cremlyn"));
+
+        let mut state = TableState::default();
+        state.select(Some(0));
+        app.overlay = Overlay::ChatHistory {
+            sessions: vec![ChatSessionSummary {
+                session_id: String::from("tui-1"),
+                started_at: 1_700_000_000,
+                last_message_at: 1_700_000_120,
+                message_count: 4,
+                title: String::from("analyze fedora bloat"),
+            }],
+            state,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let hist_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(hist_rendered.contains("CHAT HISTORY"));
+        assert!(hist_rendered.contains("analyze fedora bloat"));
+        Ok(())
+    }
+
+    #[test]
+    fn port_8080_is_prioritized_rendered_and_triggers_open_toast()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut status = sample_status();
+        status.listening_ports = vec![
+            ListeningPort {
+                port: 53,
+                address: String::from("127.0.0.53"),
+                process: None,
+                pid: None,
+            },
+            ListeningPort {
+                port: 631,
+                address: String::from("127.0.0.1"),
+                process: None,
+                pid: None,
+            },
+            ListeningPort {
+                port: 3306,
+                address: String::from("127.0.0.1"),
+                process: None,
+                pid: None,
+            },
+            ListeningPort {
+                port: 4096,
+                address: String::from("127.0.0.1"),
+                process: Some(String::from("kilo")),
+                pid: Some(200),
+            },
+            ListeningPort {
+                port: 5355,
+                address: String::from("0.0.0.0"),
+                process: None,
+                pid: None,
+            },
+            ListeningPort {
+                port: 5432,
+                address: String::from("127.0.0.1"),
+                process: None,
+                pid: None,
+            },
+        ];
+        let mut app = App::new(status.clone(), 1);
+
+        // Simulate launching a localhost:8080 server while Cremlyn is running
+        status.listening_ports.push(ListeningPort {
+            port: 8080,
+            address: String::from("127.0.0.1"),
+            process: Some(String::from("node")),
+            pid: Some(9090),
+        });
+        app.update(status);
+
+        // Must notify the user via toast
+        let toast_msg = app.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
+        assert!(toast_msg.contains(":8080"));
+        assert!(toast_msg.contains("opened"));
+
+        // Must appear in DEV ENVIRONMENT even on compact 100x28 terminal with 7 total ports
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains(":8080"));
+        assert!(rendered.contains("node"));
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_tab_renders_waveform_hardware_and_clients_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use cremlyn_core::{GpuDisplayInfo, GpuProcessInfo};
+
+        let mut app = App::new(sample_status(), 1);
+        app.update_gpus(vec![GpuSnapshot {
+            card_id: String::from("card1"),
+            name: String::from("Intel TigerLake-LP GT2 [Iris Xe Graphics]"),
+            vendor: String::from("Intel"),
+            driver: String::from("i915"),
+            pci_slot: Some(String::from("0000:00:02.0")),
+            busy_percent: Some(24.5),
+            cur_freq_mhz: Some(650),
+            req_freq_mhz: Some(700),
+            min_freq_mhz: Some(100),
+            max_freq_mhz: Some(1300),
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+            temp_celsius: None,
+            power_watts: None,
+            runtime_status: Some(String::from("active")),
+            throttle_reasons: Vec::new(),
+            engines: vec![String::from("Render (rcs0)"), String::from("Video (vcs0)")],
+            displays: vec![GpuDisplayInfo {
+                connector: String::from("eDP-1"),
+                connected: true,
+                mode: Some(String::from("1920x1080")),
+            }],
+            processes: vec![GpuProcessInfo {
+                pid: 4242,
+                name: String::from("brave"),
+                memory_bytes: 128 * 1024 * 1024,
+                render_ns: 4_500_000_000,
+            }],
+        }]);
+        app.right_tab = RightTab::Gpu;
+
+        for (w, h) in [(180, 50), (120, 36), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend)?;
+            terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(rendered.contains("GPU WAVEFORM"));
+            assert!(rendered.contains("Iris Xe"));
+            assert!(rendered.contains("GPU CLIENTS"));
+            if w >= 120 {
+                assert!(rendered.contains("brave"));
+                assert!(rendered.contains("eDP-1"));
+            }
+        }
         Ok(())
     }
 }

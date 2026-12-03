@@ -13,17 +13,19 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use cremlyn_core::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_MIN_BLOAT_MIB, DEFAULT_RETENTION_DAYS,
-    DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, HistoryStore, RefreshOptions, clean_bloat,
-    collect_status_with_top, default_bloat_root, default_db_path, default_systemd_user_dir,
-    execute_refresh, install_timer, parse_window_secs, plan_refresh, plan_timer_install,
-    remove_timer, scan_bloat, timer_status,
+    DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, GeminiGateway, HistoryStore,
+    RefreshOptions, build_diagnostic_context, clean_bloat, collect_status_with_top,
+    default_bloat_root, default_db_path, default_systemd_user_dir, default_workspace_root,
+    execute_refresh, install_timer, new_chat_session_id, parse_window_secs, plan_refresh,
+    plan_timer_install, remove_timer, scan_bloat, scan_projects, timer_status,
 };
 use serde::Serialize;
 
 use ui::{
-    Palette, format_bytes, render_bloat_clean_report, render_bloat_scan, render_history_report,
-    render_refresh_plan, render_refresh_report, render_snapshot_saved, render_status,
-    render_timer_plan, render_timer_status,
+    Palette, format_bytes, render_ai_preview, render_ai_reply, render_bloat_clean_report,
+    render_bloat_scan, render_history_report, render_refresh_plan, render_refresh_report,
+    render_snapshot_saved, render_status, render_timer_plan, render_timer_status,
+    render_workspace_scan,
 };
 
 #[derive(Debug, Parser)]
@@ -52,12 +54,16 @@ enum Command {
     Refresh(RefreshArgs),
     /// Scan and optionally clean regenerable dev build artifacts (target, node_modules, .venv).
     Bloat(BloatArgs),
+    /// Inspect personal dev projects (stack, git status, active ports, build artifacts).
+    Env(EnvArgs),
     /// Capture a live workstation snapshot into local SQLite history.
     Snapshot(SnapshotArgs),
     /// Show historical trends and recent snapshots from local SQLite history.
     History(HistoryArgs),
     /// Manage the non-root systemd --user timer for automatic periodic snapshots.
     Timer(TimerArgs),
+    /// Ask Cremlyn AI (Gemini) about your workstation using redacted live vitals & 24h history.
+    Ask(AskArgs),
 }
 
 #[derive(Debug, Args)]
@@ -115,6 +121,12 @@ struct BloatArgs {
     /// Skip interactive confirmation prompt when used with --clean.
     #[arg(short = 'y', long)]
     yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct EnvArgs {
+    /// Workspace directory to scan (defaults to ~/Personal.Projects or current directory).
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +191,20 @@ enum TimerAction {
     },
 }
 
+#[derive(Debug, Args)]
+struct AskArgs {
+    /// Question for Cremlyn AI (defaults to a full workstation health diagnosis).
+    prompt: Vec<String>,
+
+    /// Preview the exact redacted diagnostic payload locally without calling the Gemini API.
+    #[arg(long)]
+    preview: bool,
+
+    /// Override the Gemini model ID (defaults to gemini-3.5-flash-lite).
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+}
+
 #[derive(Serialize)]
 struct SnapshotOutput {
     db_path: PathBuf,
@@ -201,6 +227,10 @@ fn main() -> Result<()> {
             reject_dashboard_flags(&cli.status)?;
             run_bloat(&args, cli.json, palette)
         }
+        Some(Command::Env(args)) => {
+            reject_dashboard_flags(&cli.status)?;
+            run_env(&args, cli.json, palette)
+        }
         Some(Command::Snapshot(args)) => {
             reject_dashboard_flags(&cli.status)?;
             run_snapshot(&args, cli.json, palette)
@@ -212,6 +242,10 @@ fn main() -> Result<()> {
         Some(Command::Timer(args)) => {
             reject_dashboard_flags(&cli.status)?;
             run_timer(&args, cli.json, palette)
+        }
+        Some(Command::Ask(args)) => {
+            reject_dashboard_flags(&cli.status)?;
+            run_ask(&args, cli.json, palette)
         }
     };
 
@@ -409,6 +443,21 @@ fn run_bloat(args: &BloatArgs, json: bool, palette: Palette) -> Result<()> {
     Ok(())
 }
 
+fn run_env(args: &EnvArgs, json: bool, palette: Palette) -> Result<()> {
+    let root = args.path.clone().unwrap_or_else(default_workspace_root);
+    let status = collect_status_with_top(0);
+    let scan = scan_projects(&root, &status.listening_ports)?;
+
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut stdout, &scan)?;
+        writeln!(stdout)?;
+    } else {
+        render_workspace_scan(&mut stdout, &scan, palette)?;
+    }
+    Ok(())
+}
+
 fn reject_dashboard_flags(status: &StatusArgs) -> Result<()> {
     if status.watch.is_some() || status.once {
         bail!("--watch and --once only apply to the observatory dashboard");
@@ -546,6 +595,66 @@ fn confirm_prompt(prompt: &str) -> Result<bool> {
         input.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+fn run_ask(args: &AskArgs, json: bool, palette: Palette) -> Result<()> {
+    let status = collect_status_with_top(8);
+    let store = HistoryStore::open(&default_db_path()).ok();
+    let history = store
+        .as_ref()
+        .and_then(|s| s.query_history(86_400, 10).ok());
+
+    if args.preview {
+        let bundle = build_diagnostic_context(&status, history.as_ref());
+        let mut stdout = io::stdout().lock();
+        if json {
+            serde_json::to_writer_pretty(&mut stdout, &bundle)?;
+            writeln!(stdout)?;
+        } else {
+            render_ai_preview(&mut stdout, &bundle, palette)?;
+        }
+        return Ok(());
+    }
+
+    let prompt = if args.prompt.is_empty() {
+        String::from(
+            "Diagnose my Fedora workstation health right now. Highlight any memory, swap, \
+             CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
+        )
+    } else {
+        args.prompt.join(" ")
+    };
+
+    let gateway = GeminiGateway::from_env(args.model.as_deref())?;
+    if !json {
+        writeln!(
+            io::stderr(),
+            "Asking {} with redacted workstation telemetry...",
+            gateway.model()
+        )?;
+    }
+
+    let reply = gateway.ask(&prompt, &status, history.as_ref(), None)?;
+    if let Some(ref s) = store {
+        let session_id = new_chat_session_id("cli");
+        let _ = s.record_chat_message(&session_id, "user", &prompt, None, None);
+        let _ = s.record_chat_message(
+            &session_id,
+            "assistant",
+            &reply.text,
+            Some(&reply.model),
+            reply.interaction_id.as_deref(),
+        );
+    }
+
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut stdout, &reply)?;
+        writeln!(stdout)?;
+    } else {
+        render_ai_reply(&mut stdout, &reply, palette)?;
+    }
+    Ok(())
 }
 
 fn is_broken_pipe(err: &anyhow::Error) -> bool {

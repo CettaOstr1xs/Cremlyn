@@ -1,31 +1,42 @@
 //! Core library for Cremlyn: Linux system observability and dev environment management.
 
+pub mod ai;
 pub mod bloat;
+pub mod env;
 pub mod error;
+pub mod gpu;
 pub mod refresh;
 pub mod status;
 pub mod store;
 pub mod timer;
 
+pub use ai::{
+    AgentTurn, AiReply, DEFAULT_GEMINI_MODEL, GeminiGateway, PendingToolApproval, RedactionResult,
+    ToolExecutionLog, build_diagnostic_context, default_api_key_path, normalize_model,
+    redact_secrets, resolve_api_key,
+};
 pub use bloat::{
     BloatCleanReport, BloatEntry, BloatKind, BloatScan, DEFAULT_MIN_BLOAT_MIB, clean_bloat,
     default_bloat_root, scan_bloat,
 };
+pub use env::{ProjectInfo, WorkspaceScan, default_workspace_root, scan_projects};
 pub use error::CremlynError;
+pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
 pub use refresh::{
     PlannedAction, RefreshOptions, RefreshPlan, RefreshReport, execute_refresh, plan_refresh,
 };
 pub use status::{
-    BatteryStats, ContainerInfo, DEFAULT_TOP_PROCESSES, DiskStats, ListeningPort, LiveCollector,
-    LoadAverage, MemoryStats, NetworkInfo, ProcessDetail, ProcessInfo, SystemStatus,
-    collect_memory_stats, collect_status, collect_status_with_top, collect_top_memory_processes,
-    inspect_process, terminate_process,
+    BatteryStats, ContainerInfo, CpuPowerInfo, DEFAULT_TOP_PROCESSES, DiskIoRate, DiskStats,
+    ListeningPort, LiveCollector, LoadAverage, MemoryPressure, MemoryStats, NetTrafficRate,
+    NetworkInfo, ProcessDetail, ProcessInfo, SystemStatus, ThermalReading, ToolchainInfo,
+    ZramStats, collect_memory_stats, collect_status, collect_status_with_top,
+    collect_top_memory_processes, inspect_process, terminate_process,
 };
 pub use store::{
-    AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AutoSnapshotOutcome,
+    AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AutoSnapshotOutcome, ChatSessionSummary,
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_RETENTION_DAYS, HistoryReport,
-    HistoryStore, HistorySummary, SnapshotRecord, default_db_path, detect_anomaly_note,
-    parse_window_secs,
+    HistoryStore, HistorySummary, SnapshotRecord, StoredChatMessage, default_db_path,
+    detect_anomaly_note, new_chat_session_id, parse_window_secs,
 };
 pub use timer::{
     DEFAULT_TIMER_INTERVAL_MINS, TimerInstallPlan, TimerStatus, default_systemd_user_dir,

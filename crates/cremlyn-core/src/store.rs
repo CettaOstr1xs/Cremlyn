@@ -26,7 +26,50 @@ pub const AUTO_BASELINE_COOLDOWN_SECS: i64 = 900;
 /// Minimum interval (seconds) between anomaly/event-triggered snapshots (2 min).
 pub const AUTO_EVENT_COOLDOWN_SECS: i64 = 120;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Single persisted AI chat message row stored in SQLite.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredChatMessage {
+    /// Auto-incrementing SQLite row ID.
+    pub id: i64,
+    /// Conversation session identifier grouping turns together.
+    pub session_id: String,
+    /// UTC Unix epoch timestamp in seconds.
+    pub created_at: i64,
+    /// Sender role (`"user"` or `"assistant"`).
+    pub role: String,
+    /// Plain-text message content.
+    pub content: String,
+    /// Model ID used for assistant replies, if applicable.
+    pub model: Option<String>,
+    /// Gemini Interactions API ID for multi-turn continuation, if applicable.
+    pub interaction_id: Option<String>,
+}
+
+/// Summary of one saved AI chat conversation shown in `/history`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatSessionSummary {
+    /// Unique session identifier.
+    pub session_id: String,
+    /// Earliest message timestamp in this session (Unix seconds).
+    pub started_at: i64,
+    /// Latest message timestamp in this session (Unix seconds).
+    pub last_message_at: i64,
+    /// Total message count (user + assistant) in this session.
+    pub message_count: usize,
+    /// Short preview derived from the first user prompt.
+    pub title: String,
+}
+
+/// Generate a fresh unique session ID for a new AI conversation.
+pub fn new_chat_session_id(prefix: &str) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{prefix}-{millis}-{}", std::process::id())
+}
 
 /// Outcome of an automatic snapshot check during live monitoring.
 #[derive(Debug, Clone)]
@@ -382,6 +425,136 @@ impl HistoryStore {
         })
     }
 
+    /// Persist a single chat message (`"user"` or `"assistant"`) under `session_id` in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the insert fails.
+    pub fn record_chat_message(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        model: Option<&str>,
+        interaction_id: Option<&str>,
+    ) -> Result<StoredChatMessage, CremlynError> {
+        let created_at = current_unix_secs();
+        self.conn.execute(
+            "INSERT INTO chat_messages (session_id, created_at, role, content, model, interaction_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, created_at, role, content, model, interaction_id],
+        )?;
+        Ok(StoredChatMessage {
+            id: self.conn.last_insert_rowid(),
+            session_id: session_id.to_string(),
+            created_at,
+            role: role.to_string(),
+            content: content.to_string(),
+            model: model.map(ToString::to_string),
+            interaction_id: interaction_id.map(ToString::to_string),
+        })
+    }
+
+    /// List past AI chat sessions ordered most-recently-active first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the query fails.
+    pub fn list_chat_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ChatSessionSummary>, CremlynError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                m.session_id,
+                MIN(m.created_at) AS started_at,
+                MAX(m.created_at) AS last_message_at,
+                COUNT(*)          AS msg_count,
+                COALESCE(
+                    (SELECT u.content FROM chat_messages u
+                     WHERE u.session_id = m.session_id AND u.role = 'user'
+                     ORDER BY u.id ASC LIMIT 1),
+                    (SELECT a.content FROM chat_messages a
+                     WHERE a.session_id = m.session_id
+                     ORDER BY a.id ASC LIMIT 1),
+                    'Untitled chat'
+                ) AS title
+             FROM chat_messages m
+             GROUP BY m.session_id
+             ORDER BY last_message_at DESC, MAX(m.id) DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let count: i64 = row.get(3)?;
+                let raw_title: String = row.get(4)?;
+                let first_line = raw_title
+                    .lines()
+                    .next()
+                    .unwrap_or(&raw_title)
+                    .trim()
+                    .to_string();
+                Ok(ChatSessionSummary {
+                    session_id: row.get(0)?,
+                    started_at: row.get(1)?,
+                    last_message_at: row.get(2)?,
+                    message_count: usize::try_from(count).unwrap_or(0),
+                    title: first_line,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
+    }
+
+    /// Load up to `limit` messages for a specific `session_id` in chronological order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the query fails.
+    pub fn load_chat_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredChatMessage>, CremlynError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, created_at, role, content, model, interaction_id
+             FROM chat_messages
+             WHERE session_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let mut rows: Vec<StoredChatMessage> = stmt
+            .query_map(params![session_id, limit as i64], |row| {
+                Ok(StoredChatMessage {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    created_at: row.get(2)?,
+                    role: row.get(3)?,
+                    content: row.get(4)?,
+                    model: row.get(5)?,
+                    interaction_id: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Delete all messages belonging to a specific `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the delete fails.
+    pub fn delete_chat_session(&self, session_id: &str) -> Result<usize, CremlynError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM chat_messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(deleted)
+    }
+
     fn prune_older_than(&self, now_secs: i64, retention_days: u64) -> Result<usize, CremlynError> {
         if retention_days == 0 {
             return Ok(0);
@@ -407,7 +580,7 @@ impl HistoryStore {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
 
-        if version < SCHEMA_VERSION {
+        if version < 1 {
             self.conn.execute_batch(
                 "BEGIN;
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -434,6 +607,35 @@ impl HistoryStore {
                 CREATE INDEX IF NOT EXISTS idx_snapshots_captured_at
                     ON snapshots(captured_at);
                 PRAGMA user_version = 1;
+                COMMIT;",
+            )?;
+        }
+
+        if version < 2 {
+            self.conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at     INTEGER NOT NULL,
+                    role           TEXT    NOT NULL,
+                    content        TEXT    NOT NULL,
+                    model          TEXT,
+                    interaction_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_created_at
+                    ON chat_messages(created_at);
+                PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
+        }
+
+        if version < SCHEMA_VERSION {
+            self.conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE chat_messages ADD COLUMN session_id TEXT NOT NULL DEFAULT 'legacy';
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
+                    ON chat_messages(session_id, id);
+                PRAGMA user_version = 3;
                 COMMIT;",
             )?;
         }
@@ -675,6 +877,8 @@ mod tests {
             cpu_usage_percent: cpu,
             per_core_usage: vec![cpu; 8],
             cpu_temp_celsius: Some(55.0),
+            cpu_power: Default::default(),
+            thermal_sensors: Vec::new(),
             memory: MemoryStats {
                 total_bytes: 8 * GIB,
                 used_bytes: mem_used_gib * GIB,
@@ -683,12 +887,20 @@ mod tests {
                 swap_total_bytes: 8 * GIB,
                 swap_used_bytes: GIB,
             },
+            zram: None,
+            memory_pressure: None,
+            disk_io: None,
             battery: Some(BatteryStats {
                 percent: 90,
                 status: String::from("Discharging"),
                 power_watts: Some(10.0),
+                health_percent: Some(100),
+                cycle_count: Some(55),
+                time_remaining_mins: Some(140),
             }),
             network: None,
+            net_traffic: None,
+            toolchains: Vec::new(),
             root_disk: Some(DiskStats {
                 mount_point: String::from("/"),
                 total_bytes: 500 * GIB,
@@ -797,6 +1009,37 @@ mod tests {
 
         let hist = store.query_history_at(86_400, 10, t0 + 180 + 960)?;
         assert_eq!(hist.summary.sample_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_sessions_list_load_and_delete_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let store = HistoryStore::open_in_memory()?;
+        store.record_chat_message("s-1", "user", "first question", None, None)?;
+        store.record_chat_message(
+            "s-1",
+            "assistant",
+            "first answer",
+            Some("gemini-3.5-flash-lite"),
+            Some("v1_int_1"),
+        )?;
+        store.record_chat_message("s-2", "user", "second thread", None, None)?;
+
+        let sessions = store.list_chat_sessions(10)?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].session_id, "s-2");
+        assert_eq!(sessions[0].title, "second thread");
+        assert_eq!(sessions[1].session_id, "s-1");
+        assert_eq!(sessions[1].message_count, 2);
+
+        let loaded = store.load_chat_session("s-1", 50)?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].role, "user");
+        assert_eq!(loaded[1].interaction_id.as_deref(), Some("v1_int_1"));
+
+        let removed = store.delete_chat_session("s-1")?;
+        assert_eq!(removed, 2);
+        assert_eq!(store.list_chat_sessions(10)?.len(), 1);
         Ok(())
     }
 }

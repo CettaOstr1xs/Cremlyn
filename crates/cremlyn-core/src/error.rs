@@ -13,6 +13,10 @@ pub enum CremlynError {
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
 
+    /// Gemini AI gateway error (missing API key, HTTP error, or malformed response).
+    #[error("ai gateway error: {0}")]
+    Ai(String),
+
     /// System inspection or host metadata query failed.
     #[error("system query failed: {0}")]
     System(String),

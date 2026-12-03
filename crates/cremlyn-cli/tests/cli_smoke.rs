@@ -14,9 +14,11 @@ fn help_flag_lists_status_and_refresh() -> Result<(), Box<dyn std::error::Error>
     assert!(stdout.contains("status"));
     assert!(stdout.contains("refresh"));
     assert!(stdout.contains("bloat"));
+    assert!(stdout.contains("env"));
     assert!(stdout.contains("snapshot"));
     assert!(stdout.contains("history"));
     assert!(stdout.contains("timer"));
+    assert!(stdout.contains("ask"));
     Ok(())
 }
 
@@ -203,6 +205,57 @@ fn snapshot_and_history_persist_to_isolated_sqlite_db() -> Result<(), Box<dyn st
             .and_then(|v| v.as_bool())
             .is_some()
     );
+
+    std::fs::remove_dir_all(&temp)?;
+    Ok(())
+}
+
+#[test]
+fn ask_preview_outputs_redacted_telemetry_offline() -> Result<(), Box<dyn std::error::Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["ask", "--preview", "--json"])
+        .output()?;
+    assert!(out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(text.contains("CPU:"));
+    assert!(text.contains("RAM:"));
+    assert!(val.get("redactions").and_then(|v| v.as_u64()).is_some());
+    Ok(())
+}
+
+#[test]
+fn env_scans_temp_workspace_json_and_human() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("cremlyn-cli-env-{}", std::process::id()));
+    let rust_proj = temp.join("cremlyn-demo");
+    std::fs::create_dir_all(rust_proj.join("target"))?;
+    std::fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["env", "--json"])
+        .arg(&temp)
+        .output()?;
+    assert!(json_out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
+    assert_eq!(
+        val.pointer("/projects/0/name").and_then(|v| v.as_str()),
+        Some("cremlyn-demo")
+    );
+    assert_eq!(
+        val.pointer("/projects/0/stacks/0").and_then(|v| v.as_str()),
+        Some("Rust")
+    );
+
+    let human_out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .arg("env")
+        .arg(&temp)
+        .output()?;
+    assert!(human_out.status.success());
+    let text = String::from_utf8(human_out.stdout)?;
+    assert!(text.contains("DEV WORKSPACE"));
+    assert!(text.contains("cremlyn-demo"));
+    assert!(text.contains("Rust"));
+    assert!(!text.contains('\x1b'));
 
     std::fs::remove_dir_all(&temp)?;
     Ok(())
