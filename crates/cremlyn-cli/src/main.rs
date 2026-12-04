@@ -15,19 +15,19 @@ use cremlyn_core::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_MIN_BLOAT_MIB, DEFAULT_RETENTION_DAYS,
     DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, GeminiGateway, HistoryStore,
     RefreshOptions, RemoteTarget, build_diagnostic_context, clean_bloat, collect_status_with_top,
-    default_bloat_root, default_db_path, default_systemd_user_dir, diff_remote,
-    discover_all_remotes, discover_project_remote, execute_refresh, install_timer,
-    load_workspace_roots, new_chat_session_id, parse_window_secs, plan_refresh, plan_timer_install,
-    pull_remote_changes, remove_timer, scan_bloat, scan_projects, scan_workspaces, timer_status,
-    upload_pending,
+    default_bloat_root, default_db_path, default_systemd_user_dir, diff_git_repo, diff_remote,
+    discover_all_remotes, discover_project_remote, execute_refresh, git_pull_repo, git_push_repo,
+    install_timer, load_workspace_roots, new_chat_session_id, parse_window_secs, plan_refresh,
+    plan_timer_install, pull_remote_changes, remove_timer, scan_bloat, scan_projects,
+    scan_workspaces, timer_status, upload_pending,
 };
 use serde::Serialize;
 
 use ui::{
     Palette, format_bytes, render_ai_preview, render_ai_reply, render_bloat_clean_report,
-    render_bloat_scan, render_history_report, render_pull_report, render_refresh_plan,
-    render_refresh_report, render_remote_sites, render_snapshot_saved, render_status,
-    render_sync_diff, render_timer_plan, render_timer_status, render_upload_report,
+    render_bloat_scan, render_git_sync_diff, render_history_report, render_pull_report,
+    render_refresh_plan, render_refresh_report, render_remote_sites, render_snapshot_saved,
+    render_status, render_sync_diff, render_timer_plan, render_timer_status, render_upload_report,
     render_workspace_scan,
 };
 
@@ -163,6 +163,20 @@ struct SyncArgs {
 enum SyncAction {
     /// List all discovered VS Code SFTP, FileZilla, and linked Cremlyn remotes.
     Sites,
+    /// Fetch and compare local Git modified/new files against upstream (flags conflicts & pull-first).
+    Git {
+        /// Local Git repository path (defaults to current working directory).
+        path: Option<PathBuf>,
+        /// Preview and pull incoming upstream commits (`git pull --no-edit`).
+        #[arg(long)]
+        pull: bool,
+        /// Preview and push local ahead commits (`git push`, never `--force`).
+        #[arg(long)]
+        push: bool,
+        /// Skip interactive confirmation prompt when used with --pull or --push.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -501,17 +515,115 @@ fn run_env(args: &EnvArgs, json: bool, palette: Palette) -> Result<()> {
 }
 
 fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
-    if matches!(args.action, Some(SyncAction::Sites)) {
-        let remotes = discover_all_remotes();
-        let targets: Vec<RemoteTarget> = remotes.into_iter().map(|r| r.target).collect();
-        let mut stdout = io::stdout().lock();
-        if json {
-            serde_json::to_writer_pretty(&mut stdout, &targets)?;
-            writeln!(stdout)?;
-        } else {
-            render_remote_sites(&mut stdout, &targets, palette)?;
+    match &args.action {
+        Some(SyncAction::Sites) => {
+            let remotes = discover_all_remotes();
+            let targets: Vec<RemoteTarget> = remotes.into_iter().map(|r| r.target).collect();
+            let mut stdout = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut stdout, &targets)?;
+                writeln!(stdout)?;
+            } else {
+                render_remote_sites(&mut stdout, &targets, palette)?;
+            }
+            return Ok(());
         }
-        return Ok(());
+        Some(SyncAction::Git {
+            path,
+            pull,
+            push,
+            yes,
+        }) => {
+            let repo_dir = path
+                .clone()
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let report = diff_git_repo(&repo_dir)?;
+            if *pull {
+                if report.behind_commits == 0 && report.conflict_count == 0 {
+                    let mut stdout = io::stdout().lock();
+                    if json {
+                        serde_json::to_writer_pretty(&mut stdout, &report)?;
+                        writeln!(stdout)?;
+                    } else {
+                        render_git_sync_diff(&mut stdout, &report, palette)?;
+                    }
+                    return Ok(());
+                }
+                if json && !*yes {
+                    bail!("non-interactive --json sync git --pull requires --yes");
+                }
+                if !json {
+                    let mut stdout = io::stdout().lock();
+                    render_git_sync_diff(&mut stdout, &report, palette)?;
+                    stdout.flush()?;
+                }
+                if !*yes
+                    && !confirm_prompt(&format!(
+                        "Pull {} commit(s) into {} ({})? [y/N]: ",
+                        report.behind_commits, report.repo_name, report.branch
+                    ))?
+                {
+                    writeln!(io::stderr(), "Git pull cancelled.")?;
+                    return Ok(());
+                }
+                let action = git_pull_repo(&repo_dir)?;
+                let mut stdout = io::stdout().lock();
+                if json {
+                    serde_json::to_writer_pretty(&mut stdout, &action)?;
+                    writeln!(stdout)?;
+                } else {
+                    writeln!(stdout, "✓ {}", action.summary)?;
+                }
+                return Ok(());
+            }
+            if *push {
+                if report.ahead_commits == 0 {
+                    let mut stdout = io::stdout().lock();
+                    if json {
+                        serde_json::to_writer_pretty(&mut stdout, &report)?;
+                        writeln!(stdout)?;
+                    } else {
+                        render_git_sync_diff(&mut stdout, &report, palette)?;
+                    }
+                    return Ok(());
+                }
+                if json && !*yes {
+                    bail!("non-interactive --json sync git --push requires --yes");
+                }
+                if !json {
+                    let mut stdout = io::stdout().lock();
+                    render_git_sync_diff(&mut stdout, &report, palette)?;
+                    stdout.flush()?;
+                }
+                if !*yes
+                    && !confirm_prompt(&format!(
+                        "Push {} commit(s) from {} ({})? [y/N]: ",
+                        report.ahead_commits, report.repo_name, report.branch
+                    ))?
+                {
+                    writeln!(io::stderr(), "Git push cancelled.")?;
+                    return Ok(());
+                }
+                let action = git_push_repo(&repo_dir)?;
+                let mut stdout = io::stdout().lock();
+                if json {
+                    serde_json::to_writer_pretty(&mut stdout, &action)?;
+                    writeln!(stdout)?;
+                } else {
+                    writeln!(stdout, "✓ {}", action.summary)?;
+                }
+                return Ok(());
+            }
+            let mut stdout = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut stdout, &report)?;
+                writeln!(stdout)?;
+            } else {
+                render_git_sync_diff(&mut stdout, &report, palette)?;
+            }
+            return Ok(());
+        }
+        None => {}
     }
 
     let project_dir = args

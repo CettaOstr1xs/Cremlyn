@@ -4,6 +4,7 @@ pub mod ai;
 pub mod bloat;
 pub mod env;
 pub mod error;
+pub mod git_sync;
 pub mod gpu;
 pub mod refresh;
 pub mod remote;
@@ -12,9 +13,9 @@ pub mod store;
 pub mod timer;
 
 pub use ai::{
-    AgentTurn, AiReply, DEFAULT_GEMINI_MODEL, GeminiGateway, PendingToolApproval, RedactionResult,
-    ToolExecutionLog, build_diagnostic_context, default_api_key_path, normalize_model,
-    redact_secrets, resolve_api_key,
+    AgentTurn, AiEffort, AiModelPreset, AiReply, DEFAULT_GEMINI_MODEL, GeminiGateway,
+    PendingToolApproval, RedactionResult, ToolExecutionLog, build_diagnostic_context,
+    curated_ai_models, default_api_key_path, normalize_model, redact_secrets, resolve_api_key,
 };
 pub use bloat::{
     BloatCleanReport, BloatEntry, BloatKind, BloatScan, DEFAULT_MIN_BLOAT_MIB, clean_bloat,
@@ -26,6 +27,10 @@ pub use env::{
     scan_workspaces,
 };
 pub use error::CremlynError;
+pub use git_sync::{
+    GitActionReport, GitSyncItem, GitSyncItemKind, GitSyncReport, diff_git_repo, git_commit_all,
+    git_pull_repo, git_push_repo,
+};
 pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
 pub use refresh::{
     PlannedAction, RefreshOptions, RefreshPlan, RefreshReport, execute_refresh, plan_refresh,

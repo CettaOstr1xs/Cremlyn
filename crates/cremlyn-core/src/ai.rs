@@ -3,6 +3,8 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bloat::{DEFAULT_MIN_BLOAT_MIB, clean_bloat, default_bloat_root, scan_bloat};
-use crate::env::{load_workspace_roots, scan_workspaces};
+use crate::env::{expand_tilde, load_workspace_roots, scan_workspaces};
 use crate::error::CremlynError;
 use crate::refresh::{RefreshOptions, execute_refresh, plan_refresh};
 use crate::status::{SystemStatus, inspect_process, terminate_process};
@@ -24,22 +26,30 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const FALLBACK_GEMINI_MODEL: &str = "gemini-4-hydrogen";
 const INTERACTIONS_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1/interactions";
 const API_REVISION: &str = "2026-05-20";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
+const WEB_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_DELAY_503: Duration = Duration::from_millis(1_500);
-const MAX_TOOL_ROUNDS: usize = 5;
+const MAX_TOOL_ROUNDS: usize = 8;
 
 const SYSTEM_INSTRUCTION: &str = "\
-You are Cremlyn AI, an autonomous Fedora Linux workstation diagnostics and dev-environment agent \
-running inside a terminal dashboard. \
-You have read-only diagnostic tools (scan_dev_bloat, check_cache_bloat, list_projects, \
-query_history, inspect_process, check_systemd_errors, check_dnf_updates) that execute automatically — \
-USE THEM proactively whenever the user asks to analyze bloat, caches, projects, logs, processes, \
-updates, or trends instead of guessing or telling them to run basic read commands manually. \
-You also have permission-gated action tools (clean_dev_bloat, terminate_process, \
-refresh_workstation) that always pause for explicit user confirmation before mutating anything; \
-only invoke them when the user asks you to fix/clean/kill something. \
-Never assume raw shell commands will auto-execute. Keep replies concise, concrete, and structured \
-with short bullets for a terminal chat pane.";
+You are Cremlyn AI, a full-capability general-purpose developer and Fedora Linux workstation \
+agent running inside the Cremlyn terminal dashboard. \
+You are NOT limited to system monitoring — help the user with ANY task: coding, web research, \
+inspecting websites or GitHub repos, installing skills/packages, debugging projects, file edits, \
+devops, or Fedora workstation diagnostics. \
+You have automatic read-only tools: \
+web_search, fetch_url, list_projects, list_directory, read_file, search_files, scan_dev_bloat, \
+check_cache_bloat, query_history, inspect_process, check_systemd_errors, and check_dnf_updates. \
+USE THEM proactively whenever the user asks about a URL, website, GitHub repo, project file, \
+codebase, or system state instead of guessing or saying you cannot browse/access files. \
+You also have confirmation-gated action tools: \
+run_command, write_file, clean_dev_bloat, terminate_process, and refresh_workstation. \
+These ALWAYS pause and show the user an interactive approval modal before executing anything; \
+use them proactively whenever the user asks you to install a skill/package, clone a repo, edit a \
+file, run a command, clean bloat, or kill a process (never claim you cannot run commands or install \
+repos — propose the exact tool call so the user can approve it with one keypress!). \
+STRICT RULE: Never use emojis or pictographs anywhere in your replies — use plain text only. \
+Keep replies concise, concrete, and formatted cleanly for a terminal chat pane.";
 
 /// Result of scrubbing secrets and personal paths from outbound text.
 #[derive(Debug, Clone, Serialize)]
@@ -106,32 +116,164 @@ pub enum AgentTurn {
     NeedsApproval(PendingToolApproval),
 }
 
-/// Concrete synchronous HTTP client & tool-calling agent for the Gemini v1 Interactions API.
+/// Reasoning effort level controlling thinking mode and latency on Gemini models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiEffort {
+    /// Instant / minimal thinking (`low` on Gemini). Fastest replies.
+    #[default]
+    Low,
+    /// Balanced thinking (`medium` on Gemini).
+    Medium,
+    /// Deep multi-step reasoning (`high` on Gemini).
+    High,
+}
+
+impl AiEffort {
+    /// Short lowercase label for status badges and `/effort`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Human-readable description for the interactive `/effort` picker.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Low => "Fast / minimal thinking (lowest latency)",
+            Self::Medium => "Balanced reasoning (moderate thinking budget)",
+            Self::High => "Deep reasoning (extended thinking & analysis)",
+        }
+    }
+
+    /// All effort tiers in display order.
+    pub fn all() -> [Self; 3] {
+        [Self::Low, Self::Medium, Self::High]
+    }
+
+    /// Parse user input like `low`/`fast`/`off`, `medium`/`med`/`balanced`, `high`/`deep`/`think`.
+    pub fn parse_input(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "fast" | "instant" | "off" | "minimal" | "none" => Some(Self::Low),
+            "medium" | "med" | "balanced" | "default" | "normal" => Some(Self::Medium),
+            "high" | "deep" | "think" | "thinking" | "max" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn gemini_thinking_level(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Curated model entry shown in the interactive `/model` picker.
+#[derive(Debug, Clone)]
+pub struct AiModelPreset {
+    /// Exact API model identifier.
+    pub id: &'static str,
+    /// Short provider label (`Google Gemini`).
+    pub provider_label: &'static str,
+    /// Concise role / speed summary.
+    pub summary: &'static str,
+    /// Whether the Gemini API key is currently configured.
+    pub key_ready: bool,
+}
+
+/// Return curated Google Gemini models available in Cremlyn along with live API-key readiness.
+pub fn curated_ai_models() -> Vec<AiModelPreset> {
+    let has_gemini = resolve_api_key().is_some();
+    vec![
+        AiModelPreset {
+            id: DEFAULT_GEMINI_MODEL,
+            provider_label: "Google Gemini",
+            summary: "Default · fastest 3.5 Flash-Lite, lowest latency",
+            key_ready: has_gemini,
+        },
+        AiModelPreset {
+            id: "gemini-4-hydrogen",
+            provider_label: "Google Gemini",
+            summary: "Gemini 4 Hydrogen · balanced agentic & multimodal",
+            key_ready: has_gemini,
+        },
+        AiModelPreset {
+            id: "gemini-4-neon",
+            provider_label: "Google Gemini",
+            summary: "Gemini 4 Neon · frontier intelligence, fast reply",
+            key_ready: has_gemini,
+        },
+        AiModelPreset {
+            id: "gemini-4-carbon",
+            provider_label: "Google Gemini",
+            summary: "Gemini 4 Carbon · deepest reasoning & research",
+            key_ready: has_gemini,
+        },
+    ]
+}
+
+/// Concrete synchronous HTTP client & tool-calling agent for the Google Gemini v1 Interactions API.
 #[derive(Debug, Clone)]
 pub struct GeminiGateway {
     api_key: String,
     model: String,
+    effort: AiEffort,
 }
 
 impl GeminiGateway {
     /// Create a gateway using `GEMINI_API_KEY` / `GOOGLE_API_KEY` or `~/.config/cremlyn/gemini.key`.
     ///
+    /// Defaults to [`DEFAULT_GEMINI_MODEL`] (`gemini-3.5-flash-lite`) when no override is given.
+    ///
     /// # Errors
     ///
-    /// Returns [`CremlynError::Ai`] if no API key is configured.
+    /// Returns [`CremlynError::Ai`] if no Gemini API key is configured.
     pub fn from_env(model_override: Option<&str>) -> Result<Self, CremlynError> {
+        let explicit = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                env::var("CREMLYN_AI_MODEL")
+                    .ok()
+                    .or_else(|| env::var("CREMLYN_GEMINI_MODEL").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let model = match explicit {
+            Some(req) => normalize_model(&req),
+            None => String::from(DEFAULT_GEMINI_MODEL),
+        };
+
         let api_key = resolve_api_key().ok_or_else(|| {
             CremlynError::Ai(format!(
-                "missing Gemini API key — export GEMINI_API_KEY or save it to {}",
+                "missing Gemini API key for `{model}` — export GEMINI_API_KEY or save it to {}",
                 default_api_key_path().display()
             ))
         })?;
-        let requested = model_override
-            .map(ToString::to_string)
-            .or_else(|| env::var("CREMLYN_GEMINI_MODEL").ok())
-            .unwrap_or_else(|| String::from(DEFAULT_GEMINI_MODEL));
-        let model = normalize_model(&requested);
-        Ok(Self { api_key, model })
+
+        Ok(Self {
+            api_key,
+            model,
+            effort: AiEffort::default(),
+        })
+    }
+
+    /// Override the reasoning effort level on this gateway.
+    #[must_use]
+    pub fn with_effort(mut self, effort: AiEffort) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    /// Active reasoning effort level.
+    pub fn effort(&self) -> AiEffort {
+        self.effort
     }
 
     /// Model ID configured on this gateway.
@@ -182,9 +324,39 @@ impl GeminiGateway {
         history: Option<&HistoryReport>,
         previous_interaction_id: Option<&str>,
     ) -> Result<AgentTurn, CremlynError> {
+        let mut noop = |_: &str| {};
+        self.run_agent_turn_with_progress(
+            user_prompt,
+            status,
+            history,
+            previous_interaction_id,
+            &mut noop,
+        )
+    }
+
+    /// Like [`Self::run_agent_turn`], emitting live human-readable progress messages
+    /// as prompts are sent, local tools execute, and responses are synthesized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Ai`] on HTTP failure, non-2xx API error, or malformed output.
+    pub fn run_agent_turn_with_progress(
+        &self,
+        user_prompt: &str,
+        status: &SystemStatus,
+        history: Option<&HistoryReport>,
+        previous_interaction_id: Option<&str>,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<AgentTurn, CremlynError> {
         let context = build_diagnostic_context(status, history);
         let prompt_clean = redact_secrets(user_prompt);
         let redactions = context.redactions + prompt_clean.redactions;
+
+        on_progress(&describe_initial_progress(
+            &self.model,
+            self.effort,
+            &prompt_clean.text,
+        ));
 
         let combined_input = format!(
             "=== Workstation Telemetry (Redacted) ===\n{}\n=== User Question ===\n{}",
@@ -197,6 +369,7 @@ impl GeminiGateway {
             self.model.clone(),
             Vec::new(),
             redactions,
+            on_progress,
         )
     }
 
@@ -210,18 +383,42 @@ impl GeminiGateway {
         pending: &PendingToolApproval,
         approved: bool,
     ) -> Result<AgentTurn, CremlynError> {
+        let mut noop = |_: &str| {};
+        self.resolve_approval_with_progress(pending, approved, &mut noop)
+    }
+
+    /// Like [`Self::resolve_approval`], emitting live progress status updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Ai`] on HTTP failure or malformed follow-up output.
+    pub fn resolve_approval_with_progress(
+        &self,
+        pending: &PendingToolApproval,
+        approved: bool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<AgentTurn, CremlynError> {
         let mut tools_used = pending.tools_so_far.clone();
         let mut redactions = pending.redactions_applied;
 
         let (result_json, is_error) = if approved {
+            on_progress(&format!(
+                "Running approved action: {}...",
+                pending.action_title
+            ));
             match execute_approved_mutating_tool(&pending.tool_name, &pending.arguments) {
                 Ok((summary, output)) => {
                     let clean = redact_secrets(&output);
                     redactions += clean.redactions;
                     tools_used.push(ToolExecutionLog {
                         tool: pending.tool_name.clone(),
-                        summary,
+                        summary: summary.clone(),
                     });
+                    on_progress(&format!(
+                        "Sending `{}` result ({summary}) to {}...",
+                        pending.tool_name,
+                        short_model_name(&pending.model)
+                    ));
                     (clean.text, false)
                 }
                 Err(err) => {
@@ -229,6 +426,10 @@ impl GeminiGateway {
                         tool: pending.tool_name.clone(),
                         summary: format!("failed: {err}"),
                     });
+                    on_progress(&format!(
+                        "Reporting tool error to {}...",
+                        short_model_name(&pending.model)
+                    ));
                     (format!("Error executing tool: {err}"), true)
                 }
             }
@@ -237,6 +438,10 @@ impl GeminiGateway {
                 tool: pending.tool_name.clone(),
                 summary: String::from("denied by user"),
             });
+            on_progress(&format!(
+                "Notifying {} that action was cancelled...",
+                short_model_name(&pending.model)
+            ));
             (
                 String::from(
                     "User explicitly DENIED permission for this action. Acknowledge politely and \
@@ -260,6 +465,7 @@ impl GeminiGateway {
             pending.model.clone(),
             tools_used,
             redactions,
+            on_progress,
         )
     }
 
@@ -270,6 +476,7 @@ impl GeminiGateway {
         mut active_model: String,
         mut tools_used: Vec<ToolExecutionLog>,
         mut redactions: usize,
+        on_progress: &mut dyn FnMut(&str),
     ) -> Result<AgentTurn, CremlynError> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
@@ -285,9 +492,11 @@ impl GeminiGateway {
                 &agent,
                 &self.api_key,
                 &active_model,
+                self.effort,
                 &next_input,
                 &tools_schema,
                 prev_id.as_deref(),
+                on_progress,
             )?;
             active_model = used_model;
 
@@ -315,6 +524,7 @@ impl GeminiGateway {
             };
 
             let mut results_payload = Vec::new();
+            let mut last_tool_note = String::new();
 
             for call in calls {
                 if is_mutating_tool(&call.name) {
@@ -333,6 +543,8 @@ impl GeminiGateway {
                     }));
                 }
 
+                on_progress(&describe_tool_progress(&call.name, &call.arguments));
+
                 let (text_out, is_error, summary) =
                     match execute_readonly_tool(&call.name, &call.arguments) {
                         Ok((summary, raw_output)) => {
@@ -343,6 +555,7 @@ impl GeminiGateway {
                         Err(err) => (format!("Tool error: {err}"), true, format!("error: {err}")),
                     };
 
+                last_tool_note = format!("{} ({summary})", call.name);
                 tools_used.push(ToolExecutionLog {
                     tool: call.name.clone(),
                     summary,
@@ -357,6 +570,10 @@ impl GeminiGateway {
                 }));
             }
 
+            on_progress(&format!(
+                "Synthesizing reply with {} from {last_tool_note}...",
+                short_model_name(&active_model)
+            ));
             prev_id = Some(current_id);
             next_input = Value::Array(results_payload);
         }
@@ -367,8 +584,174 @@ impl GeminiGateway {
     }
 }
 
+fn short_model_name(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+fn describe_initial_progress(model: &str, effort: AiEffort, prompt: &str) -> String {
+    let short_m = short_model_name(model);
+    let compact: String = prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(42)
+        .collect();
+    let snippet = if prompt.trim().chars().count() > 42 {
+        format!("{compact}…")
+    } else {
+        compact
+    };
+    let verb = match effort {
+        AiEffort::Low => "Asking",
+        AiEffort::Medium => "Thinking with",
+        AiEffort::High => "Deep-thinking with",
+    };
+    if snippet.is_empty() {
+        format!("{verb} {short_m}...")
+    } else {
+        format!("{verb} {short_m} about \"{snippet}\"...")
+    }
+}
+
+fn describe_tool_progress(tool_name: &str, args: &Value) -> String {
+    match tool_name {
+        "fetch_url" => match args.get("url").and_then(Value::as_str) {
+            Some(url) => format!("Fetching {}...", truncate_inline(url, 48)),
+            None => String::from("Fetching web page..."),
+        },
+        "web_search" => match args.get("query").and_then(Value::as_str) {
+            Some(q) => format!("Searching web for \"{}\"...", truncate_inline(q, 40)),
+            None => String::from("Searching the web..."),
+        },
+        "read_file" => match args.get("path").and_then(Value::as_str) {
+            Some(p) => format!("Reading {}...", truncate_inline(p, 44)),
+            None => String::from("Reading local file..."),
+        },
+        "list_directory" => match args.get("path").and_then(Value::as_str) {
+            Some(p) => format!("Listing {}...", truncate_inline(p, 44)),
+            None => String::from("Listing directory..."),
+        },
+        "search_files" => match args.get("pattern").and_then(Value::as_str) {
+            Some(pat) => format!("Searching files for \"{}\"...", truncate_inline(pat, 36)),
+            None => String::from("Searching project files..."),
+        },
+        "list_projects" => String::from("Scanning your workspace projects & git status..."),
+        "scan_dev_bloat" => String::from("Scanning build artifacts (target/, node_modules/)..."),
+        "check_cache_bloat" => String::from("Measuring largest directories in ~/.cache..."),
+        "query_history" => {
+            let since = args.get("since").and_then(Value::as_str).unwrap_or("24h");
+            format!("Querying local SQLite telemetry history ({since})...")
+        }
+        "inspect_process" => match args.get("pid").and_then(Value::as_u64) {
+            Some(pid) => format!("Inspecting process PID {pid}..."),
+            None => String::from("Inspecting process details..."),
+        },
+        "check_systemd_errors" => String::from("Reading recent user journalctl errors..."),
+        "check_dnf_updates" => String::from("Checking pending Fedora dnf5 updates..."),
+        other => format!("Running tool `{other}`..."),
+    }
+}
+
+fn truncate_inline(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
 fn tool_declarations() -> Value {
     json!([
+        {
+            "type": "function",
+            "name": "fetch_url",
+            "description": "Read-only: Fetch any public http:// or https:// web page, API, documentation page, or GitHub repo/README and return its title, meta description, and cleaned readable text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Public http:// or https:// URL to fetch (e.g. https://app.clloo.com/ or https://github.com/owner/repo)."
+                    }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "web_search",
+            "description": "Read-only: Search the public web for websites, GitHub repositories, libraries, skills, documentation, or current information. Returns titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query string."
+                    }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "list_directory",
+            "description": "Read-only: List files and subdirectories inside a local folder (supports ~ paths).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path to list (e.g. ~/Personal.Projects/Cremlyn)."
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "read_file",
+            "description": "Read-only: Read numbered lines from a local text/code/config file (supports ~ paths; blocks secret key/.env files automatically).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path to read."
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based start line (defaults to 1)."
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based inclusive end line (defaults to start_line + 199)."
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "search_files",
+            "description": "Read-only: Case-insensitive text search across files inside a local directory (skips .git, node_modules, target, vendor).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Root directory to search (supports ~ paths)."
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": "Text substring to search for."
+                    }
+                },
+                "required": ["path", "pattern"]
+            }
+        },
         {
             "type": "function",
             "name": "scan_dev_bloat",
@@ -494,6 +877,44 @@ fn tool_declarations() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "type": "function",
+            "name": "write_file",
+            "description": "HIGH RISK (asks user permission first): Create or update a text/code/config file inside the user's home/project directory. Always previews path & content for user approval before writing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Destination file path under ~ (creates parent directories if needed)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full text content to write to the file."
+                    }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "run_command",
+            "description": "HIGH RISK (asks user permission first): Run a non-root shell/CLI command (such as git clone, npx, composer, cargo, npm, mkdir, cp) in a chosen working directory. Always pauses and shows the exact command for explicit user approval before executing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Exact shell command to execute after user confirmation."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory (supports ~ paths, defaults to ~)."
+                    }
+                },
+                "required": ["command"]
+            }
         }
     ])
 }
@@ -501,12 +922,76 @@ fn tool_declarations() -> Value {
 fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "clean_dev_bloat" | "terminate_process" | "refresh_workstation"
+        "clean_dev_bloat"
+            | "terminate_process"
+            | "refresh_workstation"
+            | "write_file"
+            | "run_command"
     )
 }
 
 fn execute_readonly_tool(name: &str, args: &Value) -> Result<(String, String), CremlynError> {
     match name {
+        "fetch_url" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `url` argument")))?;
+            execute_fetch_url(url)
+        }
+        "web_search" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `query` argument")))?;
+            execute_web_search(query)
+        }
+        "list_directory" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
+            execute_list_directory(raw_path)
+        }
+        "read_file" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).max(1))
+                .unwrap_or(1);
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or_else(|| start_line.saturating_add(199));
+            execute_read_file(raw_path, start_line, end_line)
+        }
+        "search_files" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
+            let pattern = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `pattern` argument")))?;
+            execute_search_files(raw_path, pattern)
+        }
         "scan_dev_bloat" => {
             let min_mb = args
                 .get("min_mb")
@@ -652,10 +1137,11 @@ fn execute_readonly_tool(name: &str, args: &Value) -> Result<(String, String), C
                 } else {
                     p.artifact_dirs.join(", ")
                 };
+                let tilde_path = compact_path_with_tilde(&p.path);
                 let _ = writeln!(
                     body,
-                    "- {} [{}] git={} artifacts=[{}]",
-                    p.name, stacks, git, artifacts
+                    "- {} [{}] path={} git={} artifacts=[{}]",
+                    p.name, stacks, tilde_path, git, artifacts
                 );
             }
             Ok((summary, body))
@@ -743,6 +1229,49 @@ fn preview_mutating_tool(name: &str, args: &Value) -> Result<(String, String), C
             );
             Ok((String::from("Workstation Refresh"), preview))
         }
+        "write_file" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `content` argument")))?;
+            let target = validate_writable_user_path(raw_path)?;
+            let verb = if target.exists() {
+                "Overwrite"
+            } else {
+                "Create"
+            };
+            let line_count = content.lines().count();
+            let snippet = truncate_inline(content, 180);
+            let preview = format!(
+                "{verb} {} ({} bytes, {} line(s)):\n{}",
+                compact_path_with_tilde(&target),
+                content.len(),
+                line_count,
+                snippet
+            );
+            Ok((String::from("Write Local File"), preview))
+        }
+        "run_command" => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `command` argument")))?;
+            validate_safe_user_command(command)?;
+            let cwd = resolve_command_cwd(args.get("cwd").and_then(Value::as_str))?;
+            let preview = format!(
+                "Command: {command}\nDirectory: {}",
+                compact_path_with_tilde(&cwd)
+            );
+            Ok((String::from("Run Shell Command"), preview))
+        }
         other => Err(CremlynError::Ai(format!("unknown mutating tool `{other}`"))),
     }
 }
@@ -791,8 +1320,809 @@ fn execute_approved_mutating_tool(
                 .map_err(|e| CremlynError::System(e.to_string()))?;
             Ok((summary, body))
         }
+        "write_file" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `content` argument")))?;
+            let target = validate_writable_user_path(raw_path)?;
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, content)?;
+            let summary = format!(
+                "wrote {} ({} bytes)",
+                compact_path_with_tilde(&target),
+                content.len()
+            );
+            Ok((
+                summary,
+                format!(
+                    "Successfully wrote {} bytes to {}.",
+                    content.len(),
+                    compact_path_with_tilde(&target)
+                ),
+            ))
+        }
+        "run_command" => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CremlynError::Ai(String::from("missing `command` argument")))?;
+            validate_safe_user_command(command)?;
+            let cwd = resolve_command_cwd(args.get("cwd").and_then(Value::as_str))?;
+            let output = Command::new("bash")
+                .args(["-lc", command])
+                .current_dir(&cwd)
+                .output()?;
+            let code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = format!(
+                "Exit code: {code}\nDirectory: {}\n",
+                compact_path_with_tilde(&cwd)
+            );
+            if !stdout.trim().is_empty() {
+                combined.push_str("\n--- stdout ---\n");
+                combined.push_str(&stdout);
+            }
+            if !stderr.trim().is_empty() {
+                combined.push_str("\n--- stderr ---\n");
+                combined.push_str(&stderr);
+            }
+            let capped: String = combined.chars().take(8_000).collect();
+            let summary = format!("exit {code} (`{}`)", truncate_inline(command, 32));
+            Ok((summary, capped))
+        }
         other => Err(CremlynError::Ai(format!("unknown mutating tool `{other}`"))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// General-purpose agent tools: SSRF-safe web fetch, DuckDuckGo search, local files
+// ---------------------------------------------------------------------------
+
+fn compact_path_with_tilde(path: &Path) -> String {
+    if let Some(home) = env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        if let Ok(rel) = path.strip_prefix(&home_path) {
+            let rel_s = rel.display().to_string();
+            return if rel_s.is_empty() {
+                String::from("~")
+            } else {
+                format!("~/{rel_s}")
+            };
+        }
+    }
+    path.display().to_string()
+}
+
+fn is_blocked_secret_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.starts_with("/etc/shadow")
+        || lower.starts_with("/etc/gshadow")
+        || lower.contains("/.config/cremlyn/gemini.key")
+        || lower.contains("/.config/cremlyn/remotes.json")
+        || lower.contains("/.config/filezilla/sitemanager.xml")
+        || lower.contains("/.ssh/id_")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+    {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let nl = name.to_ascii_lowercase();
+        if nl == ".env" || nl.starts_with(".env.") {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_writable_user_path(raw_path: &str) -> Result<PathBuf, CremlynError> {
+    let expanded = expand_tilde(raw_path);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else if let Some(home) = env::var_os("HOME") {
+        PathBuf::from(home).join(expanded)
+    } else {
+        return Err(CremlynError::System(String::from(
+            "unable to determine HOME directory for relative path",
+        )));
+    };
+
+    // Normalize `..` segments cleanly before checking HOME containment.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| CremlynError::System(String::from("HOME is not set")))?;
+    if !normalized.starts_with(&home) {
+        return Err(CremlynError::System(String::from(
+            "write_file is restricted to paths inside your home directory (~)",
+        )));
+    }
+    if is_blocked_secret_path(&normalized) {
+        return Err(CremlynError::System(String::from(
+            "refusing to modify sensitive credential or key file",
+        )));
+    }
+    Ok(normalized)
+}
+
+fn validate_safe_user_command(command: &str) -> Result<(), CremlynError> {
+    let lower = command.trim().to_ascii_lowercase();
+    if lower.starts_with("sudo ") || lower.contains(" sudo ") || lower.contains("pkexec ") {
+        return Err(CremlynError::System(String::from(
+            "run_command only runs non-root user commands (no sudo/pkexec)",
+        )));
+    }
+    if lower.contains("rm -rf /") && !lower.contains("rm -rf /tmp/") {
+        return Err(CremlynError::System(String::from(
+            "refusing potentially destructive root deletion command",
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_command_cwd(raw_cwd: Option<&str>) -> Result<PathBuf, CremlynError> {
+    let dir = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => expand_tilde(p),
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    if !dir.is_dir() {
+        return Err(CremlynError::System(format!(
+            "working directory does not exist: {}",
+            compact_path_with_tilde(&dir)
+        )));
+    }
+    Ok(dir)
+}
+
+fn execute_list_directory(raw_path: &str) -> Result<(String, String), CremlynError> {
+    let path = expand_tilde(raw_path);
+    if !path.is_dir() {
+        return Err(CremlynError::System(format!(
+            "directory not found: {}",
+            compact_path_with_tilde(&path)
+        )));
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&path)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                dirs.push(format!("{name}/"));
+            } else {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                files.push((name, sz));
+            }
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let total = dirs.len() + files.len();
+    let mut out = format!(
+        "Directory {} ({} dirs, {} files):\n",
+        compact_path_with_tilde(&path),
+        dirs.len(),
+        files.len()
+    );
+    for d in dirs.iter().take(60) {
+        let _ = writeln!(out, "  {d}");
+    }
+    for (f, sz) in files.iter().take(60) {
+        let _ = writeln!(out, "  {f} ({sz} B)");
+    }
+    if total > 120 {
+        let _ = writeln!(out, "... ({} total entries)", total);
+    }
+    let summary = format!("{total} item(s) in {}", compact_path_with_tilde(&path));
+    Ok((summary, out))
+}
+
+fn execute_read_file(
+    raw_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<(String, String), CremlynError> {
+    let path = expand_tilde(raw_path);
+    if is_blocked_secret_path(&path) {
+        return Err(CremlynError::System(String::from(
+            "refusing to read sensitive credential, key, or .env file",
+        )));
+    }
+    if !path.is_file() {
+        return Err(CremlynError::System(format!(
+            "file not found: {}",
+            compact_path_with_tilde(&path)
+        )));
+    }
+    let meta = fs::metadata(&path)?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(CremlynError::System(String::from(
+            "file is larger than 2 MiB; refusing to read entire binary/log file",
+        )));
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|e| CremlynError::System(format!("failed to read UTF-8 text file: {e}")))?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
+    let s = start_line.saturating_sub(1).min(total_lines);
+    let e = end_line
+        .min(start_line.saturating_add(249))
+        .min(total_lines);
+
+    let mut out = format!(
+        "File {} (lines {}-{} of {}):\n",
+        compact_path_with_tilde(&path),
+        s + 1,
+        e,
+        total_lines
+    );
+    for (idx, line) in all_lines[s..e].iter().enumerate() {
+        let _ = writeln!(out, "{:>4}: {line}", s + idx + 1);
+        if out.len() > 10_000 {
+            out.push_str("... [truncated at 10 KiB]\n");
+            break;
+        }
+    }
+    let summary = format!("{} (lines {}-{})", compact_path_with_tilde(&path), s + 1, e);
+    Ok((summary, out))
+}
+
+fn execute_search_files(raw_path: &str, pattern: &str) -> Result<(String, String), CremlynError> {
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "vendor",
+        ".venv",
+        "venv",
+        ".cache",
+        "__pycache__",
+        "dist",
+        "build",
+    ];
+    let root = expand_tilde(raw_path);
+    if !root.is_dir() {
+        return Err(CremlynError::System(format!(
+            "directory not found: {}",
+            compact_path_with_tilde(&root)
+        )));
+    }
+    let needle = pattern.to_ascii_lowercase();
+    let mut stack = vec![(root.clone(), 0usize)];
+    let mut matches = Vec::new();
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 8 || matches.len() >= 40 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if matches.len() >= 40 {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let p = entry.path();
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push((p, depth + 1));
+                }
+            } else if ft.is_file() && !is_blocked_secret_path(&p) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > 512 * 1024 {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let rel = p
+                    .strip_prefix(&root)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| compact_path_with_tilde(&p));
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&needle) {
+                        matches.push(format!("{rel}:{}: {}", idx + 1, truncate_inline(line, 120)));
+                        if matches.len() >= 40 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let summary = format!("{} match(es) for `{pattern}`", matches.len());
+    let body = if matches.is_empty() {
+        format!(
+            "No matches for `{pattern}` under {}.",
+            compact_path_with_tilde(&root)
+        )
+    } else {
+        format!(
+            "Matches for `{pattern}` under {}:\n{}",
+            compact_path_with_tilde(&root),
+            matches.join("\n")
+        )
+    };
+    Ok((summary, body))
+}
+
+/// Validate a public `http://` or `https://` URL and block private/loopback/link-local IPs (SSRF guard).
+fn validate_public_http_url(raw_url: &str) -> Result<(String, u16), CremlynError> {
+    let trimmed = raw_url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err(CremlynError::Ai(String::from(
+            "only public http:// or https:// URLs are allowed",
+        )));
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return Err(CremlynError::Ai(String::from("URL has empty host")));
+    }
+    let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
+        let (h, tail) = stripped
+            .split_once(']')
+            .ok_or_else(|| CremlynError::Ai(String::from("malformed IPv6 host in URL")))?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h.to_string(), p)
+        } else {
+            (host_port.to_string(), default_port)
+        }
+    } else {
+        (host_port.to_string(), default_port)
+    };
+
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+    {
+        return Err(CremlynError::Ai(String::from(
+            "refusing to fetch localhost or local-network address",
+        )));
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_or_local_ip(ip) {
+            return Err(CremlynError::Ai(String::from(
+                "refusing to fetch private, loopback, or link-local IP address",
+            )));
+        }
+    } else {
+        let addrs = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| CremlynError::Ai(format!("DNS resolution failed for `{host}`: {e}")))?;
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            if is_private_or_local_ip(addr.ip()) {
+                return Err(CremlynError::Ai(format!(
+                    "refusing to fetch `{host}` because it resolves to a private/local IP"
+                )));
+            }
+        }
+        if !saw_any {
+            return Err(CremlynError::Ai(format!("could not resolve host `{host}`")));
+        }
+    }
+
+    Ok((host, port))
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
+fn execute_fetch_url(raw_url: &str) -> Result<(String, String), CremlynError> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(WEB_TOOL_TIMEOUT))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build();
+    let agent: ureq::Agent = config.into();
+
+    let mut current_url = raw_url.trim().to_string();
+    let mut final_status = 0u16;
+    let mut raw_body = String::new();
+
+    for _hop in 0..4 {
+        validate_public_http_url(&current_url)?;
+        let mut resp = agent
+            .get(&current_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) CremlynAI/1.0",
+            )
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,text/plain,application/json;q=0.9",
+            )
+            .call()
+            .map_err(|e| CremlynError::Ai(format!("fetch failed for `{current_url}`: {e}")))?;
+
+        final_status = resp.status().as_u16();
+        if (300..400).contains(&final_status)
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+        {
+            current_url = resolve_redirect_url(&current_url, loc);
+            continue;
+        }
+
+        let mut buf = Vec::new();
+        let _ = resp
+            .body_mut()
+            .as_reader()
+            .take(512 * 1024)
+            .read_to_end(&mut buf);
+        raw_body = String::from_utf8_lossy(&buf).into_owned();
+        break;
+    }
+
+    let cleaned = extract_readable_web_text(&raw_body);
+    let mut out = format!("URL: {current_url}\nHTTP Status: {final_status}\n");
+    if let Some(title) = extract_html_title(&raw_body) {
+        let _ = writeln!(out, "Title: {title}");
+    }
+    if let Some(desc) = extract_html_meta_description(&raw_body) {
+        let _ = writeln!(out, "Description: {desc}");
+    }
+    out.push_str("\n--- Page Content ---\n");
+    let snippet: String = cleaned.chars().take(7_500).collect();
+    if snippet.is_empty() {
+        out.push_str("(No readable static HTML text — site may require JavaScript rendering.)\n");
+    } else {
+        out.push_str(&snippet);
+    }
+
+    let summary = format!(
+        "HTTP {final_status} · {}",
+        truncate_inline(&current_url, 36)
+    );
+    Ok((summary, out))
+}
+
+fn resolve_redirect_url(base: &str, location: &str) -> String {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    let origin = if let Some(idx) = base.find("://") {
+        let rest = &base[idx + 3..];
+        let host_end = rest.find('/').map(|i| idx + 3 + i).unwrap_or(base.len());
+        &base[..host_end]
+    } else {
+        base
+    };
+    if loc.starts_with("//") {
+        let scheme = base.split("://").next().unwrap_or("https");
+        format!("{scheme}:{loc}")
+    } else if loc.starts_with('/') {
+        format!("{origin}{loc}")
+    } else {
+        format!("{origin}/{loc}")
+    }
+}
+
+fn execute_web_search(query: &str) -> Result<(String, String), CremlynError> {
+    let encoded = percent_encode_query(query);
+    let search_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    validate_public_http_url(&search_url)?;
+
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(WEB_TOOL_TIMEOUT))
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = config.into();
+
+    let mut resp = agent
+        .get(&search_url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        )
+        .call()
+        .map_err(|e| CremlynError::Ai(format!("web search failed: {e}")))?;
+
+    let mut buf = Vec::new();
+    let _ = resp
+        .body_mut()
+        .as_reader()
+        .take(512 * 1024)
+        .read_to_end(&mut buf);
+    let html = String::from_utf8_lossy(&buf);
+    let results = parse_duckduckgo_html(&html);
+
+    let summary = format!(
+        "{} result(s) for `{}`",
+        results.len(),
+        truncate_inline(query, 28)
+    );
+    if results.is_empty() {
+        return Ok((
+            summary,
+            format!("No web search results parsed for `{query}`."),
+        ));
+    }
+    let mut out = format!("Web search results for \"{query}\":\n");
+    for (idx, (title, url, snippet)) in results.iter().enumerate() {
+        let _ = writeln!(out, "{}. {} — {}", idx + 1, title, url);
+        if !snippet.is_empty() {
+            let _ = writeln!(out, "   {snippet}");
+        }
+    }
+    Ok((summary, out))
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode_url(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_duckduckgo_html(html: &str) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    let mut cursor = html;
+
+    while let Some(pos) = cursor.find("class=\"result__a\"") {
+        // Walk backwards slightly to find the enclosing `<a ...>` tag for `href`.
+        let search_back = pos.saturating_sub(260);
+        let tag_window = &cursor[search_back..pos + 320.min(cursor.len() - pos)];
+        let href = extract_attr_value(tag_window, "href")
+            .map(|u| unwrap_ddg_redirect(&decode_html_entities(&u)))
+            .unwrap_or_default();
+
+        let after_cls = &cursor[pos..];
+        let Some(gt) = after_cls.find('>') else {
+            break;
+        };
+        let after_gt = &after_cls[gt + 1..];
+        let Some(close_a) = after_gt.find("</a>") else {
+            break;
+        };
+        let title = collapse_ws(&strip_html_tags(&after_gt[..close_a]));
+        cursor = &after_gt[close_a + 4..];
+
+        // Extract optional snippet before the next result__a.
+        let next_res = cursor.find("class=\"result__a\"").unwrap_or(cursor.len());
+        let chunk = &cursor[..next_res];
+        let snippet = if let Some(spos) = chunk.find("result__snippet") {
+            let s_after = &chunk[spos..];
+            if let Some(sgt) = s_after.find('>') {
+                let body = &s_after[sgt + 1..];
+                let end = body
+                    .find("</a>")
+                    .or_else(|| body.find("</div>"))
+                    .unwrap_or(body.len().min(400));
+                collapse_ws(&strip_html_tags(&body[..end]))
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        if !title.is_empty() && !href.is_empty() {
+            results.push((title, href, snippet));
+            if results.len() >= 8 {
+                break;
+            }
+        }
+    }
+    results
+}
+
+fn unwrap_ddg_redirect(raw: &str) -> String {
+    if let Some(pos) = raw.find("uddg=") {
+        let rest = &raw[pos + 5..];
+        let end = rest.find('&').unwrap_or(rest.len());
+        return percent_decode_url(&rest[..end]);
+    }
+    if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn extract_attr_value(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let gt = html[start..].find('>')? + start + 1;
+    let end = lower[gt..].find("</title>")? + gt;
+    let title = collapse_ws(&decode_html_entities(&html[gt..end]));
+    (!title.is_empty()).then_some(title)
+}
+
+fn extract_html_meta_description(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("<meta") {
+        let start = offset + rel;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + end_rel + 1];
+        let tag_l = tag.to_ascii_lowercase();
+        if (tag_l.contains("name=\"description\"")
+            || tag_l.contains("name='description'")
+            || tag_l.contains("property=\"og:description\""))
+            && let Some(val) = extract_attr_value(tag, "content")
+        {
+            let clean = collapse_ws(&decode_html_entities(&val));
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        offset = start + end_rel + 1;
+    }
+    None
+}
+
+fn extract_readable_web_text(html: &str) -> String {
+    // Strip `<script>`, `<style>`, `<noscript>`, and `<svg>` blocks completely first.
+    let mut cleaned = html.to_string();
+    for tag in ["script", "style", "noscript", "svg"] {
+        cleaned = strip_tag_blocks(&cleaned, tag);
+    }
+    collapse_ws(&strip_html_tags(&cleaned))
+}
+
+fn strip_tag_blocks(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find(&open) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &lower[start + open.len()..];
+        if let Some(end_rel) = after.find(&close) {
+            rest = &rest[start + open.len() + end_rel + close.len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn collapse_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn resolve_user_cache_dir() -> Option<PathBuf> {
@@ -863,24 +2193,60 @@ fn measure_dir_bytes(dir: &Path) -> u64 {
     total
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_with_503_fallback(
     agent: &ureq::Agent,
     api_key: &str,
     model: &str,
+    effort: AiEffort,
     input: &Value,
     tools: &Value,
     previous_interaction_id: Option<&str>,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<(String, String), CremlynError> {
     let mut active_model = model;
     let mut active_prev_id = previous_interaction_id;
+    let mut gen_cfg = Some(json!({ "thinking_level": effort.gemini_thinking_level() }));
 
-    let (mut status_code, mut body) =
-        send_interaction(agent, api_key, active_model, input, tools, active_prev_id)?;
+    let (mut status_code, mut body) = send_interaction(
+        agent,
+        api_key,
+        active_model,
+        input,
+        tools,
+        active_prev_id,
+        gen_cfg.as_ref(),
+    )?;
+
+    // Defensively retry without `thinking_level` if a specific Gemini model rejects it with 400.
+    if status_code == 400 && body.to_ascii_lowercase().contains("thinking") {
+        gen_cfg = None;
+        (status_code, body) = send_interaction(
+            agent,
+            api_key,
+            active_model,
+            input,
+            tools,
+            active_prev_id,
+            None,
+        )?;
+    }
 
     if status_code == 503 {
+        on_progress(&format!(
+            "Server busy (503) — retrying {}...",
+            short_model_name(active_model)
+        ));
         thread::sleep(RETRY_DELAY_503);
-        (status_code, body) =
-            send_interaction(agent, api_key, active_model, input, tools, active_prev_id)?;
+        (status_code, body) = send_interaction(
+            agent,
+            api_key,
+            active_model,
+            input,
+            tools,
+            active_prev_id,
+            gen_cfg.as_ref(),
+        )?;
     }
 
     if status_code == 503 && active_prev_id.is_none() {
@@ -890,8 +2256,19 @@ fn send_with_503_fallback(
             DEFAULT_GEMINI_MODEL
         };
         active_prev_id = None;
-        (status_code, body) =
-            send_interaction(agent, api_key, active_model, input, tools, active_prev_id)?;
+        on_progress(&format!(
+            "Falling back to {}...",
+            short_model_name(active_model)
+        ));
+        (status_code, body) = send_interaction(
+            agent,
+            api_key,
+            active_model,
+            input,
+            tools,
+            active_prev_id,
+            gen_cfg.as_ref(),
+        )?;
     }
 
     if !(200..300).contains(&status_code) {
@@ -917,6 +2294,7 @@ fn send_interaction(
     input: &Value,
     tools: &Value,
     previous_interaction_id: Option<&str>,
+    generation_config: Option<&Value>,
 ) -> Result<(u16, String), CremlynError> {
     let payload = InteractionRequest {
         model,
@@ -924,6 +2302,7 @@ fn send_interaction(
         input,
         tools,
         previous_interaction_id,
+        generation_config,
     };
 
     let mut response = agent
@@ -974,13 +2353,16 @@ pub fn resolve_api_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Resolve the configured Gemini model name, upgrading deprecated models to the default.
+/// Resolve the configured Gemini model name, upgrading deprecated models to [`DEFAULT_GEMINI_MODEL`].
 pub fn normalize_model(requested: &str) -> String {
     let trimmed = requested.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("gemini-1.5")
-        || trimmed.starts_with("gemini-2.0")
-        || trimmed.starts_with("gemini-2.5")
+    if trimmed.is_empty() {
+        return String::from(DEFAULT_GEMINI_MODEL);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("gemini-1.5")
+        || lower.starts_with("gemini-2.0")
+        || lower.starts_with("gemini-2.5")
     {
         return String::from(DEFAULT_GEMINI_MODEL);
     }
@@ -1260,6 +2642,7 @@ fn is_sensitive_key(key: &str) -> bool {
 fn looks_like_api_key(val: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "AIza",
+        "nvapi-",
         "sk-",
         "ghp_",
         "gho_",
@@ -1281,6 +2664,8 @@ struct InteractionRequest<'a> {
     tools: &'a Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_interaction_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<&'a Value>,
 }
 
 #[derive(Deserialize)]
@@ -1350,14 +2735,64 @@ fn extract_model_text(parsed: &InteractionResponse) -> Result<String, CremlynErr
     }
 
     if !text_parts.is_empty() {
-        Ok(text_parts.join("").trim().to_string())
+        Ok(strip_emojis(text_parts.join("").trim()))
     } else if let Some(out) = parsed.output.as_deref().filter(|s| !s.trim().is_empty()) {
-        Ok(out.trim().to_string())
+        Ok(strip_emojis(out.trim()))
     } else {
         Err(CremlynError::Ai(String::from(
             "Gemini returned an empty model_output response",
         )))
     }
+}
+
+/// Remove Unicode emoji/pictograph glyphs from model responses while preserving newlines,
+/// indentation, ASCII/Latin text, and clean geometric UI symbols.
+pub fn strip_emojis(input: &str) -> String {
+    let mut lines = Vec::new();
+    for raw_line in input.lines() {
+        let mut cleaned = String::with_capacity(raw_line.len());
+        let mut prev_space = false;
+        let leading_ws: String = raw_line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        cleaned.push_str(&leading_ws);
+
+        for ch in raw_line[leading_ws.len()..].chars() {
+            if is_emoji_char(ch) {
+                continue;
+            }
+            if ch == ' ' {
+                if !prev_space && cleaned.len() > leading_ws.len() {
+                    cleaned.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                cleaned.push(ch);
+                prev_space = false;
+            }
+        }
+        lines.push(cleaned.trim_end().to_string());
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn is_emoji_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1F000..=0x1FAFF
+            | 0x231A..=0x231B
+            | 0x23E9..=0x23FA
+            | 0x2600..=0x26FF
+            | 0x2700..=0x2712
+            | 0x2714..=0x27BF
+            | 0x2B50
+            | 0x2B55
+            | 0xFE0F
+            | 0x200D
+            | 0x20E3
+    )
 }
 
 fn extract_api_error(body: &str) -> Option<String> {
@@ -1451,8 +2886,107 @@ safe CPU 12.4% port :5432
 
     #[test]
     fn normalize_model_replaces_deprecated_models() {
+        assert_eq!(normalize_model(""), DEFAULT_GEMINI_MODEL);
         assert_eq!(normalize_model("gemini-2.5-flash"), DEFAULT_GEMINI_MODEL);
         assert_eq!(normalize_model("gemini-1.5-pro"), DEFAULT_GEMINI_MODEL);
         assert_eq!(normalize_model("gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(
+            strip_emojis("🚀 Build passed! ✅ Check ⚠️ warnings 🎉"),
+            "Build passed! Check warnings"
+        );
+        assert_eq!(
+            strip_emojis("  - Item 1 ✓\n  - Item 2 🔥"),
+            "- Item 1 ✓\n  - Item 2"
+        );
+    }
+
+    #[test]
+    fn gemini_presets_effort_and_progress_helpers_work() {
+        let presets = curated_ai_models();
+        assert_eq!(presets.len(), 4);
+        assert_eq!(presets[0].id, DEFAULT_GEMINI_MODEL);
+        assert!(presets.iter().all(|p| p.provider_label == "Google Gemini"));
+
+        assert_eq!(AiEffort::parse_input("fast"), Some(AiEffort::Low));
+        assert_eq!(AiEffort::parse_input("balanced"), Some(AiEffort::Medium));
+        assert_eq!(AiEffort::parse_input("deep"), Some(AiEffort::High));
+        assert_eq!(AiEffort::parse_input("invalid"), None);
+
+        let init = describe_initial_progress(DEFAULT_GEMINI_MODEL, AiEffort::Low, "check my ram");
+        assert!(init.contains(DEFAULT_GEMINI_MODEL));
+        assert!(init.contains("check my ram"));
+        assert!(describe_tool_progress("list_projects", &json!({})).contains("workspace projects"));
+        assert!(describe_tool_progress("inspect_process", &json!({"pid": 42})).contains("PID 42"));
+        assert!(
+            describe_tool_progress("fetch_url", &json!({"url": "https://app.clloo.com/"}))
+                .contains("app.clloo.com")
+        );
+    }
+
+    #[test]
+    fn general_agent_tools_enforce_ssrf_secret_and_confirmation_guards() {
+        // Confirmation-gated mutating tools
+        assert!(is_mutating_tool("run_command"));
+        assert!(is_mutating_tool("write_file"));
+        assert!(!is_mutating_tool("fetch_url"));
+        assert!(!is_mutating_tool("web_search"));
+        assert!(!is_mutating_tool("read_file"));
+        assert!(!is_mutating_tool("list_directory"));
+        assert!(!is_mutating_tool("search_files"));
+
+        // SSRF protection blocks localhost, private IPs, metadata IPs, and non-HTTP schemes
+        assert!(validate_public_http_url("http://127.0.0.1:8080/secret").is_err());
+        assert!(validate_public_http_url("http://localhost:3000/").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_public_http_url("http://192.168.1.1/").is_err());
+        assert!(validate_public_http_url("http://10.0.0.1/").is_err());
+        assert!(validate_public_http_url("http://[::1]/").is_err());
+        assert!(validate_public_http_url("file:///etc/passwd").is_err());
+
+        // Secret path guard blocks credential files
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/u/.config/cremlyn/gemini.key"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/u/.config/cremlyn/remotes.json"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/u/proj/.env.production"
+        )));
+        assert!(is_blocked_secret_path(Path::new("/home/u/.ssh/id_ed25519")));
+        assert!(!is_blocked_secret_path(Path::new(
+            "/home/u/proj/Cargo.toml"
+        )));
+
+        // Command guardrail blocks sudo & destructive root deletion, permits normal dev commands
+        assert!(validate_safe_user_command("sudo dnf install foo").is_err());
+        assert!(validate_safe_user_command("rm -rf /").is_err());
+        assert!(validate_safe_user_command("git clone https://github.com/org/repo").is_ok());
+
+        // HTML text & DuckDuckGo parser
+        let sample_html = r#"<html><head><title>Clloo &amp; App</title>
+            <meta name="description" content="Smart workspace platform">
+            <style>body{color:red}</style><script>alert(1)</script></head>
+            <body><h1>Welcome</h1><p>Manage projects cleanly.</p></body></html>"#;
+        assert_eq!(
+            extract_html_title(sample_html).as_deref(),
+            Some("Clloo & App")
+        );
+        assert_eq!(
+            extract_html_meta_description(sample_html).as_deref(),
+            Some("Smart workspace platform")
+        );
+        let text = extract_readable_web_text(sample_html);
+        assert!(text.contains("Welcome Manage projects cleanly."));
+        assert!(!text.contains("alert(1)"));
+        assert!(!text.contains("color:red"));
+
+        let ddg_html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgithub.com%2Ffoo%2Fponytail&amp;rut=1">Ponytail Skill</a>
+            <a class="result__snippet">Minimalist coding skill for agents.</a>"#;
+        let parsed = parse_duckduckgo_html(ddg_html);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "Ponytail Skill");
+        assert_eq!(parsed[0].1, "https://github.com/foo/ponytail");
+        assert!(parsed[0].2.contains("Minimalist coding skill"));
     }
 }

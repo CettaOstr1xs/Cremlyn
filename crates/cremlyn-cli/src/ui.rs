@@ -6,10 +6,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cremlyn_core::{
-    AiReply, BloatCleanReport, BloatScan, ContainerInfo, HistoryReport, ListeningPort, MemoryStats,
-    ProcessInfo, PullReport, RedactionResult, RefreshPlan, RefreshReport, RemoteTarget,
-    SnapshotRecord, SyncDiffReport, SyncItemKind, SystemStatus, TimerInstallPlan, TimerStatus,
-    UploadReport, WorkspaceScan,
+    AiReply, BloatCleanReport, BloatScan, ContainerInfo, GitSyncItemKind, GitSyncReport,
+    HistoryReport, ListeningPort, MemoryStats, ProcessInfo, PullReport, RedactionResult,
+    RefreshPlan, RefreshReport, RemoteTarget, SnapshotRecord, SyncDiffReport, SyncItemKind,
+    SystemStatus, TimerInstallPlan, TimerStatus, UploadReport, WorkspaceScan,
 };
 
 const PANEL_WIDTH: usize = 78;
@@ -1006,6 +1006,157 @@ pub fn render_sync_diff(
         )
     } else {
         String::from("cremlyn sync · SFTP/FTP observatory")
+    };
+    write_footer_border(out, &footer, palette)?;
+    Ok(())
+}
+
+/// Render the Git repository sync diff report for `cremlyn sync git`.
+pub fn render_git_sync_diff(
+    out: &mut impl Write,
+    report: &GitSyncReport,
+    palette: Palette,
+) -> io::Result<()> {
+    write_frame_top(out, palette)?;
+    let (badge_text, badge_fg) = if report.conflict_count > 0 {
+        (
+            format!(" ! {} CONFLICT · PULL FIRST ", report.conflict_count),
+            "1;38;2;232;116;97",
+        )
+    } else if report.behind_commits > 0 {
+        (
+            format!(" ↓ {} BEHIND · PULL FIRST ", report.behind_commits),
+            "1;38;2;232;116;97",
+        )
+    } else if report.local_dirty_count() > 0 || report.ahead_commits > 0 {
+        (
+            format!(
+                " ↑ {} LOCAL · {} AHEAD ",
+                report.local_dirty_count(),
+                report.ahead_commits
+            ),
+            "1;38;2;242;193;102",
+        )
+    } else {
+        (String::from(" ✓ IN SYNC "), "1;38;2;92;201;154")
+    };
+    write_hero_banner(
+        out,
+        "GIT SYNC DIFF",
+        &palette.on_forest(badge_fg, &badge_text),
+        palette,
+    )?;
+    write_section_divider(out, palette)?;
+
+    let track = report.upstream.as_deref().unwrap_or("no upstream");
+    write_row(
+        out,
+        &format!(
+            "{}  {} -> {}  (↑{} ↓{})",
+            palette.sage("BRANCH"),
+            palette.butter(&report.branch),
+            palette.mint(track),
+            report.ahead_commits,
+            report.behind_commits,
+        ),
+        palette,
+    )?;
+    if let Some(ref warn) = report.fetch_warning {
+        write_row(
+            out,
+            &format!(
+                "{}  {}",
+                palette.amber("WARN  "),
+                palette.amber(&truncate(warn, INNER_WIDTH - 10)),
+            ),
+            palette,
+        )?;
+    }
+    write_row(
+        out,
+        &format!(
+            "{}  {}  {}  {}  {}  {}",
+            palette.sage("COUNTS"),
+            palette.coral(&format!("!{} conf", report.conflict_count)),
+            palette.coral(&format!("↓{} rem-mod", report.remote_modified_count)),
+            palette.mint(&format!("↓{} rem-new", report.remote_new_count)),
+            palette.butter(&format!("↑{} loc-new", report.local_new_count)),
+            palette.amber(&format!("↑{} loc-mod", report.local_modified_count)),
+        ),
+        palette,
+    )?;
+
+    if report.items.is_empty() {
+        write_section(out, "STATUS", palette)?;
+        write_row(
+            out,
+            &format!(
+                "{} {}",
+                palette.mint("✓"),
+                palette.mint("Working tree is clean and in sync with upstream"),
+            ),
+            palette,
+        )?;
+        write_footer_border(out, "cremlyn sync git · Git sync observatory", palette)?;
+        return Ok(());
+    }
+
+    write_section(out, &format!("CHANGES ({})", report.items.len()), palette)?;
+    for item in report.items.iter().take(25) {
+        let (tag, path_styled) = match item.kind {
+            GitSyncItemKind::Conflict => (
+                palette.coral("! CONFLICT"),
+                palette.coral(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::RemoteModified => (
+                palette.coral("↓ REM MOD "),
+                palette.coral(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::RemoteNew => (
+                palette.mint("↓ REM NEW "),
+                palette.butter(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::RemoteDeleted => (
+                palette.coral("↓ REM DEL "),
+                palette.coral(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::LocalNew => (
+                palette.butter("↑ LOC NEW "),
+                palette.butter(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::LocalModified => (
+                palette.amber("↑ LOC MOD "),
+                palette.butter(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::LocalDeleted => (
+                palette.amber("↑ LOC DEL "),
+                palette.butter(&truncate(&item.relative_path, 40)),
+            ),
+            GitSyncItemKind::LocalCommitted => (
+                palette.butter("↑ PUSH RDY"),
+                palette.butter(&truncate(&item.relative_path, 40)),
+            ),
+        };
+        let detail = palette.sage(&truncate(&item.detail, 18));
+        write_row(out, &format!("{tag}  {path_styled:<40}  {detail}"), palette)?;
+    }
+    if report.items.len() > 25 {
+        write_row(
+            out,
+            &palette.sage(&format!("... and {} more files", report.items.len() - 25)),
+            palette,
+        )?;
+    }
+
+    let footer = if report.needs_pull_first() {
+        String::from("run `cremlyn sync git --pull` first to bring in upstream changes safely")
+    } else if report.ahead_commits > 0 {
+        format!(
+            "run `cremlyn sync git --push` to push {} local commit(s)",
+            report.ahead_commits
+        )
+    } else {
+        String::from("cremlyn sync git · Git sync observatory")
     };
     write_footer_border(out, &footer, palette)?;
     Ok(())

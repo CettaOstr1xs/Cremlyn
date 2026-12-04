@@ -274,3 +274,46 @@ fn sync_sites_outputs_valid_json_without_passwords() -> Result<(), Box<dyn std::
     assert!(!raw.contains("\"password\""));
     Ok(())
 }
+
+#[test]
+fn sync_git_outputs_valid_json_and_human_for_temp_repo() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("cremlyn-cli-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp)?;
+
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&temp)
+            .args(["init"])
+            .status()?
+            .success()
+    );
+    std::fs::write(temp.join("untracked.txt"), "hello\n")?;
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["sync", "git", "--json"])
+        .arg(&temp)
+        .output()?;
+    assert!(json_out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
+    assert_eq!(val.get("local_new_count").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        val.pointer("/items/0/relative_path")
+            .and_then(|v| v.as_str()),
+        Some("untracked.txt")
+    );
+
+    let human_out = Command::new(env!("CARGO_BIN_EXE_cremlyn"))
+        .args(["sync", "git"])
+        .arg(&temp)
+        .output()?;
+    assert!(human_out.status.success());
+    let text = String::from_utf8(human_out.stdout)?;
+    assert!(text.contains("GIT SYNC DIFF"));
+    assert!(text.contains("untracked.txt"));
+    assert!(!text.contains('\x1b'));
+
+    std::fs::remove_dir_all(&temp)?;
+    Ok(())
+}
