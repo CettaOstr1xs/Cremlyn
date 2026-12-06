@@ -131,6 +131,8 @@ pub struct GitActionReport {
     pub summary: String,
     /// Redacted stdout/stderr output from `git`.
     pub output: String,
+    /// Exact relative file paths modified/pulled/committed/pushed by this action.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +274,9 @@ pub fn diff_git_repo(repo_path: &Path) -> Result<GitSyncReport, CremlynError> {
 ///
 /// Returns [`CremlynError::System`] if `git pull` fails or encounters merge conflicts.
 pub fn git_pull_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> {
+    let prev_head = git_stdout_optional(repo_path, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let out = run_git_cmd(repo_path, &["pull", "--no-edit"])?;
     let combined = combine_git_output(&out.stdout, &out.stderr);
     let clean = redact_secrets(&combined).text;
@@ -279,6 +284,20 @@ pub fn git_pull_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> 
         let first = first_non_empty_line(&clean).unwrap_or("git pull failed");
         return Err(CremlynError::System(format!("git pull failed: {first}")));
     }
+    let files = if let Some(old) = prev_head {
+        let range = format!("{old}..HEAD");
+        git_stdout_optional(repo_path, &["diff", "--name-only", &range])
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let summary = first_non_empty_line(&clean)
         .unwrap_or("Pulled latest commits from upstream")
         .to_string();
@@ -286,6 +305,7 @@ pub fn git_pull_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> 
         action: String::from("pull"),
         summary,
         output: clean,
+        files,
     })
 }
 
@@ -295,13 +315,39 @@ pub fn git_pull_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> 
 ///
 /// Returns [`CremlynError::System`] if the commit message is empty or `git` fails.
 pub fn git_commit_all(repo_path: &Path, message: &str) -> Result<GitActionReport, CremlynError> {
+    git_commit_paths(repo_path, message, &[])
+}
+
+/// Stage either specific selected `paths` (or all local changes when `paths` is empty) and commit.
+///
+/// When `paths` is non-empty, passes `-- <paths...>` to both `git add` and `git commit` so
+/// unselected files stay untouched in the working tree.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::System`] if the commit message is empty or `git` fails.
+pub fn git_commit_paths(
+    repo_path: &Path,
+    message: &str,
+    paths: &[String],
+) -> Result<GitActionReport, CremlynError> {
     let msg = message.trim();
     if msg.is_empty() {
         return Err(CremlynError::System(String::from(
             "commit message cannot be empty",
         )));
     }
-    let add_out = run_git_cmd(repo_path, &["add", "-A"])?;
+    let add_out = if paths.is_empty() {
+        run_git_cmd(repo_path, &["add", "-A"])?
+    } else {
+        let mut args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+        args.push("add");
+        args.push("--");
+        for p in paths {
+            args.push(p.as_str());
+        }
+        run_git_cmd(repo_path, &args)?
+    };
     if !add_out.status.success() {
         let combined = combine_git_output(&add_out.stdout, &add_out.stderr);
         let first = first_non_empty_line(&combined).unwrap_or("git add failed");
@@ -310,7 +356,19 @@ pub fn git_commit_all(repo_path: &Path, message: &str) -> Result<GitActionReport
             redact_secrets(first).text
         )));
     }
-    let commit_out = run_git_cmd(repo_path, &["commit", "-m", msg])?;
+    let commit_out = if paths.is_empty() {
+        run_git_cmd(repo_path, &["commit", "-m", msg])?
+    } else {
+        let mut args: Vec<&str> = Vec::with_capacity(paths.len() + 4);
+        args.push("commit");
+        args.push("-m");
+        args.push(msg);
+        args.push("--");
+        for p in paths {
+            args.push(p.as_str());
+        }
+        run_git_cmd(repo_path, &args)?
+    };
     let combined = combine_git_output(&commit_out.stdout, &commit_out.stderr);
     let clean = redact_secrets(&combined).text;
     if !commit_out.status.success() {
@@ -320,11 +378,165 @@ pub fn git_commit_all(repo_path: &Path, message: &str) -> Result<GitActionReport
     let summary = first_non_empty_line(&clean)
         .unwrap_or("Committed local changes")
         .to_string();
+    let files = git_stdout_optional(
+        repo_path,
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+    )
+    .map(|s| {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
+    .unwrap_or_else(|| paths.to_vec());
     Ok(GitActionReport {
         action: String::from("commit"),
         summary,
         output: clean,
+        files,
     })
+}
+
+/// Preview a unified text diff for one [`GitSyncItem`] (local edits, incoming remote commits, or both on conflict).
+///
+/// # Errors
+///
+/// Returns [`CremlynError::System`] or [`CremlynError::Io`] if reading the file or running `git diff` fails.
+pub fn preview_git_file_diff(
+    repo_path: &Path,
+    item: &GitSyncItem,
+    upstream: Option<&str>,
+) -> Result<String, CremlynError> {
+    const MAX_PREVIEW_LINES: usize = 400;
+    let rel = item.relative_path.as_str();
+
+    let trim_diff = |raw: &str| -> String {
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            if line.starts_with("diff --git ") || line.starts_with("index ") {
+                continue;
+            }
+            out.push(line.to_string());
+            if out.len() >= MAX_PREVIEW_LINES {
+                out.push(format!("... (diff truncated at {MAX_PREVIEW_LINES} lines)"));
+                break;
+            }
+        }
+        out.join("\n")
+    };
+
+    match item.kind {
+        GitSyncItemKind::LocalNew => {
+            if let Some(staged) =
+                git_stdout_optional(repo_path, &["diff", "--no-color", "--cached", "--", rel])
+                && !staged.trim().is_empty()
+            {
+                return Ok(trim_diff(&staged));
+            }
+            let full_path = repo_path.join(rel);
+            let bytes = std::fs::read(&full_path)?;
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                return Ok(format!(
+                    "Binary file (untracked local file, {} bytes): {rel}",
+                    bytes.len()
+                ));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut out = vec![
+                format!("+++ local/{rel} (new untracked file)"),
+                String::from("@@ new file @@"),
+            ];
+            for (idx, line) in text.lines().enumerate() {
+                if idx >= MAX_PREVIEW_LINES {
+                    out.push(format!("... (truncated at {MAX_PREVIEW_LINES} lines)"));
+                    break;
+                }
+                out.push(format!("+{line}"));
+            }
+            Ok(out.join("\n"))
+        }
+        GitSyncItemKind::LocalModified | GitSyncItemKind::LocalDeleted => {
+            let raw = git_stdout_optional(repo_path, &["diff", "--no-color", "HEAD", "--", rel])
+                .or_else(|| git_stdout_optional(repo_path, &["diff", "--no-color", "--", rel]))
+                .unwrap_or_default();
+            let trimmed = trim_diff(&raw);
+            if trimmed.is_empty() {
+                Ok(format!("No textual diff available for {rel}."))
+            } else {
+                Ok(trimmed)
+            }
+        }
+        GitSyncItemKind::RemoteNew
+        | GitSyncItemKind::RemoteModified
+        | GitSyncItemKind::RemoteDeleted => {
+            let Some(up) = upstream else {
+                return Ok(String::from("No upstream branch configured."));
+            };
+            let range = format!("HEAD...{up}");
+            let raw = git_stdout_optional(repo_path, &["diff", "--no-color", &range, "--", rel])
+                .unwrap_or_default();
+            let trimmed = trim_diff(&raw);
+            if trimmed.is_empty() {
+                Ok(format!("No incoming textual diff available for {rel}."))
+            } else {
+                Ok(trimmed)
+            }
+        }
+        GitSyncItemKind::LocalCommitted => {
+            let Some(up) = upstream else {
+                return Ok(String::from("No upstream branch configured."));
+            };
+            let range = format!("{up}...HEAD");
+            let raw = git_stdout_optional(repo_path, &["diff", "--no-color", &range, "--", rel])
+                .unwrap_or_default();
+            let trimmed = trim_diff(&raw);
+            if trimmed.is_empty() {
+                Ok(format!("No committed textual diff available for {rel}."))
+            } else {
+                Ok(trimmed)
+            }
+        }
+        GitSyncItemKind::Conflict => {
+            let mut sections = Vec::new();
+            let local_raw =
+                git_stdout_optional(repo_path, &["diff", "--no-color", "HEAD", "--", rel])
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        upstream.and_then(|up| {
+                            let range = format!("{up}...HEAD");
+                            git_stdout_optional(
+                                repo_path,
+                                &["diff", "--no-color", &range, "--", rel],
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+            let local_trimmed = trim_diff(&local_raw);
+            if !local_trimmed.is_empty() {
+                sections.push(format!("=== LOCAL CHANGES ({rel}) ===\n{local_trimmed}"));
+            }
+            if let Some(up) = upstream {
+                let range = format!("HEAD...{up}");
+                let remote_raw =
+                    git_stdout_optional(repo_path, &["diff", "--no-color", &range, "--", rel])
+                        .unwrap_or_default();
+                let remote_trimmed = trim_diff(&remote_raw);
+                if !remote_trimmed.is_empty() {
+                    sections.push(format!(
+                        "=== INCOMING REMOTE CHANGES ({up}) ===\n{remote_trimmed}"
+                    ));
+                }
+            }
+            if sections.is_empty() {
+                Ok(format!(
+                    "Conflicting file `{rel}` — inspect working tree / merge markers directly."
+                ))
+            } else {
+                Ok(sections.join("\n\n"))
+            }
+        }
+    }
 }
 
 /// Push local commits to the configured upstream branch (`git push`, never `--force`).
@@ -333,6 +545,15 @@ pub fn git_commit_all(repo_path: &Path, message: &str) -> Result<GitActionReport
 ///
 /// Returns [`CremlynError::System`] if `git push` is rejected (e.g. non-fast-forward) or fails.
 pub fn git_push_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> {
+    let files = git_stdout_optional(repo_path, &["diff", "--name-only", "@{u}..HEAD"])
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let out = run_git_cmd(repo_path, &["push"])?;
     let combined = combine_git_output(&out.stdout, &out.stderr);
     let clean = redact_secrets(&combined).text;
@@ -347,6 +568,7 @@ pub fn git_push_repo(repo_path: &Path) -> Result<GitActionReport, CremlynError> 
         action: String::from("push"),
         summary,
         output: clean,
+        files,
     })
 }
 
@@ -798,8 +1020,40 @@ mod tests {
         // Conflicts must sort first
         assert_eq!(report.items[0].kind, GitSyncItemKind::Conflict);
 
+        // Inline diff preview shows both local & incoming remote sections for conflict, plus untracked new file
+        let conflict_diff =
+            preview_git_file_diff(&dev_a, &report.items[0], report.upstream.as_deref())?;
+        assert!(conflict_diff.contains("LOCAL CHANGES"));
+        assert!(conflict_diff.contains("INCOMING REMOTE CHANGES"));
+        assert!(conflict_diff.contains("+local edit"));
+        assert!(conflict_diff.contains("+remote edit"));
+
+        let new_item = report
+            .items
+            .iter()
+            .find(|i| i.relative_path == "local_new.txt")
+            .ok_or("missing local_new.txt")?;
+        let new_diff = preview_git_file_diff(&dev_a, new_item, report.upstream.as_deref())?;
+        assert!(new_diff.contains("+new untracked file"));
+
+        // Selective commit stages & commits ONLY the chosen file, leaving others dirty
+        git_commit_paths(
+            &dev_a,
+            "commit only local_mod",
+            &[String::from("local_mod.txt")],
+        )?;
+        let after_sel = diff_git_repo(&dev_a)?;
+        assert_eq!(after_sel.ahead_commits, 1);
+        assert!(
+            after_sel
+                .items
+                .iter()
+                .any(|i| i.relative_path == "local_new.txt" && i.kind == GitSyncItemKind::LocalNew)
+        );
+        // Reset commit so pull round-trip below stays clean
+        git(&dev_a, &["reset", "--hard", "HEAD~1"])?;
+
         // Clean working tree on dev_a and pull -> clean & synced, then commit + push round-trip
-        git(&dev_a, &["checkout", "--", "shared.txt", "local_mod.txt"])?;
         fs::remove_file(dev_a.join("local_new.txt"))?;
         git_pull_repo(&dev_a)?;
         let synced = diff_git_repo(&dev_a)?;

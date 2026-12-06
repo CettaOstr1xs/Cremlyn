@@ -26,7 +26,81 @@ pub const AUTO_BASELINE_COOLDOWN_SECS: i64 = 900;
 /// Minimum interval (seconds) between anomaly/event-triggered snapshots (2 min).
 pub const AUTO_EVENT_COOLDOWN_SECS: i64 = 120;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+
+/// Category of a persisted Remote (SFTP/FTP) or Git sync activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncActivityKind {
+    /// Pulled files from a remote SFTP/FTP server to local.
+    RemotePull,
+    /// Uploaded local files to a remote SFTP/FTP server.
+    RemoteUpload,
+    /// Pulled upstream commits in a Git repository.
+    GitPull,
+    /// Committed local changes in a Git repository.
+    GitCommit,
+    /// Pushed local commits to an upstream Git remote.
+    GitPush,
+}
+
+impl SyncActivityKind {
+    /// Stable lowercase database identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemotePull => "remote_pull",
+            Self::RemoteUpload => "remote_upload",
+            Self::GitPull => "git_pull",
+            Self::GitCommit => "git_commit",
+            Self::GitPush => "git_push",
+        }
+    }
+
+    /// Short display badge for TUI & CLI history tables.
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::RemotePull => "↓ REM PULL",
+            Self::RemoteUpload => "↑ REM PUSH",
+            Self::GitPull => "↓ GIT PULL",
+            Self::GitCommit => "◆ GIT COMM",
+            Self::GitPush => "↑ GIT PUSH",
+        }
+    }
+
+    fn from_db(raw: &str) -> Self {
+        match raw {
+            "remote_pull" => Self::RemotePull,
+            "remote_upload" => Self::RemoteUpload,
+            "git_pull" => Self::GitPull,
+            "git_commit" => Self::GitCommit,
+            "git_push" => Self::GitPush,
+            _ => Self::RemoteUpload,
+        }
+    }
+}
+
+/// Persisted record of one Remote or Git sync action, including the exact affected files.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncActivityRecord {
+    /// Auto-incrementing SQLite row ID.
+    pub id: i64,
+    /// UTC Unix epoch timestamp in seconds when the action completed.
+    pub occurred_at: i64,
+    /// Action category (`remote_pull`, `remote_upload`, `git_pull`, `git_commit`, `git_push`).
+    pub kind: SyncActivityKind,
+    /// Short project directory name (e.g. `clloo_files`, `Cremlyn`).
+    pub project_name: String,
+    /// Local project root path.
+    pub project_path: String,
+    /// Remote URI or Git branch/upstream label (credentials already redacted).
+    pub target: String,
+    /// Concise one-line action summary.
+    pub summary: String,
+    /// Exact relative file paths affected by this action.
+    pub files: Vec<String>,
+    /// Total bytes transferred (for SFTP/FTP actions; 0 for Git actions).
+    pub bytes_transferred: u64,
+}
 
 /// Single persisted AI chat message row stored in SQLite.
 #[derive(Debug, Clone, Serialize)]
@@ -568,6 +642,120 @@ impl HistoryStore {
         Ok(deleted)
     }
 
+    /// Record one completed Remote (SFTP/FTP) or Git sync activity along with its affected files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the SQLite insert fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sync_activity(
+        &self,
+        kind: SyncActivityKind,
+        project_name: &str,
+        project_path: &Path,
+        target: &str,
+        summary: &str,
+        files: &[String],
+        bytes_transferred: u64,
+    ) -> Result<SyncActivityRecord, CremlynError> {
+        self.record_sync_activity_at(
+            kind,
+            project_name,
+            project_path,
+            target,
+            summary,
+            files,
+            bytes_transferred,
+            current_unix_secs(),
+        )
+    }
+
+    /// Deterministic variant of [`Self::record_sync_activity`] using an explicit Unix timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the SQLite insert fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sync_activity_at(
+        &self,
+        kind: SyncActivityKind,
+        project_name: &str,
+        project_path: &Path,
+        target: &str,
+        summary: &str,
+        files: &[String],
+        bytes_transferred: u64,
+        occurred_at: i64,
+    ) -> Result<SyncActivityRecord, CremlynError> {
+        let path_str = project_path.display().to_string();
+        let files_json = serde_json::to_string(files).unwrap_or_else(|_| String::from("[]"));
+        self.conn.execute(
+            "INSERT INTO sync_activities (
+                occurred_at, kind, project_name, project_path, target, summary, files_json, bytes_transferred
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                occurred_at,
+                kind.as_str(),
+                project_name,
+                path_str,
+                target,
+                summary,
+                files_json,
+                u64_to_i64(bytes_transferred),
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(SyncActivityRecord {
+            id,
+            occurred_at,
+            kind,
+            project_name: project_name.to_string(),
+            project_path: path_str,
+            target: target.to_string(),
+            summary: summary.to_string(),
+            files: files.to_vec(),
+            bytes_transferred,
+        })
+    }
+
+    /// Return the most recent Remote and Git sync activities (newest first).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CremlynError::Database`] if the SQLite query fails.
+    pub fn list_sync_activities(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SyncActivityRecord>, CremlynError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                id, occurred_at, kind, project_name, project_path, target, summary, files_json, bytes_transferred
+             FROM sync_activities
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let kind_raw: String = row.get(2)?;
+                let files_json: String = row.get(7)?;
+                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                let bytes_raw: i64 = row.get(8)?;
+                Ok(SyncActivityRecord {
+                    id: row.get(0)?,
+                    occurred_at: row.get(1)?,
+                    kind: SyncActivityKind::from_db(&kind_raw),
+                    project_name: row.get(3)?,
+                    project_path: row.get(4)?,
+                    target: row.get(5)?,
+                    summary: row.get(6)?,
+                    files,
+                    bytes_transferred: bytes_raw.max(0) as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn configure_and_migrate(&self, enable_wal: bool) -> Result<(), CremlynError> {
         if enable_wal {
             self.conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -629,13 +817,34 @@ impl HistoryStore {
             )?;
         }
 
-        if version < SCHEMA_VERSION {
+        if version < 3 {
             self.conn.execute_batch(
                 "BEGIN;
                 ALTER TABLE chat_messages ADD COLUMN session_id TEXT NOT NULL DEFAULT 'legacy';
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
                     ON chat_messages(session_id, id);
                 PRAGMA user_version = 3;
+                COMMIT;",
+            )?;
+        }
+
+        if version < SCHEMA_VERSION {
+            self.conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS sync_activities (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    occurred_at       INTEGER NOT NULL,
+                    kind              TEXT    NOT NULL,
+                    project_name      TEXT    NOT NULL,
+                    project_path      TEXT    NOT NULL,
+                    target            TEXT    NOT NULL,
+                    summary           TEXT    NOT NULL,
+                    files_json        TEXT    NOT NULL,
+                    bytes_transferred INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_activities_occurred_at
+                    ON sync_activities(occurred_at DESC, id DESC);
+                PRAGMA user_version = 4;
                 COMMIT;",
             )?;
         }
@@ -1040,6 +1249,46 @@ mod tests {
         let removed = store.delete_chat_session("s-1")?;
         assert_eq!(removed, 2);
         assert_eq!(store.list_chat_sessions(10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_activities_persist_and_list_files_in_reverse_chronological_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = HistoryStore::open_in_memory()?;
+        store.record_sync_activity_at(
+            SyncActivityKind::RemotePull,
+            "clloo_files",
+            Path::new("/home/cee/Documents/clloo_files"),
+            "sftp://103.127.99.237/html/pro",
+            "Pulled 2 file(s) (48.2 KiB)",
+            &[
+                String::from("backend/views/template/emailindex.php"),
+                String::from("backend/config/main.php"),
+            ],
+            49_356,
+            1_796_300_000,
+        )?;
+        store.record_sync_activity_at(
+            SyncActivityKind::GitCommit,
+            "Cremlyn",
+            Path::new("/home/cee/Personal.Projects/Cremlyn"),
+            "main -> origin/main",
+            "[main abc1234] add history overlay",
+            &[String::from("crates/cremlyn-cli/src/tui.rs")],
+            0,
+            1_796_300_300,
+        )?;
+
+        let list = store.list_sync_activities(10)?;
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].kind, SyncActivityKind::GitCommit);
+        assert_eq!(list[0].project_name, "Cremlyn");
+        assert_eq!(list[0].files, vec!["crates/cremlyn-cli/src/tui.rs"]);
+        assert_eq!(list[1].kind, SyncActivityKind::RemotePull);
+        assert_eq!(list[1].files.len(), 2);
+        assert_eq!(list[1].files[0], "backend/views/template/emailindex.php");
+        assert_eq!(list[1].bytes_transferred, 49_356);
         Ok(())
     }
 }

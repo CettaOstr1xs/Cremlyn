@@ -242,6 +242,59 @@ impl SyncDiffReport {
     pub fn pending_pull_count(&self) -> usize {
         self.remote_new_count + self.remote_newer_count
     }
+
+    /// Return a filtered copy containing only items whose `relative_path` is in `selected`,
+    /// with counts and transfer byte totals recomputed accurately.
+    pub fn filter_paths(&self, selected: &HashSet<String>) -> Self {
+        let items: Vec<SyncItem> = self
+            .items
+            .iter()
+            .filter(|i| selected.contains(&i.relative_path))
+            .cloned()
+            .collect();
+        let mut remote_newer_count = 0usize;
+        let mut remote_new_count = 0usize;
+        let mut local_new_count = 0usize;
+        let mut local_newer_count = 0usize;
+        let mut upload_bytes = 0u64;
+        let mut pull_bytes = 0u64;
+        for item in &items {
+            match item.kind {
+                SyncItemKind::RemoteNewer => {
+                    remote_newer_count += 1;
+                    pull_bytes = pull_bytes.saturating_add(item.remote_size.unwrap_or(0));
+                }
+                SyncItemKind::RemoteNew => {
+                    remote_new_count += 1;
+                    pull_bytes = pull_bytes.saturating_add(item.remote_size.unwrap_or(0));
+                }
+                SyncItemKind::LocalNew => {
+                    local_new_count += 1;
+                    upload_bytes = upload_bytes.saturating_add(item.local_size.unwrap_or(0));
+                }
+                SyncItemKind::LocalNewer => {
+                    local_newer_count += 1;
+                    upload_bytes = upload_bytes.saturating_add(item.local_size.unwrap_or(0));
+                }
+            }
+        }
+        Self {
+            target_name: self.target_name.clone(),
+            protocol: self.protocol,
+            host: self.host.clone(),
+            remote_path: self.remote_path.clone(),
+            local_root: self.local_root.clone(),
+            items,
+            remote_newer_count,
+            remote_new_count,
+            local_new_count,
+            local_newer_count,
+            unchanged_count: self.unchanged_count,
+            remote_file_count: self.remote_file_count,
+            upload_bytes,
+            pull_bytes,
+        }
+    }
 }
 
 /// Result returned after uploading pending files via [`upload_pending`].
@@ -277,6 +330,8 @@ struct RemoteEntry {
     is_file: bool,
     size: u64,
     mtime: Option<i64>,
+    /// True when POSIX `ls -l` omitted `HH:MM` (files older than 6 months, date-only precision).
+    mtime_day_only: bool,
 }
 
 /// Simple metadata entry used by the pure diff engine.
@@ -284,6 +339,8 @@ struct RemoteEntry {
 struct FileMeta {
     size: u64,
     mtime: Option<i64>,
+    /// True when `mtime` only has calendar-day precision (e.g. `Aug 23  2024` from POSIX `ls -l`).
+    mtime_day_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,10 +893,10 @@ pub fn diff_remote(
     }
 
     let local_files = collect_local_files(&canonical_local, &target.ignore_patterns)?;
-    let mut remote_files = match target.protocol {
+    let (mut remote_files, ssh_shell_available) = match target.protocol {
         RemoteProtocol::Sftp => list_remote_sftp(target, auth)?,
-        RemoteProtocol::Ftp => list_remote_ftp(target, auth)?,
-        RemoteProtocol::Ftps => list_remote_ftps(target, auth)?,
+        RemoteProtocol::Ftp => (list_remote_ftp(target, auth)?, false),
+        RemoteProtocol::Ftps => (list_remote_ftps(target, auth)?, false),
     };
     let remote_file_count = remote_files.len();
 
@@ -854,6 +911,7 @@ pub fn diff_remote(
         target,
         auth,
         &canonical_local,
+        ssh_shell_available,
         &mut items,
         &mut unchanged_count,
     );
@@ -970,6 +1028,310 @@ pub fn pull_remote_changes(
         RemoteProtocol::Ftp => pull_ftp(target, auth, &diff.local_root, &to_pull),
         RemoteProtocol::Ftps => pull_ftps(target, auth, &diff.local_root, &to_pull),
     }
+}
+
+/// Preview a unified text diff between the local file and remote server copy for one [`SyncItem`].
+///
+/// Downloads at most 512 KiB into a temporary file (immediately cleaned up) and uses `git diff --no-index`
+/// to compute an accurate unified diff. Never modifies any project file.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Remote`] or [`CremlynError::Io`] on network or file read errors.
+pub fn preview_remote_file_diff(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+    item: &SyncItem,
+) -> Result<String, CremlynError> {
+    const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+    const MAX_PREVIEW_LINES: usize = 400;
+
+    let size_hint = item.local_size.max(item.remote_size).unwrap_or(0);
+    if size_hint > MAX_PREVIEW_BYTES {
+        return Ok(format!(
+            "File is too large for inline diff preview ({} KiB > 512 KiB limit).\nPath: {}",
+            size_hint / 1024,
+            item.relative_path
+        ));
+    }
+
+    let local_path = local_root.join(&item.relative_path);
+    match item.kind {
+        SyncItemKind::LocalNew => {
+            let bytes = fs::read(&local_path)?;
+            if is_probably_binary(&bytes) {
+                return Ok(format!(
+                    "Binary file (new local file, {} bytes): {}",
+                    bytes.len(),
+                    item.relative_path
+                ));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            Ok(format_single_sided_preview(
+                &format!("+++ local/{} (new local file)", item.relative_path),
+                '+',
+                &text,
+                MAX_PREVIEW_LINES,
+            ))
+        }
+        SyncItemKind::RemoteNew => {
+            let remote_bytes = fetch_single_remote_bytes(target, auth, &item.relative_path)?;
+            if is_probably_binary(&remote_bytes) {
+                return Ok(format!(
+                    "Binary file (new on server, {} bytes): {}",
+                    remote_bytes.len(),
+                    item.relative_path
+                ));
+            }
+            let text = String::from_utf8_lossy(&remote_bytes);
+            Ok(format_single_sided_preview(
+                &format!("+++ remote/{} (new on server)", item.relative_path),
+                '+',
+                &text,
+                MAX_PREVIEW_LINES,
+            ))
+        }
+        SyncItemKind::LocalNewer | SyncItemKind::RemoteNewer => {
+            let local_bytes = fs::read(&local_path)?;
+            let remote_bytes = fetch_single_remote_bytes(target, auth, &item.relative_path)?;
+            if local_bytes == remote_bytes {
+                return Ok(format!(
+                    "✓ Identical content ({} bytes) — only timestamps differ.",
+                    local_bytes.len()
+                ));
+            }
+            if is_probably_binary(&local_bytes) || is_probably_binary(&remote_bytes) {
+                return Ok(format!(
+                    "Binary files differ (local {} bytes vs remote {} bytes): {}",
+                    local_bytes.len(),
+                    remote_bytes.len(),
+                    item.relative_path
+                ));
+            }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp_dir =
+                env::temp_dir().join(format!("cremlyn-diff-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&tmp_dir)?;
+            let remote_tmp = tmp_dir.join("remote");
+            let local_tmp = tmp_dir.join("local");
+            fs::write(&remote_tmp, &remote_bytes)?;
+            fs::write(&local_tmp, &local_bytes)?;
+
+            let diff_out = Command::new("git")
+                .args(["diff", "--no-index", "--no-color", "--unified=3", "--"])
+                .arg(&remote_tmp)
+                .arg(&local_tmp)
+                .env("LC_ALL", "C")
+                .output();
+            let _ = fs::remove_dir_all(&tmp_dir);
+
+            let output = diff_out
+                .map_err(|e| CremlynError::Remote(format!("failed to run git diff: {e}")))?;
+            let raw = String::from_utf8_lossy(&output.stdout);
+            let mut lines = Vec::new();
+            for line in raw.lines() {
+                if line.starts_with("diff --git ") || line.starts_with("index ") {
+                    continue;
+                }
+                if line.starts_with("--- ") {
+                    lines.push(format!("--- remote/{}", item.relative_path));
+                } else if line.starts_with("+++ ") {
+                    lines.push(format!("+++ local/{}", item.relative_path));
+                } else {
+                    lines.push(line.to_string());
+                }
+                if lines.len() >= MAX_PREVIEW_LINES {
+                    lines.push(String::from("... (diff truncated at 400 lines)"));
+                    break;
+                }
+            }
+            if lines.is_empty() {
+                Ok(String::from("No textual differences detected."))
+            } else {
+                Ok(lines.join("\n"))
+            }
+        }
+    }
+}
+
+fn fetch_single_remote_bytes(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    relative_path: &str,
+) -> Result<Vec<u8>, CremlynError> {
+    let base = normalize_remote_path(&target.remote_path);
+    match target.protocol {
+        RemoteProtocol::Sftp => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp_file = env::temp_dir().join(format!(
+                "cremlyn-sftp-preview-{}-{nanos}",
+                std::process::id()
+            ));
+            let remote_file = join_remote_path(&base, relative_path);
+            let qr = sftp_quote(&remote_file)?;
+            let ql = sftp_quote(&tmp_file.display().to_string())?;
+            let batch = format!("get {qr} {ql}\n");
+            let res = run_sftp_batch(target, auth, &batch);
+            let bytes = fs::read(&tmp_file);
+            let _ = fs::remove_file(&tmp_file);
+            res?;
+            bytes.map_err(CremlynError::Io)
+        }
+        RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
+            let use_tls = target.protocol == RemoteProtocol::Ftps;
+            let mut ftp = connect_ftp(target, auth, use_tls)?;
+            let rel_path = Path::new(relative_path);
+            let filename = rel_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| CremlynError::Remote(String::from("invalid remote filename")))?;
+            let mut target_dir = base;
+            if let Some(parent_rel) = rel_path.parent() {
+                for comp in parent_rel.components() {
+                    let seg = comp.as_os_str().to_string_lossy();
+                    if !seg.is_empty() && seg != "." {
+                        target_dir = join_remote_path(&target_dir, &seg);
+                    }
+                }
+            }
+            ftp.cwd(&target_dir)
+                .map_err(|e| CremlynError::Remote(format!("FTP cwd `{target_dir}` failed: {e}")))?;
+            let cursor = ftp
+                .retr_as_buffer(&filename)
+                .map_err(|e| CremlynError::Remote(format!("FTP download failed: {e}")))?;
+            let _ = ftp.quit();
+            Ok(cursor.into_inner())
+        }
+    }
+}
+
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+fn format_single_sided_preview(header: &str, prefix: char, text: &str, max_lines: usize) -> String {
+    let mut out = vec![header.to_string(), String::from("@@ new file @@")];
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= max_lines {
+            out.push(format!("... (truncated at {max_lines} lines)"));
+            break;
+        }
+        out.push(format!("{prefix}{line}"));
+    }
+    out.join("\n")
+}
+
+/// Check whether `relative_path` matches Cremlyn's default or custom remote ignore rules.
+pub fn matches_remote_ignore(relative_path: &str, custom_patterns: &[String]) -> bool {
+    is_ignored_rel_path(relative_path, custom_patterns)
+}
+
+/// Append a glob/path ignore pattern to `<local_root>/.vscode/sftp.json` (inside its `"ignore"`
+/// array when present) or `<local_root>/.sftpignore`, returning the path of the updated file.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Remote`] or [`CremlynError::Io`] if the pattern is empty or writing fails.
+pub fn add_remote_ignore_pattern(
+    local_root: &Path,
+    pattern: &str,
+) -> Result<PathBuf, CremlynError> {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat.contains('\n') || pat.contains('\r') {
+        return Err(CremlynError::Remote(String::from("invalid ignore pattern")));
+    }
+
+    let vscode_cfg = local_root.join(".vscode").join("sftp.json");
+    if vscode_cfg.is_file() {
+        let raw = fs::read_to_string(&vscode_cfg)?;
+        if let Some(updated) = insert_pattern_into_sftp_json(&raw, pat) {
+            fs::write(&vscode_cfg, updated)?;
+            return Ok(vscode_cfg);
+        }
+    }
+
+    let ignore_file = local_root.join(".sftpignore");
+    let existing = fs::read_to_string(&ignore_file).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pat) {
+        return Ok(ignore_file);
+    }
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(pat);
+    next.push('\n');
+    fs::write(&ignore_file, next)?;
+    Ok(ignore_file)
+}
+
+fn insert_pattern_into_sftp_json(raw: &str, pattern: &str) -> Option<String> {
+    let key_pos = raw.find("\"ignore\"")?;
+    let after_key = &raw[key_pos + "\"ignore\"".len()..];
+    let bracket_rel = after_key.find('[')?;
+    let open_idx = key_pos + "\"ignore\"".len() + bracket_rel;
+
+    // Locate matching closing `]` while skipping JSON string literals.
+    let bytes = raw.as_bytes();
+    let mut i = open_idx + 1;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b']' {
+            close_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let close_idx = close_idx?;
+
+    let quoted_pat = serde_json::to_string(pattern).ok()?;
+    let inner = &raw[open_idx + 1..close_idx];
+    if inner.contains(&quoted_pat) {
+        return Some(raw.to_string());
+    }
+
+    // Detect indentation from the closing bracket line or existing entries.
+    let close_line_start = raw[..close_idx].rfind('\n').map_or(0, |p| p + 1);
+    let close_indent: String = raw[close_line_start..close_idx]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let entry_indent = format!("{close_indent}    ");
+
+    let trimmed_inner = inner.trim_end();
+    let prefix_end = open_idx + 1 + trimmed_inner.len();
+    let needs_comma = !trimmed_inner.is_empty() && !trimmed_inner.ends_with(',');
+
+    let mut out = String::with_capacity(raw.len() + quoted_pat.len() + 24);
+    out.push_str(&raw[..prefix_end]);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push('\n');
+    out.push_str(&entry_indent);
+    out.push_str(&quoted_pat);
+    out.push('\n');
+    out.push_str(&close_indent);
+    out.push_str(&raw[close_idx..]);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,7 +1536,14 @@ fn parse_find_printf_line(line: &str) -> Option<(String, FileMeta)> {
     if rel.is_empty() {
         return None;
     }
-    Some((rel.to_string(), FileMeta { size, mtime }))
+    Some((
+        rel.to_string(),
+        FileMeta {
+            size,
+            mtime,
+            mtime_day_only: false,
+        },
+    ))
 }
 
 struct ControlSocketGuard {
@@ -1304,12 +1673,12 @@ fn run_sftp_batch_with_ctl(
 fn list_remote_sftp(
     target: &RemoteTarget,
     auth: &RemoteAuth,
-) -> Result<BTreeMap<String, FileMeta>, CremlynError> {
+) -> Result<(BTreeMap<String, FileMeta>, bool), CremlynError> {
     let base = normalize_remote_path(&target.remote_path);
 
     // Fast path: 1 single SSH round-trip using GNU `find -printf` (~10-30x faster!).
     if let Some(files) = try_list_remote_ssh_find(target, auth, &base) {
-        return Ok(files);
+        return Ok((files, true));
     }
 
     // Fallback for SFTP-only chroots: reuse one SSH ControlMaster socket across all BFS depths.
@@ -1328,90 +1697,149 @@ fn list_remote_sftp(
         port: target.port,
     };
 
+    type SftpFrontierItem = (String, String, usize);
     let mut files = BTreeMap::new();
-    let mut frontier: Vec<(String, String, usize)> = vec![(base, String::new(), 0)];
+    let mut frontier: Vec<SftpFrontierItem> = vec![(base, String::new(), 0)];
     let now = current_unix_secs();
+    // Stay under OpenSSH's default `MaxSessions 10` while multiplexing over one ControlMaster socket.
+    const MAX_SFTP_WORKERS: usize = 6;
 
     while !frontier.is_empty() {
-        let mut batch = String::new();
-        for (remote_dir, _, depth) in &frontier {
-            let quoted = sftp_quote(remote_dir)?;
-            if *depth == 0 {
-                batch.push_str(&format!("cd {quoted}\nls -ln\n"));
-            } else {
-                batch.push_str(&format!("-cd {quoted}\n-ls -ln\n"));
+        let worker_count = if frontier.len() <= 2 {
+            1
+        } else {
+            frontier.len().min(MAX_SFTP_WORKERS)
+        };
+        let chunk_size = frontier.len().div_ceil(worker_count);
+        let mut chunks: Vec<Vec<SftpFrontierItem>> = Vec::with_capacity(worker_count);
+        let mut iter = frontier.into_iter();
+        while chunks.len() < worker_count {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
             }
+            chunks.push(chunk);
         }
 
-        let stdout = run_sftp_batch_with_ctl(target, auth, &batch, Some(&ctl_path))?;
-        let sections = split_sftp_ls_sections(&stdout);
-        let mut next_frontier = Vec::new();
-
-        for (idx, (remote_dir, rel_prefix, depth)) in frontier.into_iter().enumerate() {
-            if depth > MAX_WALK_DEPTH {
-                continue;
-            }
-            let Some(lines) = sections.get(idx) else {
-                continue;
-            };
-            let mut parsed_any = false;
-            let mut sample_unparsed: Option<&str> = None;
-
-            for line in lines {
-                let Some(entry) = parse_posix_ls_line(line, &remote_dir, now) else {
-                    if sample_unparsed.is_none()
-                        && !line.trim().is_empty()
-                        && !line.trim_start().starts_with("total ")
-                    {
-                        sample_unparsed = Some(line.trim());
-                    }
-                    continue;
-                };
-                parsed_any = true;
-                if entry.name == "." || entry.name == ".." {
-                    continue;
-                }
-                let rel = if rel_prefix.is_empty() {
-                    entry.name.clone()
+        // Build per-worker `-ls -lan <dir>` batches (1 round-trip per dir, includes dotfiles).
+        let mut jobs: Vec<(Vec<SftpFrontierItem>, String)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let mut batch = String::new();
+            for (remote_dir, _, depth) in &chunk {
+                let quoted = sftp_quote(remote_dir)?;
+                if *depth == 0 {
+                    batch.push_str(&format!("ls -lan {quoted}\n"));
                 } else {
-                    format!("{rel_prefix}/{}", entry.name)
-                };
-                if is_ignored_rel_path(&rel, &target.ignore_patterns) {
-                    continue;
-                }
-                if entry.is_dir {
-                    if depth < MAX_WALK_DEPTH {
-                        next_frontier.push((
-                            join_remote_path(&remote_dir, &entry.name),
-                            rel,
-                            depth + 1,
-                        ));
-                    }
-                } else if entry.is_file {
-                    files.insert(
-                        rel,
-                        FileMeta {
-                            size: entry.size,
-                            mtime: entry.mtime,
-                        },
-                    );
+                    batch.push_str(&format!("-ls -lan {quoted}\n"));
                 }
             }
+            jobs.push((chunk, batch));
+        }
 
-            if depth == 0
-                && !parsed_any
-                && let Some(sample) = sample_unparsed
-            {
-                return Err(CremlynError::Remote(format!(
-                    "unable to parse SFTP directory listing in `{remote_dir}` (sample: `{sample}`)"
-                )));
+        let job_results: Vec<Result<(Vec<SftpFrontierItem>, String), CremlynError>> =
+            if jobs.len() == 1 {
+                let Some((chunk, batch)) = jobs.into_iter().next() else {
+                    break;
+                };
+                vec![
+                    run_sftp_batch_with_ctl(target, auth, &batch, Some(&ctl_path))
+                        .map(|stdout| (chunk, stdout)),
+                ]
+            } else {
+                thread::scope(|scope| {
+                    let handles: Vec<_> = jobs
+                        .into_iter()
+                        .map(|(chunk, batch)| {
+                            let ctl_ref = &ctl_path;
+                            scope.spawn(move || {
+                                run_sftp_batch_with_ctl(target, auth, &batch, Some(ctl_ref))
+                                    .map(|stdout| (chunk, stdout))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(CremlynError::Remote(String::from("SFTP worker panicked")))
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+        let mut next_frontier = Vec::new();
+        for res in job_results {
+            let (chunk, stdout) = res?;
+            let sections = split_sftp_ls_sections(&stdout);
+
+            for (idx, (remote_dir, rel_prefix, depth)) in chunk.into_iter().enumerate() {
+                if depth > MAX_WALK_DEPTH {
+                    continue;
+                }
+                let Some(lines) = sections.get(idx) else {
+                    continue;
+                };
+                let mut parsed_any = false;
+                let mut sample_unparsed: Option<&str> = None;
+
+                for line in lines {
+                    let Some(entry) = parse_posix_ls_line(line, &remote_dir, now) else {
+                        if sample_unparsed.is_none()
+                            && !line.trim().is_empty()
+                            && !line.trim_start().starts_with("total ")
+                        {
+                            sample_unparsed = Some(line.trim());
+                        }
+                        continue;
+                    };
+                    parsed_any = true;
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    let rel = if rel_prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{rel_prefix}/{}", entry.name)
+                    };
+                    if is_ignored_rel_path(&rel, &target.ignore_patterns) {
+                        continue;
+                    }
+                    if entry.is_dir {
+                        if depth < MAX_WALK_DEPTH {
+                            next_frontier.push((
+                                join_remote_path(&remote_dir, &entry.name),
+                                rel,
+                                depth + 1,
+                            ));
+                        }
+                    } else if entry.is_file {
+                        files.insert(
+                            rel,
+                            FileMeta {
+                                size: entry.size,
+                                mtime: entry.mtime,
+                                mtime_day_only: entry.mtime_day_only,
+                            },
+                        );
+                    }
+                }
+
+                if depth == 0
+                    && !parsed_any
+                    && let Some(sample) = sample_unparsed
+                {
+                    return Err(CremlynError::Remote(format!(
+                        "unable to parse SFTP directory listing in `{remote_dir}` (sample: `{sample}`)"
+                    )));
+                }
             }
         }
 
         frontier = next_frontier;
     }
 
-    Ok(files)
+    Ok((files, false))
 }
 
 /// Split OpenSSH `sftp -b -` stdout into per-`ls` command sections (ignoring `cd` echo lines).
@@ -1661,6 +2089,7 @@ fn list_remote_ftp_parallel(
                 FileMeta {
                     size: entry.size,
                     mtime: entry.mtime,
+                    mtime_day_only: entry.mtime_day_only,
                 },
             );
         }
@@ -1707,6 +2136,7 @@ fn list_remote_ftp_parallel(
                         FileMeta {
                             size: entry.size,
                             mtime: entry.mtime,
+                            mtime_day_only: entry.mtime_day_only,
                         },
                     );
                 }
@@ -1828,6 +2258,7 @@ fn drain_ftp_queue(
                         FileMeta {
                             size: entry.size,
                             mtime: entry.mtime,
+                            mtime_day_only: entry.mtime_day_only,
                         },
                     ));
                 }
@@ -1909,6 +2340,7 @@ fn list_ftp_entries(
                         .duration_since(UNIX_EPOCH)
                         .ok()
                         .and_then(|d| i64::try_from(d.as_secs()).ok()),
+                    mtime_day_only: false,
                 })
         }) {
             parsed.push(entry);
@@ -2181,6 +2613,7 @@ fn collect_local_files(
                     FileMeta {
                         size: meta.len(),
                         mtime,
+                        mtime_day_only: false,
                     },
                 );
             }
@@ -2417,13 +2850,19 @@ fn compute_sync_diff(
             }),
             Some(rmeta) => {
                 let size_diff = lmeta.size != rmeta.size;
-                let remote_is_newer = match (lmeta.mtime, rmeta.mtime) {
-                    (Some(lm), Some(rm)) => rm > lm.saturating_add(MTIME_TOLERANCE_SECS),
-                    _ => false,
-                };
-                let local_is_newer = match (lmeta.mtime, rmeta.mtime) {
-                    (Some(lm), Some(rm)) => lm > rm.saturating_add(MTIME_TOLERANCE_SECS),
-                    _ => false,
+                // POSIX `ls -l` omits HH:MM for files older than ~6 months (`Aug 23  2024` ->
+                // 00:00 UTC). Allow full-day + timezone spread (-14h..+38h) so unchanged older
+                // files with matching byte sizes are never flagged as locally modified.
+                let (remote_is_newer, local_is_newer) = match (lmeta.mtime, rmeta.mtime) {
+                    (Some(lm), Some(rm)) if rmeta.mtime_day_only => (
+                        rm.saturating_sub(14 * 3_600) > lm,
+                        lm > rm.saturating_add(38 * 3_600),
+                    ),
+                    (Some(lm), Some(rm)) => (
+                        rm > lm.saturating_add(MTIME_TOLERANCE_SECS),
+                        lm > rm.saturating_add(MTIME_TOLERANCE_SECS),
+                    ),
+                    _ => (false, false),
                 };
 
                 if remote_is_newer {
@@ -2491,6 +2930,7 @@ fn adjust_remote_tz_offset(
 
     for (rel, lmeta) in local {
         if let Some(rmeta) = remote.get(rel)
+            && !rmeta.mtime_day_only
             && lmeta.size == rmeta.size
             && let (Some(lm), Some(rm)) = (lmeta.mtime, rmeta.mtime)
         {
@@ -2515,7 +2955,9 @@ fn adjust_remote_tz_offset(
 
     if best_offset != 0 && best_count >= 5 && best_count * 10 >= same_size_total * 4 {
         for meta in remote.values_mut() {
-            if let Some(rm) = meta.mtime {
+            if !meta.mtime_day_only
+                && let Some(rm) = meta.mtime
+            {
                 meta.mtime = Some(rm.saturating_sub(best_offset));
             }
         }
@@ -2528,6 +2970,7 @@ fn verify_same_size_diffs(
     target: &RemoteTarget,
     auth: &RemoteAuth,
     local_root: &Path,
+    ssh_shell_available: bool,
     items: &mut Vec<SyncItem>,
     unchanged_count: &mut usize,
 ) {
@@ -2548,7 +2991,9 @@ fn verify_same_size_diffs(
     }
 
     let identical: HashSet<String> = match target.protocol {
-        RemoteProtocol::Sftp => verify_same_size_sftp(target, auth, local_root, &candidates),
+        RemoteProtocol::Sftp => {
+            verify_same_size_sftp(target, auth, local_root, ssh_shell_available, &candidates)
+        }
         RemoteProtocol::Ftp => verify_same_size_ftp(target, auth, local_root, &candidates, false),
         RemoteProtocol::Ftps => verify_same_size_ftp(target, auth, local_root, &candidates, true),
     };
@@ -2566,12 +3011,15 @@ fn verify_same_size_sftp(
     target: &RemoteTarget,
     auth: &RemoteAuth,
     local_root: &Path,
+    ssh_shell_available: bool,
     candidates: &[(String, u64)],
 ) -> HashSet<String> {
     let base = normalize_remote_path(&target.remote_path);
 
-    // Fast path: 1-round-trip remote `sha256sum` over SSH.
-    if let Some(verified) = try_verify_sftp_ssh_sha256(target, auth, &base, local_root, candidates)
+    // Fast path: 1-round-trip remote `sha256sum` over SSH (skipped on SFTP-only chroots).
+    if ssh_shell_available
+        && let Some(verified) =
+            try_verify_sftp_ssh_sha256(target, auth, &base, local_root, candidates)
     {
         return verified;
     }
@@ -2652,57 +3100,65 @@ fn try_verify_sftp_ssh_sha256(
     let mut remote_hashes: BTreeMap<String, String> = BTreeMap::new();
     let quoted_base = sh_single_quote(base).ok()?;
 
-    for chunk in candidates.chunks(80) {
-        let mut quoted_rels = Vec::with_capacity(chunk.len());
-        for (rel, _) in chunk {
-            quoted_rels.push(sh_single_quote(rel).ok()?);
-        }
-        let remote_cmd = format!("cd {quoted_base} && sha256sum -- {}", quoted_rels.join(" "));
-
-        let mut cmd = Command::new("ssh");
-        cmd.env("TZ", "UTC").env("LC_ALL", "C");
-        cmd.args([
-            "-p",
-            &target.port.to_string(),
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-T",
-        ]);
-        if let Some(ref key_path) = target.private_key_path
-            && key_path.is_file()
-        {
-            cmd.arg("-i").arg(key_path);
-        }
-        if let (Some(sec), Some(g)) = (secret, guard.as_ref()) {
-            cmd.args(["-o", "BatchMode=no"]);
-            cmd.env("SSH_ASKPASS", &g.path);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("CREMLYN_SFTP_SECRET", sec);
-            cmd.env("DISPLAY", ":0");
-        } else {
-            cmd.args(["-o", "BatchMode=yes"]);
-        }
-        let destination = if target.username.is_empty() {
-            target.host.clone()
-        } else {
-            format!("{}@{}", target.username, target.host)
-        };
-        cmd.arg(destination).arg(remote_cmd);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let output = cmd.output().ok()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() && stdout.trim().is_empty() {
+    // Single SSH connection piping NUL-delimited paths into `xargs -0 sha256sum` so even
+    // thousands of candidates verify in one round-trip without hitting sshd MaxStartups.
+    let mut nul_payload = Vec::with_capacity(candidates.len() * 32);
+    for (rel, _) in candidates {
+        if rel.contains('\0') {
             return None;
         }
-        for line in stdout.lines() {
-            if let Some((hex, rel)) = parse_sha256sum_line(line) {
-                remote_hashes.insert(rel, hex);
-            }
+        nul_payload.extend_from_slice(rel.as_bytes());
+        nul_payload.push(0);
+    }
+
+    let remote_cmd = format!("cd {quoted_base} && xargs -0 sha256sum --");
+    let mut cmd = Command::new("ssh");
+    cmd.env("TZ", "UTC").env("LC_ALL", "C");
+    cmd.args([
+        "-p",
+        &target.port.to_string(),
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-T",
+    ]);
+    if let Some(ref key_path) = target.private_key_path
+        && key_path.is_file()
+    {
+        cmd.arg("-i").arg(key_path);
+    }
+    if let (Some(sec), Some(g)) = (secret, guard.as_ref()) {
+        cmd.args(["-o", "BatchMode=no"]);
+        cmd.env("SSH_ASKPASS", &g.path);
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("CREMLYN_SFTP_SECRET", sec);
+        cmd.env("DISPLAY", ":0");
+    } else {
+        cmd.args(["-o", "BatchMode=yes"]);
+    }
+    let destination = if target.username.is_empty() {
+        target.host.clone()
+    } else {
+        format!("{}@{}", target.username, target.host)
+    };
+    cmd.arg(destination).arg(remote_cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&nul_payload);
+    }
+    let output = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() && stdout.trim().is_empty() {
+        return None;
+    }
+    for line in stdout.lines() {
+        if let Some((hex, rel)) = parse_sha256sum_line(line) {
+            remote_hashes.insert(rel, hex);
         }
     }
 
@@ -3018,6 +3474,7 @@ fn parse_mlsd_line(line: &str) -> Option<RemoteEntry> {
         is_file,
         size,
         mtime,
+        mtime_day_only: false,
     })
 }
 
@@ -3084,21 +3541,25 @@ fn parse_posix_ls_line(line: &str, remote_dir: &str, now_secs: i64) -> Option<Re
     };
 
     // Detect ISO (`2026-12-03 10:20`) vs POSIX (`Dec  3 10:20` / `Dec  3 2025`)
-    let (mtime, name_start) = if tokens.get(date_idx)?.2.contains('-') {
+    let (mtime, mtime_day_only, name_start) = if tokens.get(date_idx)?.2.contains('-') {
         // ISO date: 2 tokens (`YYYY-MM-DD`, `HH:MM[:SS]`)
         let date_tok = tokens.get(date_idx)?.2;
         let time_tok = tokens.get(date_idx + 1)?.2;
         let mtime = parse_iso_ls_datetime(date_tok, time_tok);
         let name_tok = tokens.get(date_idx + 2)?;
-        (mtime, name_tok.0)
+        (mtime, false, name_tok.0)
     } else {
         // POSIX date: 3 tokens (`MMM`, `DD`, `HH:MM` or `YYYY`)
         let mon_tok = tokens.get(date_idx)?.2;
         let day_tok = tokens.get(date_idx + 1)?.2;
         let yr_or_time = tokens.get(date_idx + 2)?.2;
-        let mtime = parse_posix_ls_datetime(mon_tok, day_tok, yr_or_time, now_secs);
+        let (mtime, day_only) =
+            match parse_posix_ls_datetime(mon_tok, day_tok, yr_or_time, now_secs) {
+                Some((ts, is_day_only)) => (Some(ts), is_day_only),
+                None => (None, false),
+            };
         let name_tok = tokens.get(date_idx + 3)?;
-        (mtime, name_tok.0)
+        (mtime, day_only, name_tok.0)
     };
 
     let raw_name = trimmed[name_start..].trim();
@@ -3116,6 +3577,7 @@ fn parse_posix_ls_line(line: &str, remote_dir: &str, now_secs: i64) -> Option<Re
         is_file,
         size,
         mtime,
+        mtime_day_only,
     })
 }
 
@@ -3148,7 +3610,7 @@ fn parse_posix_ls_datetime(
     day_tok: &str,
     yr_or_time: &str,
     now_secs: i64,
-) -> Option<i64> {
+) -> Option<(i64, bool)> {
     let month = match mon_tok.to_ascii_lowercase().as_str() {
         "jan" => 1u32,
         "feb" => 2,
@@ -3174,10 +3636,10 @@ fn parse_posix_ls_datetime(
         if ts > now_secs.saturating_add(2 * 86_400) {
             ts = utc_to_unix_secs(cur_year - 1, month, day, hour, min, 0)?;
         }
-        Some(ts)
+        Some((ts, false))
     } else {
         let year: i32 = yr_or_time.parse().ok()?;
-        utc_to_unix_secs(year, month, day, 0, 0, 0)
+        Some((utc_to_unix_secs(year, month, day, 0, 0, 0)?, true))
     }
 }
 
@@ -3589,6 +4051,7 @@ mod tests {
             FileMeta {
                 size: 1000,
                 mtime: Some(now - 600),
+                mtime_day_only: false,
             },
         );
         remote.insert(
@@ -3596,6 +4059,7 @@ mod tests {
             FileMeta {
                 size: 1120,
                 mtime: Some(now - 60),
+                mtime_day_only: false,
             },
         );
         // Colleague added `colleague.php` on the server (RemoteNew)
@@ -3604,6 +4068,7 @@ mod tests {
             FileMeta {
                 size: 4096,
                 mtime: Some(now - 120),
+                mtime_day_only: false,
             },
         );
         // New local file (LocalNew)
@@ -3612,6 +4077,7 @@ mod tests {
             FileMeta {
                 size: 1200,
                 mtime: Some(now),
+                mtime_day_only: false,
             },
         );
         // Modified locally by size (LocalNewer)
@@ -3620,6 +4086,7 @@ mod tests {
             FileMeta {
                 size: 900,
                 mtime: Some(now - 100),
+                mtime_day_only: false,
             },
         );
         remote.insert(
@@ -3627,6 +4094,7 @@ mod tests {
             FileMeta {
                 size: 850,
                 mtime: Some(now - 100),
+                mtime_day_only: false,
             },
         );
         // Unchanged within 65s POSIX ls -l tolerance
@@ -3635,6 +4103,7 @@ mod tests {
             FileMeta {
                 size: 5000,
                 mtime: Some(now),
+                mtime_day_only: false,
             },
         );
         remote.insert(
@@ -3642,11 +4111,31 @@ mod tests {
             FileMeta {
                 size: 5000,
                 mtime: Some(now - 40),
+                mtime_day_only: false,
+            },
+        );
+        // Unchanged 2024 file where POSIX `ls -l` omitted HH:MM (`Aug 23  2024` -> 00:00 UTC)
+        let aug23_midnight = utc_to_unix_secs(2024, 8, 23, 0, 0, 0);
+        let aug23_local = utc_to_unix_secs(2024, 8, 23, 9, 5, 48);
+        local.insert(
+            String::from("assets/old.js"),
+            FileMeta {
+                size: 784,
+                mtime: aug23_local,
+                mtime_day_only: false,
+            },
+        );
+        remote.insert(
+            String::from("assets/old.js"),
+            FileMeta {
+                size: 784,
+                mtime: aug23_midnight,
+                mtime_day_only: true,
             },
         );
 
         let (items, unchanged) = compute_sync_diff(&local, &remote);
-        assert_eq!(unchanged, 1);
+        assert_eq!(unchanged, 2);
         assert_eq!(items.len(), 4);
         // Remote changes MUST appear first so colleague work is spotted before uploading
         assert_eq!(items[0].relative_path, "header.php");
@@ -3824,6 +4313,7 @@ sftp> -ls -ln
                 FileMeta {
                     size: 1000 + i as u64,
                     mtime: Some(base + i * 100),
+                    mtime_day_only: false,
                 },
             );
             remote.insert(
@@ -3831,6 +4321,7 @@ sftp> -ls -ln
                 FileMeta {
                     size: 1000 + i as u64,
                     mtime: Some(base + i * 100 + 25_200),
+                    mtime_day_only: false,
                 },
             );
         }
@@ -3866,5 +4357,85 @@ sftp> -ls -ln
             parsed[0].target.ignore_patterns,
             vec!["**/vendor/**", "docs/*"]
         );
+    }
+
+    #[test]
+    fn filter_paths_and_add_remote_ignore_pattern_work_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let report = SyncDiffReport {
+            target_name: String::from("Clloo"),
+            protocol: RemoteProtocol::Sftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: PathBuf::from("/tmp/clloo"),
+            items: vec![
+                SyncItem {
+                    relative_path: String::from("a.php"),
+                    kind: SyncItemKind::LocalNew,
+                    local_size: Some(100),
+                    remote_size: None,
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+                SyncItem {
+                    relative_path: String::from("b.php"),
+                    kind: SyncItemKind::LocalNewer,
+                    local_size: Some(250),
+                    remote_size: Some(200),
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+                SyncItem {
+                    relative_path: String::from("c.php"),
+                    kind: SyncItemKind::RemoteNewer,
+                    local_size: Some(300),
+                    remote_size: Some(350),
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+            ],
+            remote_newer_count: 1,
+            remote_new_count: 0,
+            local_new_count: 1,
+            local_newer_count: 1,
+            unchanged_count: 10,
+            remote_file_count: 12,
+            upload_bytes: 350,
+            pull_bytes: 350,
+        };
+        let selected: HashSet<String> = [String::from("b.php")].into_iter().collect();
+        let filtered = report.filter_paths(&selected);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.pending_upload_count(), 1);
+        assert_eq!(filtered.pending_pull_count(), 0);
+        assert_eq!(filtered.upload_bytes, 250);
+        assert_eq!(filtered.pull_bytes, 0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = env::temp_dir().join(format!("cremlyn-ign-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join(".vscode"))?;
+        let sftp_json = dir.join(".vscode").join("sftp.json");
+        fs::write(
+            &sftp_json,
+            "{\n    \"host\": \"example.com\",\n    \"ignore\": [\n        \"**/.git\"\n    ]\n}\n",
+        )?;
+
+        let saved = add_remote_ignore_pattern(&dir, "**/assets/plugins")?;
+        assert_eq!(saved, sftp_json);
+        let raw = fs::read_to_string(&sftp_json)?;
+        let parsed = parse_vscode_sftp_json(&dir, &raw);
+        assert_eq!(
+            parsed[0].target.ignore_patterns,
+            vec!["**/.git", "**/assets/plugins"]
+        );
+        // Duplicate pattern is idempotent
+        let _ = add_remote_ignore_pattern(&dir, "**/assets/plugins")?;
+        let raw2 = fs::read_to_string(&sftp_json)?;
+        assert_eq!(raw, raw2);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

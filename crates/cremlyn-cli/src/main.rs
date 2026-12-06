@@ -14,12 +14,13 @@ use clap::{Args, Parser, Subcommand};
 use cremlyn_core::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_MIN_BLOAT_MIB, DEFAULT_RETENTION_DAYS,
     DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, GeminiGateway, HistoryStore,
-    RefreshOptions, RemoteTarget, build_diagnostic_context, clean_bloat, collect_status_with_top,
-    default_bloat_root, default_db_path, default_systemd_user_dir, diff_git_repo, diff_remote,
-    discover_all_remotes, discover_project_remote, execute_refresh, git_pull_repo, git_push_repo,
-    install_timer, load_workspace_roots, new_chat_session_id, parse_window_secs, plan_refresh,
-    plan_timer_install, pull_remote_changes, remove_timer, scan_bloat, scan_projects,
-    scan_workspaces, timer_status, upload_pending,
+    RefreshOptions, RemoteTarget, SyncActivityKind, SyncItemKind, build_diagnostic_context,
+    clean_bloat, collect_status_with_top, default_bloat_root, default_db_path,
+    default_systemd_user_dir, diff_git_repo, diff_remote, discover_all_remotes,
+    discover_project_remote, execute_refresh, git_pull_repo, git_push_repo, install_timer,
+    load_workspace_roots, new_chat_session_id, parse_window_secs, plan_refresh, plan_timer_install,
+    pull_remote_changes, remove_timer, scan_bloat, scan_projects, scan_workspaces, timer_status,
+    upload_pending,
 };
 use serde::Serialize;
 
@@ -567,6 +568,22 @@ fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
                     return Ok(());
                 }
                 let action = git_pull_repo(&repo_dir)?;
+                if let Ok(store) = HistoryStore::open(&default_db_path()) {
+                    let target_lbl = format!(
+                        "{} <- {}",
+                        report.branch,
+                        report.upstream.as_deref().unwrap_or("upstream")
+                    );
+                    let _ = store.record_sync_activity(
+                        SyncActivityKind::GitPull,
+                        &report.repo_name,
+                        &report.local_root,
+                        &target_lbl,
+                        &action.summary,
+                        &action.files,
+                        0,
+                    );
+                }
                 let mut stdout = io::stdout().lock();
                 if json {
                     serde_json::to_writer_pretty(&mut stdout, &action)?;
@@ -605,6 +622,22 @@ fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
                     return Ok(());
                 }
                 let action = git_push_repo(&repo_dir)?;
+                if let Ok(store) = HistoryStore::open(&default_db_path()) {
+                    let target_lbl = format!(
+                        "{} -> {}",
+                        report.branch,
+                        report.upstream.as_deref().unwrap_or("upstream")
+                    );
+                    let _ = store.record_sync_activity(
+                        SyncActivityKind::GitPush,
+                        &report.repo_name,
+                        &report.local_root,
+                        &target_lbl,
+                        &action.summary,
+                        &action.files,
+                        0,
+                    );
+                }
                 let mut stdout = io::stdout().lock();
                 if json {
                     serde_json::to_writer_pretty(&mut stdout, &action)?;
@@ -713,7 +746,42 @@ fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
             writeln!(io::stderr(), "Pull cancelled.")?;
             return Ok(());
         }
+        let pulled_files: Vec<String> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer))
+            .map(|i| i.relative_path.clone())
+            .collect();
         let pull_report = pull_remote_changes(&resolved.target, &resolved.auth, &report)?;
+        if pull_report.pulled_files > 0
+            && let Ok(store) = HistoryStore::open(&default_db_path())
+        {
+            let target_uri = format!(
+                "{}://{}{}",
+                resolved.target.protocol.label(),
+                resolved.target.host,
+                resolved.target.remote_path
+            );
+            let proj_name = report
+                .local_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| resolved.target.name.clone());
+            let summary = format!(
+                "Pulled {} file(s) ({})",
+                pull_report.pulled_files,
+                format_bytes(pull_report.pulled_bytes)
+            );
+            let _ = store.record_sync_activity(
+                SyncActivityKind::RemotePull,
+                &proj_name,
+                &report.local_root,
+                &target_uri,
+                &summary,
+                &pulled_files,
+                pull_report.pulled_bytes,
+            );
+        }
         let mut stdout = io::stdout().lock();
         if json {
             serde_json::to_writer_pretty(&mut stdout, &pull_report)?;
@@ -759,7 +827,42 @@ fn run_sync(args: &SyncArgs, json: bool, palette: Palette) -> Result<()> {
         return Ok(());
     }
 
+    let uploaded_files: Vec<String> = report
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer))
+        .map(|i| i.relative_path.clone())
+        .collect();
     let upload_report = upload_pending(&resolved.target, &resolved.auth, &report)?;
+    if upload_report.uploaded_files > 0
+        && let Ok(store) = HistoryStore::open(&default_db_path())
+    {
+        let target_uri = format!(
+            "{}://{}{}",
+            resolved.target.protocol.label(),
+            resolved.target.host,
+            resolved.target.remote_path
+        );
+        let proj_name = report
+            .local_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved.target.name.clone());
+        let summary = format!(
+            "Uploaded {} file(s) ({})",
+            upload_report.uploaded_files,
+            format_bytes(upload_report.uploaded_bytes)
+        );
+        let _ = store.record_sync_activity(
+            SyncActivityKind::RemoteUpload,
+            &proj_name,
+            &report.local_root,
+            &target_uri,
+            &summary,
+            &uploaded_files,
+            upload_report.uploaded_bytes,
+        );
+    }
     let mut stdout = io::stdout().lock();
     if json {
         serde_json::to_writer_pretty(&mut stdout, &upload_report)?;

@@ -96,6 +96,7 @@ pub struct GpuCollector {
     prev_rc6: HashMap<String, (u64, Instant)>,
     cached_processes: Vec<GpuProcessInfo>,
     has_procs: bool,
+    probe_nvidia_smi: bool,
 }
 
 impl Default for GpuCollector {
@@ -115,11 +116,13 @@ impl GpuCollector {
                 prev_rc6.insert(card.card_id.clone(), (ms, now));
             }
         }
+        let probe_nvidia_smi = cards.is_empty() || cards.iter().any(|c| c.vendor == "NVIDIA");
         Self {
             cards,
             prev_rc6,
             cached_processes: Vec::new(),
             has_procs: false,
+            probe_nvidia_smi,
         }
     }
 
@@ -131,7 +134,17 @@ impl GpuCollector {
             self.has_procs = true;
         }
 
-        let nvidia_stats = query_nvidia_smi();
+        let nvidia_stats = if self.probe_nvidia_smi {
+            match query_nvidia_smi() {
+                Some(rows) => rows,
+                None => {
+                    self.probe_nvidia_smi = false;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let now = Instant::now();
         let mut snapshots = Vec::new();
 
@@ -505,10 +518,11 @@ fn collect_drm_processes() -> Vec<GpuProcessInfo> {
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        let fdinfo_dir = entry.path().join("fdinfo");
-        let Ok(fds) = fs::read_dir(&fdinfo_dir) else {
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else {
             continue;
         };
+        let fdinfo_dir = entry.path().join("fdinfo");
 
         let mut seen_clients = HashSet::new();
         let mut total_mem = 0u64;
@@ -516,7 +530,14 @@ fn collect_drm_processes() -> Vec<GpuProcessInfo> {
         let mut is_drm_user = false;
 
         for fd_entry in fds.flatten() {
-            let Ok(content) = fs::read_to_string(fd_entry.path()) else {
+            // Fast pre-filter: skip sockets/pipes/regular files so we only read fdinfo for DRM nodes.
+            let Ok(target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            if !target.to_string_lossy().starts_with("/dev/dri/") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(fdinfo_dir.join(fd_entry.file_name())) else {
                 continue;
             };
             if !content.contains("drm-driver:") {
@@ -638,21 +659,19 @@ struct NvidiaSmiRow {
     max_freq_mhz: Option<u32>,
 }
 
-fn query_nvidia_smi() -> Vec<NvidiaSmiRow> {
-    let Ok(output) = Command::new("nvidia-smi")
+fn query_nvidia_smi() -> Option<Vec<NvidiaSmiRow>> {
+    let output = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr,clocks.max.gr",
             "--format=csv,noheader,nounits",
         ])
         .output()
-    else {
-        return Vec::new();
-    };
+        .ok()?;
     if !output.status.success() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_nvidia_smi_csv(&stdout)
+    Some(parse_nvidia_smi_csv(&stdout))
 }
 
 fn parse_nvidia_smi_csv(stdout: &str) -> Vec<NvidiaSmiRow> {

@@ -9,16 +9,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use cremlyn_core::{
     AgentTurn, AiEffort, AiModelPreset, AutoSnapshotOutcome, ChatSessionSummary,
-    DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport, GitSyncItemKind,
-    GitSyncReport, GpuCollector, GpuSnapshot, HistoryStore, ListeningPort, LiveCollector,
-    PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport, RemoteAuth,
-    RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote, SyncDiffReport, SyncItemKind,
-    SystemStatus, UploadReport, build_diagnostic_context, curated_ai_models, default_api_key_path,
-    default_db_path, default_systemd_user_dir, default_workspaces_config_path, diff_git_repo,
-    diff_remote, discover_all_remotes, discover_project_remote, expand_tilde, git_commit_all,
-    git_pull_repo, git_push_repo, inspect_process, list_subdirectories, load_workspace_roots,
-    new_chat_session_id, normalize_model, pull_remote_changes, resolve_api_key, save_remote_link,
-    save_workspace_roots, scan_workspaces, terminate_process, timer_status, upload_pending,
+    DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport, GitSyncItem,
+    GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport, HistoryStore,
+    ListeningPort, LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo,
+    PullReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote,
+    SyncActivityKind, SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus,
+    UploadReport, add_remote_ignore_pattern, build_diagnostic_context, curated_ai_models,
+    default_api_key_path, default_db_path, default_systemd_user_dir,
+    default_workspaces_config_path, diff_git_repo, diff_remote, discover_all_remotes,
+    discover_project_remote, expand_tilde, git_commit_paths, git_pull_repo, git_push_repo,
+    inspect_process, list_subdirectories, load_workspace_roots, matches_remote_ignore,
+    new_chat_session_id, normalize_model, preview_git_file_diff, preview_remote_file_diff,
+    pull_remote_changes, resolve_api_key, save_remote_link, save_workspace_roots, scan_workspaces,
+    terminate_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -55,18 +58,20 @@ const DIAMOND_WAVE: &[&str] = &["◆◇◇", "◈◆◇", "◇◈◆", "◇◇�
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Processes,
-    Projects,
     Gpu,
+    Projects,
     AiChat,
+    History,
 }
 
 impl RightTab {
     fn next(self) -> Self {
         match self {
-            Self::Processes => Self::Projects,
-            Self::Projects => Self::Gpu,
-            Self::Gpu => Self::AiChat,
-            Self::AiChat => Self::Processes,
+            Self::Processes => Self::Gpu,
+            Self::Gpu => Self::Projects,
+            Self::Projects => Self::AiChat,
+            Self::AiChat => Self::History,
+            Self::History => Self::Processes,
         }
     }
 }
@@ -134,6 +139,51 @@ enum LastProjectSync {
     Git,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryTab {
+    Vitals,
+    SyncLog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryWindow {
+    Hours24,
+    Days7,
+    Days30,
+}
+
+impl HistoryWindow {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hours24 => "24h",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+        }
+    }
+
+    fn secs(self) -> u64 {
+        match self {
+            Self::Hours24 => 86_400,
+            Self::Days7 => 7 * 86_400,
+            Self::Days30 => 30 * 86_400,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Hours24 => Self::Days7,
+            Self::Days7 => Self::Days30,
+            Self::Days30 => Self::Hours24,
+        }
+    }
+}
+
+struct ProjectScanResult {
+    projects: Vec<ProjectInfo>,
+    remotes: HashMap<PathBuf, ResolvedRemote>,
+    announce_count: bool,
+}
+
 enum SyncWorkerMsg {
     Diff {
         project_path: PathBuf,
@@ -142,10 +192,14 @@ enum SyncWorkerMsg {
     },
     Upload {
         project_path: PathBuf,
+        target_uri: String,
+        uploaded_paths: HashSet<String>,
         result: std::result::Result<UploadReport, String>,
     },
     Pull {
         project_path: PathBuf,
+        target_uri: String,
+        pulled_paths: HashSet<String>,
         result: std::result::Result<PullReport, String>,
     },
     GitDiff {
@@ -157,6 +211,12 @@ enum SyncWorkerMsg {
         reopen_modal: bool,
         result: std::result::Result<GitActionReport, String>,
         refreshed: Option<Box<GitSyncReport>>,
+    },
+    FileDiff {
+        title: String,
+        subtitle: String,
+        return_to: Box<Overlay>,
+        result: std::result::Result<String, String>,
     },
 }
 
@@ -170,21 +230,27 @@ enum Overlay {
         project_path: PathBuf,
         remote: ResolvedRemote,
         report: SyncDiffReport,
+        selected: HashSet<String>,
         state: TableState,
     },
     ConfirmUpload {
         project_path: PathBuf,
         remote: ResolvedRemote,
         report: SyncDiffReport,
+        return_report: SyncDiffReport,
+        selected: HashSet<String>,
     },
     ConfirmPull {
         project_path: PathBuf,
         remote: ResolvedRemote,
         report: SyncDiffReport,
+        return_report: SyncDiffReport,
+        selected: HashSet<String>,
     },
     GitSyncDiff {
         project_path: PathBuf,
         report: GitSyncReport,
+        selected: HashSet<String>,
         state: TableState,
     },
     ConfirmGitPull {
@@ -198,8 +264,18 @@ enum Overlay {
     GitCommitInput {
         project_path: PathBuf,
         report: GitSyncReport,
+        selected_paths: Vec<String>,
+        selected: HashSet<String>,
         input: String,
     },
+    FileDiff {
+        title: String,
+        subtitle: String,
+        lines: Vec<String>,
+        scroll: u16,
+        return_to: Box<Overlay>,
+    },
+    Help,
     RemotePassword {
         project_path: PathBuf,
         remote: ResolvedRemote,
@@ -300,6 +376,25 @@ struct ChatEntry {
     text: String,
 }
 
+fn clamp_table_selection(state: &mut TableState, len: usize) {
+    if len == 0 {
+        state.select(None);
+    } else {
+        let clamped = state.selected().map_or(0, |idx| idx.min(len - 1));
+        state.select(Some(clamped));
+    }
+}
+
+fn step_table_selection(state: &mut TableState, len: usize, delta: isize) {
+    if len == 0 {
+        state.select(None);
+        return;
+    }
+    let cur = state.selected().unwrap_or(0) as isize;
+    let next = (cur + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+    state.select(Some(next));
+}
+
 struct App {
     status: SystemStatus,
     cpu_history: VecDeque<f64>,
@@ -327,6 +422,7 @@ struct App {
     project_git_badges: HashMap<PathBuf, ProjectGitBadge>,
     project_git_cache: HashMap<PathBuf, GitSyncReport>,
     project_last_sync: HashMap<PathBuf, LastProjectSync>,
+    project_scan_rx: Option<Receiver<ProjectScanResult>>,
     sync_rx: Option<Receiver<SyncWorkerMsg>>,
     sync_status_text: Option<String>,
     speed_idx: usize,
@@ -344,6 +440,13 @@ struct App {
     chat_has_key: bool,
     chat_interaction_id: Option<String>,
     chat_rx: Option<Receiver<ChatWorkerMsg>>,
+    history_tab: HistoryTab,
+    history_window: HistoryWindow,
+    history_report: Option<HistoryReport>,
+    history_vitals_state: TableState,
+    history_activities: Vec<SyncActivityRecord>,
+    history_sync_state: TableState,
+    history_file_scroll: u16,
     anim_frame: usize,
 }
 
@@ -391,6 +494,7 @@ impl App {
             project_git_badges: HashMap::new(),
             project_git_cache: HashMap::new(),
             project_last_sync: HashMap::new(),
+            project_scan_rx: None,
             sync_rx: None,
             sync_status_text: None,
             speed_idx,
@@ -408,6 +512,13 @@ impl App {
             chat_has_key,
             chat_interaction_id: None,
             chat_rx: None,
+            history_tab: HistoryTab::Vitals,
+            history_window: HistoryWindow::Hours24,
+            history_report: None,
+            history_vitals_state: TableState::default(),
+            history_activities: Vec::new(),
+            history_sync_state: TableState::default(),
+            history_file_scroll: 0,
             anim_frame: 0,
         };
         app.record_history();
@@ -415,17 +526,59 @@ impl App {
         app
     }
 
-    fn refresh_projects(&mut self) {
-        let scan = scan_workspaces(&self.workspace_roots, &self.status.listening_ports);
-        self.project_remotes.clear();
-        for proj in &scan.projects {
-            if let Some(rem) = discover_project_remote(&proj.path) {
-                self.project_remotes.insert(proj.path.clone(), rem);
+    /// Kick off a non-blocking background scan of all watched workspace folders and their remotes.
+    ///
+    /// Replaces any older in-flight scan receiver so rapid folder toggles never block the UI thread
+    /// and stale results are dropped automatically.
+    fn start_project_refresh(&mut self, announce_count: bool) {
+        let roots = self.workspace_roots.clone();
+        let ports = self.status.listening_ports.clone();
+        let (tx, rx) = mpsc::channel();
+        self.project_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let scan = scan_workspaces(&roots, &ports);
+            let mut remotes = HashMap::new();
+            for proj in &scan.projects {
+                if let Some(rem) = discover_project_remote(&proj.path) {
+                    remotes.insert(proj.path.clone(), rem);
+                }
+            }
+            let _ = tx.send(ProjectScanResult {
+                projects: scan.projects,
+                remotes,
+                announce_count,
+            });
+        });
+    }
+
+    fn poll_project_scan(&mut self) -> bool {
+        let Some(ref rx) = self.project_scan_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.project_scan_rx = None;
+                self.project_remotes = result.remotes;
+                self.projects = result.projects;
+                self.projects_loaded = true;
+                self.clamp_project_selection();
+                if result.announce_count {
+                    self.set_toast(
+                        format!("✓ Rescanned {} project(s)", self.projects.len()),
+                        false,
+                    );
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.project_scan_rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.anim_frame = self.anim_frame.wrapping_add(1);
+                false
             }
         }
-        self.projects = scan.projects;
-        self.projects_loaded = true;
-        self.clamp_project_selection();
     }
 
     fn trigger_project_sync(&mut self, project: &ProjectInfo) {
@@ -533,6 +686,18 @@ impl App {
         report: SyncDiffReport,
     ) {
         let count = report.pending_upload_count();
+        let target_uri = format!(
+            "{}://{}{}",
+            remote.target.protocol.label(),
+            remote.target.host,
+            remote.target.remote_path
+        );
+        let uploaded_paths: HashSet<String> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer))
+            .map(|i| i.relative_path.clone())
+            .collect();
         self.project_sync_badges
             .insert(project_path.clone(), ProjectSyncBadge::Checking);
         self.sync_status_text = Some(format!(
@@ -547,6 +712,8 @@ impl App {
                 upload_pending(&remote.target, &remote.auth, &report).map_err(|e| e.to_string());
             let _ = tx.send(SyncWorkerMsg::Upload {
                 project_path,
+                target_uri,
+                uploaded_paths,
                 result: res,
             });
         });
@@ -559,6 +726,18 @@ impl App {
         report: SyncDiffReport,
     ) {
         let count = report.pending_pull_count();
+        let target_uri = format!(
+            "{}://{}{}",
+            remote.target.protocol.label(),
+            remote.target.host,
+            remote.target.remote_path
+        );
+        let pulled_paths: HashSet<String> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer))
+            .map(|i| i.relative_path.clone())
+            .collect();
         self.project_sync_badges
             .insert(project_path.clone(), ProjectSyncBadge::Checking);
         self.sync_status_text = Some(format!(
@@ -573,6 +752,80 @@ impl App {
                 .map_err(|e| e.to_string());
             let _ = tx.send(SyncWorkerMsg::Pull {
                 project_path,
+                target_uri,
+                pulled_paths,
+                result: res,
+            });
+        });
+    }
+
+    fn start_remote_file_diff(
+        &mut self,
+        remote: ResolvedRemote,
+        local_root: PathBuf,
+        item: SyncItem,
+        return_to: Overlay,
+    ) {
+        if self.sync_rx.is_some() {
+            self.set_toast("Wait for current sync task to finish", true);
+            return;
+        }
+        let title = item.relative_path.clone();
+        let subtitle = format!(
+            "{}://{} · {}",
+            remote.target.protocol.label(),
+            remote.target.host,
+            match item.kind {
+                SyncItemKind::RemoteNewer => "server newer vs local",
+                SyncItemKind::RemoteNew => "new on server",
+                SyncItemKind::LocalNew => "new local file",
+                SyncItemKind::LocalNewer => "local modified vs server",
+            }
+        );
+        self.sync_status_text = Some(format!("Loading diff for {}...", truncate(&title, 40)));
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res = preview_remote_file_diff(&remote.target, &remote.auth, &local_root, &item)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(SyncWorkerMsg::FileDiff {
+                title,
+                subtitle,
+                return_to: Box::new(return_to),
+                result: res,
+            });
+        });
+    }
+
+    fn start_git_file_diff(
+        &mut self,
+        local_root: PathBuf,
+        upstream: Option<String>,
+        item: GitSyncItem,
+        return_to: Overlay,
+    ) {
+        if self.sync_rx.is_some() {
+            self.set_toast("Wait for current sync task to finish", true);
+            return;
+        }
+        let title = item.relative_path.clone();
+        let subtitle = format!(
+            "git · {} ({})",
+            upstream.as_deref().unwrap_or("local"),
+            item.detail
+        );
+        self.sync_status_text = Some(format!("Loading git diff for {}...", truncate(&title, 40)));
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res = preview_git_file_diff(&local_root, &item, upstream.as_deref())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(SyncWorkerMsg::FileDiff {
+                title,
+                subtitle,
+                return_to: Box::new(return_to),
                 result: res,
             });
         });
@@ -638,19 +891,30 @@ impl App {
         });
     }
 
-    fn start_git_commit(&mut self, project_path: PathBuf, message: String) {
+    fn start_git_commit(
+        &mut self,
+        project_path: PathBuf,
+        message: String,
+        selected_paths: Vec<String>,
+    ) {
         let name = project_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("repo"));
         self.project_git_badges
             .insert(project_path.clone(), ProjectGitBadge::Checking);
-        self.sync_status_text = Some(format!("Committing local changes in {name}..."));
+        let scope = if selected_paths.is_empty() {
+            String::from("local changes")
+        } else {
+            format!("{} selected file(s)", selected_paths.len())
+        };
+        self.sync_status_text = Some(format!("Committing {scope} in {name}..."));
 
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
         thread::spawn(move || {
-            let res = git_commit_all(&project_path, &message).map_err(|e| e.to_string());
+            let res = git_commit_paths(&project_path, &message, &selected_paths)
+                .map_err(|e| e.to_string());
             let refreshed = diff_git_repo(&project_path).ok().map(Box::new);
             let _ = tx.send(SyncWorkerMsg::GitAction {
                 project_path,
@@ -684,7 +948,117 @@ impl App {
         });
     }
 
-    fn poll_sync_worker(&mut self) {
+    fn switch_right_tab(&mut self, tab: RightTab, store: Option<&HistoryStore>) {
+        if tab == RightTab::History && self.right_tab == RightTab::Projects {
+            self.history_tab = HistoryTab::SyncLog;
+        }
+        self.right_tab = tab;
+        match tab {
+            RightTab::Projects => self.ensure_projects_loaded(),
+            RightTab::AiChat => self.chat_scroll_from_bottom = 0,
+            RightTab::History => self.refresh_history_tab(store),
+            RightTab::Processes | RightTab::Gpu => {}
+        }
+    }
+
+    fn refresh_history_tab(&mut self, store: Option<&HistoryStore>) {
+        let report = store.and_then(|s| s.query_history(self.history_window.secs(), 60).ok());
+        let activities = store
+            .and_then(|s| s.list_sync_activities(60).ok())
+            .unwrap_or_default();
+
+        let snap_len = report.as_ref().map_or(0, |r| r.snapshots.len());
+        clamp_table_selection(&mut self.history_vitals_state, snap_len);
+        let prev_sync = self.history_sync_state.selected();
+        clamp_table_selection(&mut self.history_sync_state, activities.len());
+        if self.history_sync_state.selected() != prev_sync || activities.is_empty() {
+            self.history_file_scroll = 0;
+        }
+
+        self.history_report = report;
+        self.history_activities = activities;
+    }
+
+    fn toggle_history_subtab(&mut self) {
+        self.history_tab = match self.history_tab {
+            HistoryTab::Vitals => HistoryTab::SyncLog,
+            HistoryTab::SyncLog => HistoryTab::Vitals,
+        };
+    }
+
+    fn move_history_selection(&mut self, delta: isize) {
+        match self.history_tab {
+            HistoryTab::Vitals => {
+                let len = self
+                    .history_report
+                    .as_ref()
+                    .map_or(0, |r| r.snapshots.len());
+                step_table_selection(&mut self.history_vitals_state, len, delta);
+            }
+            HistoryTab::SyncLog => {
+                let prev = self.history_sync_state.selected();
+                step_table_selection(
+                    &mut self.history_sync_state,
+                    self.history_activities.len(),
+                    delta,
+                );
+                if self.history_sync_state.selected() != prev {
+                    self.history_file_scroll = 0;
+                }
+            }
+        }
+    }
+
+    fn select_history_edge(&mut self, first: bool) {
+        match self.history_tab {
+            HistoryTab::Vitals => {
+                let len = self
+                    .history_report
+                    .as_ref()
+                    .map_or(0, |r| r.snapshots.len());
+                if len > 0 {
+                    self.history_vitals_state
+                        .select(Some(if first { 0 } else { len - 1 }));
+                }
+            }
+            HistoryTab::SyncLog => {
+                let len = self.history_activities.len();
+                if len > 0 {
+                    let target = if first { 0 } else { len - 1 };
+                    if self.history_sync_state.selected() != Some(target) {
+                        self.history_sync_state.select(Some(target));
+                        self.history_file_scroll = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn scroll_history_files(&mut self, delta: i16) {
+        if self.history_tab != HistoryTab::SyncLog {
+            let step = if delta > 0 { 5 } else { -5 };
+            self.move_history_selection(step);
+            return;
+        }
+        if delta < 0 {
+            self.history_file_scroll = self
+                .history_file_scroll
+                .saturating_sub(delta.unsigned_abs());
+            return;
+        }
+        let file_len = self
+            .history_sync_state
+            .selected()
+            .and_then(|idx| self.history_activities.get(idx))
+            .map_or(0, |a| a.files.len());
+        let max_scroll = file_len.saturating_sub(1) as u16;
+        self.history_file_scroll = self
+            .history_file_scroll
+            .saturating_add(delta as u16)
+            .min(max_scroll);
+    }
+
+    fn poll_sync_worker(&mut self, store: Option<&HistoryStore>) {
         let Some(ref rx) = self.sync_rx else {
             return;
         };
@@ -721,6 +1095,7 @@ impl App {
                             project_path,
                             remote,
                             report,
+                            selected: HashSet::new(),
                             state,
                         };
                     }
@@ -746,32 +1121,54 @@ impl App {
             }
             Ok(SyncWorkerMsg::Upload {
                 project_path,
+                target_uri,
+                uploaded_paths,
                 result,
             }) => {
                 self.sync_rx = None;
                 self.sync_status_text = None;
                 match result {
                     Ok(rep) => {
+                        if rep.uploaded_files > 0
+                            && let Some(s) = store
+                        {
+                            let mut files: Vec<String> = uploaded_paths.iter().cloned().collect();
+                            files.sort();
+                            let proj_name = project_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| String::from("project"));
+                            let summary = format!(
+                                "Uploaded {} file(s) ({})",
+                                rep.uploaded_files,
+                                format_bytes(rep.uploaded_bytes)
+                            );
+                            let _ = s.record_sync_activity(
+                                SyncActivityKind::RemoteUpload,
+                                &proj_name,
+                                &project_path,
+                                &target_uri,
+                                &summary,
+                                &files,
+                                rep.uploaded_bytes,
+                            );
+                        }
                         if rep.errors.is_empty() {
                             let badge = if let Some((_, cached)) =
                                 self.project_sync_cache.get_mut(&project_path)
                             {
                                 let before = cached.items.len();
-                                cached.items.retain(|i| {
-                                    !matches!(
-                                        i.kind,
-                                        SyncItemKind::LocalNew | SyncItemKind::LocalNewer
-                                    )
-                                });
+                                cached
+                                    .items
+                                    .retain(|i| !uploaded_paths.contains(&i.relative_path));
                                 let removed = before.saturating_sub(cached.items.len());
-                                cached.local_new_count = 0;
-                                cached.local_newer_count = 0;
-                                cached.upload_bytes = 0;
+                                recompute_sync_diff_counts(cached);
                                 cached.unchanged_count =
                                     cached.unchanged_count.saturating_add(removed);
                                 let pull = cached.pending_pull_count();
-                                if pull > 0 {
-                                    ProjectSyncBadge::Status { pull, push: 0 }
+                                let push = cached.pending_upload_count();
+                                if pull > 0 || push > 0 {
+                                    ProjectSyncBadge::Status { pull, push }
                                 } else {
                                     ProjectSyncBadge::Synced
                                 }
@@ -810,32 +1207,54 @@ impl App {
             }
             Ok(SyncWorkerMsg::Pull {
                 project_path,
+                target_uri,
+                pulled_paths,
                 result,
             }) => {
                 self.sync_rx = None;
                 self.sync_status_text = None;
                 match result {
                     Ok(rep) => {
+                        if rep.pulled_files > 0
+                            && let Some(s) = store
+                        {
+                            let mut files: Vec<String> = pulled_paths.iter().cloned().collect();
+                            files.sort();
+                            let proj_name = project_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| String::from("project"));
+                            let summary = format!(
+                                "Pulled {} file(s) ({})",
+                                rep.pulled_files,
+                                format_bytes(rep.pulled_bytes)
+                            );
+                            let _ = s.record_sync_activity(
+                                SyncActivityKind::RemotePull,
+                                &proj_name,
+                                &project_path,
+                                &target_uri,
+                                &summary,
+                                &files,
+                                rep.pulled_bytes,
+                            );
+                        }
                         if rep.errors.is_empty() {
                             let badge = if let Some((_, cached)) =
                                 self.project_sync_cache.get_mut(&project_path)
                             {
                                 let before = cached.items.len();
-                                cached.items.retain(|i| {
-                                    !matches!(
-                                        i.kind,
-                                        SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer
-                                    )
-                                });
+                                cached
+                                    .items
+                                    .retain(|i| !pulled_paths.contains(&i.relative_path));
                                 let removed = before.saturating_sub(cached.items.len());
-                                cached.remote_new_count = 0;
-                                cached.remote_newer_count = 0;
-                                cached.pull_bytes = 0;
+                                recompute_sync_diff_counts(cached);
                                 cached.unchanged_count =
                                     cached.unchanged_count.saturating_add(removed);
+                                let pull = cached.pending_pull_count();
                                 let push = cached.pending_upload_count();
-                                if push > 0 {
-                                    ProjectSyncBadge::Status { pull: 0, push }
+                                if pull > 0 || push > 0 {
+                                    ProjectSyncBadge::Status { pull, push }
                                 } else {
                                     ProjectSyncBadge::Synced
                                 }
@@ -895,6 +1314,7 @@ impl App {
                         self.overlay = Overlay::GitSyncDiff {
                             project_path,
                             report,
+                            selected: HashSet::new(),
                             state,
                         };
                     }
@@ -922,9 +1342,39 @@ impl App {
                     self.project_last_sync
                         .insert(project_path.clone(), LastProjectSync::Git);
                 }
-                self.refresh_projects();
+                self.start_project_refresh(false);
                 match result {
                     Ok(action) => {
+                        if let Some(s) = store {
+                            let kind = match action.action.as_str() {
+                                "pull" => SyncActivityKind::GitPull,
+                                "commit" => SyncActivityKind::GitCommit,
+                                _ => SyncActivityKind::GitPush,
+                            };
+                            let proj_name = project_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| String::from("repo"));
+                            let target_lbl = refreshed_report
+                                .as_ref()
+                                .map(|r| {
+                                    format!(
+                                        "{} -> {}",
+                                        r.branch,
+                                        r.upstream.as_deref().unwrap_or("local")
+                                    )
+                                })
+                                .unwrap_or_else(|| String::from("git"));
+                            let _ = s.record_sync_activity(
+                                kind,
+                                &proj_name,
+                                &project_path,
+                                &target_lbl,
+                                &action.summary,
+                                &action.files,
+                                0,
+                            );
+                        }
                         let hint = if action.action == "commit" {
                             " — press [u] to push"
                         } else {
@@ -939,6 +1389,7 @@ impl App {
                             self.overlay = Overlay::GitSyncDiff {
                                 project_path,
                                 report,
+                                selected: HashSet::new(),
                                 state,
                             };
                         }
@@ -957,9 +1408,35 @@ impl App {
                             self.overlay = Overlay::GitSyncDiff {
                                 project_path,
                                 report,
+                                selected: HashSet::new(),
                                 state,
                             };
                         }
+                    }
+                }
+            }
+            Ok(SyncWorkerMsg::FileDiff {
+                title,
+                subtitle,
+                return_to,
+                result,
+            }) => {
+                self.sync_rx = None;
+                self.sync_status_text = None;
+                match result {
+                    Ok(diff_text) => {
+                        let lines: Vec<String> =
+                            diff_text.lines().map(ToString::to_string).collect();
+                        self.overlay = Overlay::FileDiff {
+                            title,
+                            subtitle,
+                            lines,
+                            scroll: 0,
+                            return_to,
+                        };
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("▲ Diff failed: {err}"), true);
                     }
                 }
             }
@@ -987,17 +1464,23 @@ impl App {
             }
             self.workspace_roots.remove(pos);
             let _ = save_workspace_roots(&self.workspace_roots);
-            self.refresh_projects();
+            self.start_project_refresh(false);
             self.set_toast(
-                format!("✓ Removed {}", compact_home_path(&canonical)),
+                format!(
+                    "✓ Removed {} · rescanning...",
+                    compact_home_path(&canonical)
+                ),
                 false,
             );
             false
         } else {
             self.workspace_roots.push(canonical.clone());
             let _ = save_workspace_roots(&self.workspace_roots);
-            self.refresh_projects();
-            self.set_toast(format!("✓ Added {}", compact_home_path(&canonical)), false);
+            self.start_project_refresh(false);
+            self.set_toast(
+                format!("✓ Added {} · scanning...", compact_home_path(&canonical)),
+                false,
+            );
             true
         }
     }
@@ -1014,8 +1497,8 @@ impl App {
     }
 
     fn ensure_projects_loaded(&mut self) {
-        if !self.projects_loaded {
-            self.refresh_projects();
+        if !self.projects_loaded && self.project_scan_rx.is_none() {
+            self.start_project_refresh(false);
         }
     }
 
@@ -1521,6 +2004,11 @@ impl App {
             return;
         }
 
+        if raw.eq_ignore_ascii_case("/help") {
+            self.overlay = Overlay::Help;
+            return;
+        }
+
         if raw.eq_ignore_ascii_case("/history") {
             self.open_chat_history(store);
             return;
@@ -1929,8 +2417,9 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
     let mut terminal = ratatui::init();
     let run_result = event_loop(&mut terminal, &cmd_tx, &upd_rx, store.as_ref(), &mut app);
     let _ = cmd_tx.send(TelemetryCmd::Shutdown);
-    let _ = worker_handle.join();
+    // Restore terminal immediately so quitting never freezes waiting for a slow telemetry sample.
     ratatui::restore();
+    drop(worker_handle);
     run_result
 }
 
@@ -1943,6 +2432,7 @@ fn event_loop(
 ) -> Result<()> {
     let mut last_tick = Instant::now();
     let mut telemetry_in_flight = false;
+    let mut needs_redraw = true;
 
     loop {
         // Non-blocking drain of completed background telemetry samples (0ms on UI thread).
@@ -1957,24 +2447,41 @@ fn event_loop(
             }
             telemetry_in_flight = false;
             last_tick = Instant::now();
+            needs_redraw = true;
         }
 
+        let was_busy = app.chat_thinking
+            || app.sync_rx.is_some()
+            || app.project_scan_rx.is_some()
+            || app.chat_typing.is_some();
         app.poll_ai_reply(store);
-        app.poll_sync_worker();
+        app.poll_sync_worker(store);
+        if app.poll_project_scan() {
+            needs_redraw = true;
+        }
         app.tick_typing();
-        terminal.draw(|frame| draw_dashboard(frame, app))?;
+        let is_busy = app.chat_thinking
+            || app.sync_rx.is_some()
+            || app.project_scan_rx.is_some()
+            || app.chat_typing.is_some();
+        if was_busy || is_busy {
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
+            terminal.draw(|frame| draw_dashboard(frame, app))?;
+            needs_redraw = false;
+        }
 
         let tick_remaining = app.interval().saturating_sub(last_tick.elapsed());
         let timeout = if app.chat_typing.is_some() {
             tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
         } else if telemetry_in_flight {
             Duration::from_millis(25)
-        } else if app.chat_thinking || app.sync_rx.is_some() {
+        } else if app.chat_thinking || app.sync_rx.is_some() || app.project_scan_rx.is_some() {
             tick_remaining.min(Duration::from_millis(100))
-        } else if app.right_tab == RightTab::AiChat {
-            tick_remaining.min(Duration::from_millis(50))
         } else {
-            tick_remaining.min(Duration::from_millis(120))
+            tick_remaining.min(Duration::from_millis(250))
         };
 
         if event::poll(timeout)? {
@@ -1982,23 +2489,28 @@ fn event_loop(
             let mut force_refresh = false;
             // Drain all queued input events before redrawing so fast typing never lags behind.
             loop {
-                if let Event::Key(key) = event::read()?
-                    && key.kind == KeyEventKind::Press
-                {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        should_exit = true;
-                        break;
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        needs_redraw = true;
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            should_exit = true;
+                            break;
+                        }
+                        let mut req_refresh = false;
+                        if handle_key(app, store, key.code, &mut req_refresh) {
+                            should_exit = true;
+                            break;
+                        }
+                        if req_refresh {
+                            force_refresh = true;
+                        }
                     }
-                    let mut req_refresh = false;
-                    if handle_key(app, store, key.code, &mut req_refresh) {
-                        should_exit = true;
-                        break;
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
                     }
-                    if req_refresh {
-                        force_refresh = true;
-                    }
+                    _ => {}
                 }
                 if !event::poll(Duration::ZERO)? {
                     break;
@@ -2102,6 +2614,7 @@ fn handle_key(
             project_path,
             remote,
             report,
+            selected,
             state,
         } => {
             let len = report.items.len();
@@ -2117,29 +2630,152 @@ fn handle_key(
                     let cur = state.selected().unwrap_or(0);
                     state.select(Some(cur.saturating_sub(1)));
                 }
-                KeyCode::Char('p') => {
-                    if report.pending_pull_count() == 0 {
-                        app.set_toast("✓ No newer or missing files on server to pull", false);
+                KeyCode::Char(' ') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    if let Some(item) = report.items.get(cur) {
+                        if !selected.remove(&item.relative_path) {
+                            selected.insert(item.relative_path.clone());
+                        }
+                        if cur + 1 < len {
+                            state.select(Some(cur + 1));
+                        }
+                    }
+                }
+                KeyCode::Char('a') if len > 0 => {
+                    if selected.len() == len {
+                        selected.clear();
                     } else {
-                        let (project_path, remote, report) =
-                            (project_path.clone(), remote.clone(), report.clone());
+                        selected.clear();
+                        for item in &report.items {
+                            selected.insert(item.relative_path.clone());
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Enter if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    if let Some(item) = report.items.get(cur).cloned() {
+                        let remote_c = remote.clone();
+                        let local_root = report.local_root.clone();
+                        let return_to = Overlay::SyncDiff {
+                            project_path: project_path.clone(),
+                            remote: remote.clone(),
+                            report: report.clone(),
+                            selected: selected.clone(),
+                            state: state.clone(),
+                        };
+                        app.start_remote_file_diff(remote_c, local_root, item, return_to);
+                    }
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    if let Some(item) = report.items.get(cur).cloned() {
+                        let ignore_folder = code == KeyCode::Char('I');
+                        let pat = if ignore_folder
+                            && let Some((parent, _)) = item.relative_path.rsplit_once('/')
+                        {
+                            format!("**/{parent}")
+                        } else {
+                            format!("**/{}", item.relative_path)
+                        };
+                        let root = project_path.clone();
+                        match add_remote_ignore_pattern(&root, &pat) {
+                            Ok(cfg_path) => {
+                                let pats = vec![pat.clone()];
+                                report
+                                    .items
+                                    .retain(|it| !matches_remote_ignore(&it.relative_path, &pats));
+                                selected.retain(|p| !matches_remote_ignore(p, &pats));
+                                recompute_sync_diff_counts(report);
+                                if !remote.target.ignore_patterns.contains(&pat) {
+                                    remote.target.ignore_patterns.push(pat.clone());
+                                }
+                                let new_len = report.items.len();
+                                if new_len == 0 {
+                                    state.select(None);
+                                } else {
+                                    state.select(Some(cur.min(new_len - 1)));
+                                }
+                                let report_copy = report.clone();
+                                let remote_copy = remote.clone();
+                                let pull = report_copy.pending_pull_count();
+                                let push = report_copy.pending_upload_count();
+                                let badge = if pull == 0 && push == 0 {
+                                    ProjectSyncBadge::Synced
+                                } else {
+                                    ProjectSyncBadge::Status { pull, push }
+                                };
+                                let fname = cfg_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| String::from("sftp.json"));
+                                app.project_sync_cache
+                                    .insert(root.clone(), (remote_copy, report_copy));
+                                app.project_sync_badges.insert(root, badge);
+                                app.set_toast(format!("✓ Ignored `{pat}` in {fname}"), false);
+                            }
+                            Err(err) => {
+                                app.set_toast(format!("▲ Could not save ignore: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('p') => {
+                    let effective = if selected.is_empty() {
+                        report.clone()
+                    } else {
+                        report.filter_paths(selected)
+                    };
+                    if effective.pending_pull_count() == 0 {
+                        let is_err = !selected.is_empty();
+                        let msg = if is_err {
+                            "▲ None of the selected files are server changes to pull"
+                        } else {
+                            "✓ No newer or missing files on server to pull"
+                        };
+                        app.set_toast(msg, is_err);
+                    } else {
+                        let (project_path, remote, return_report, selected) = (
+                            project_path.clone(),
+                            remote.clone(),
+                            report.clone(),
+                            selected.clone(),
+                        );
                         app.overlay = Overlay::ConfirmPull {
                             project_path,
                             remote,
-                            report,
+                            report: effective,
+                            return_report,
+                            selected,
                         };
                     }
                 }
                 KeyCode::Char('u') => {
-                    if report.pending_upload_count() == 0 {
-                        app.set_toast("✓ No local files need uploading", false);
+                    let effective = if selected.is_empty() {
+                        report.clone()
                     } else {
-                        let (project_path, remote, report) =
-                            (project_path.clone(), remote.clone(), report.clone());
+                        report.filter_paths(selected)
+                    };
+                    if effective.pending_upload_count() == 0 {
+                        let is_err = !selected.is_empty();
+                        let msg = if is_err {
+                            "▲ None of the selected files are local changes to upload"
+                        } else {
+                            "✓ No local files need uploading"
+                        };
+                        app.set_toast(msg, is_err);
+                    } else {
+                        let (project_path, remote, return_report, selected) = (
+                            project_path.clone(),
+                            remote.clone(),
+                            report.clone(),
+                            selected.clone(),
+                        );
                         app.overlay = Overlay::ConfirmUpload {
                             project_path,
                             remote,
-                            report,
+                            report: effective,
+                            return_report,
+                            selected,
                         };
                     }
                 }
@@ -2164,9 +2800,16 @@ fn handle_key(
             project_path,
             remote,
             report,
+            return_report,
+            selected,
         } => {
-            let (project_path, remote, report) =
-                (project_path.clone(), remote.clone(), report.clone());
+            let (project_path, remote, report, return_report, selected) = (
+                project_path.clone(),
+                remote.clone(),
+                report.clone(),
+                return_report.clone(),
+                selected.clone(),
+            );
             match code {
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     app.overlay = Overlay::None;
@@ -2174,13 +2817,14 @@ fn handle_key(
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     let mut state = TableState::default();
-                    if !report.items.is_empty() {
+                    if !return_report.items.is_empty() {
                         state.select(Some(0));
                     }
                     app.overlay = Overlay::SyncDiff {
                         project_path,
                         remote,
-                        report,
+                        report: return_report,
+                        selected,
                         state,
                     };
                 }
@@ -2192,9 +2836,16 @@ fn handle_key(
             project_path,
             remote,
             report,
+            return_report,
+            selected,
         } => {
-            let (project_path, remote, report) =
-                (project_path.clone(), remote.clone(), report.clone());
+            let (project_path, remote, report, return_report, selected) = (
+                project_path.clone(),
+                remote.clone(),
+                report.clone(),
+                return_report.clone(),
+                selected.clone(),
+            );
             match code {
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     app.overlay = Overlay::None;
@@ -2202,13 +2853,14 @@ fn handle_key(
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     let mut state = TableState::default();
-                    if !report.items.is_empty() {
+                    if !return_report.items.is_empty() {
                         state.select(Some(0));
                     }
                     app.overlay = Overlay::SyncDiff {
                         project_path,
                         remote,
-                        report,
+                        report: return_report,
+                        selected,
                         state,
                     };
                 }
@@ -2219,6 +2871,7 @@ fn handle_key(
         Overlay::GitSyncDiff {
             project_path,
             report,
+            selected,
             state,
         } => {
             let len = report.items.len();
@@ -2234,6 +2887,41 @@ fn handle_key(
                     let cur = state.selected().unwrap_or(0);
                     state.select(Some(cur.saturating_sub(1)));
                 }
+                KeyCode::Char(' ') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    if let Some(item) = report.items.get(cur) {
+                        if !selected.remove(&item.relative_path) {
+                            selected.insert(item.relative_path.clone());
+                        }
+                        if cur + 1 < len {
+                            state.select(Some(cur + 1));
+                        }
+                    }
+                }
+                KeyCode::Char('a') if len > 0 => {
+                    if selected.len() == len {
+                        selected.clear();
+                    } else {
+                        selected.clear();
+                        for item in &report.items {
+                            selected.insert(item.relative_path.clone());
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Enter if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    if let Some(item) = report.items.get(cur).cloned() {
+                        let local_root = report.local_root.clone();
+                        let upstream = report.upstream.clone();
+                        let return_to = Overlay::GitSyncDiff {
+                            project_path: project_path.clone(),
+                            report: report.clone(),
+                            selected: selected.clone(),
+                            state: state.clone(),
+                        };
+                        app.start_git_file_diff(local_root, upstream, item, return_to);
+                    }
+                }
                 KeyCode::Char('p') => {
                     if report.behind_commits == 0 && report.conflict_count == 0 {
                         app.set_toast("✓ Branch is already up to date with upstream", false);
@@ -2248,13 +2936,47 @@ fn handle_key(
                 KeyCode::Char('c') => {
                     if report.local_dirty_count() == 0 {
                         app.set_toast("✓ No uncommitted local files to commit", false);
-                    } else {
-                        let (project_path, report) = (project_path.clone(), report.clone());
+                    } else if selected.is_empty() {
+                        let (project_path, report, selected) =
+                            (project_path.clone(), report.clone(), selected.clone());
                         app.overlay = Overlay::GitCommitInput {
                             project_path,
                             report,
+                            selected_paths: Vec::new(),
+                            selected,
                             input: String::new(),
                         };
+                    } else {
+                        let selected_paths: Vec<String> = report
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                selected.contains(&i.relative_path)
+                                    && matches!(
+                                        i.kind,
+                                        GitSyncItemKind::LocalNew
+                                            | GitSyncItemKind::LocalModified
+                                            | GitSyncItemKind::LocalDeleted
+                                    )
+                            })
+                            .map(|i| i.relative_path.clone())
+                            .collect();
+                        if selected_paths.is_empty() {
+                            app.set_toast(
+                                "▲ None of the selected files are local uncommitted edits",
+                                true,
+                            );
+                        } else {
+                            let (project_path, report, selected) =
+                                (project_path.clone(), report.clone(), selected.clone());
+                            app.overlay = Overlay::GitCommitInput {
+                                project_path,
+                                report,
+                                selected_paths,
+                                selected,
+                                input: String::new(),
+                            };
+                        }
                     }
                 }
                 KeyCode::Char('u') => {
@@ -2302,6 +3024,7 @@ fn handle_key(
                     app.overlay = Overlay::GitSyncDiff {
                         project_path,
                         report,
+                        selected: HashSet::new(),
                         state,
                     };
                 }
@@ -2327,6 +3050,7 @@ fn handle_key(
                     app.overlay = Overlay::GitSyncDiff {
                         project_path,
                         report,
+                        selected: HashSet::new(),
                         state,
                     };
                 }
@@ -2337,11 +3061,14 @@ fn handle_key(
         Overlay::GitCommitInput {
             project_path,
             report,
+            selected_paths,
+            selected,
             input,
         } => {
             match code {
                 KeyCode::Esc => {
-                    let (project_path, report) = (project_path.clone(), report.clone());
+                    let (project_path, report, selected) =
+                        (project_path.clone(), report.clone(), selected.clone());
                     let mut state = TableState::default();
                     if !report.items.is_empty() {
                         state.select(Some(0));
@@ -2349,6 +3076,7 @@ fn handle_key(
                     app.overlay = Overlay::GitSyncDiff {
                         project_path,
                         report,
+                        selected,
                         state,
                     };
                 }
@@ -2360,15 +3088,62 @@ fn handle_key(
                     if msg.is_empty() {
                         app.set_toast("▲ Enter a commit message first", true);
                     } else {
-                        let project_path = project_path.clone();
+                        let (project_path, paths) = (project_path.clone(), selected_paths.clone());
                         app.overlay = Overlay::None;
-                        app.start_git_commit(project_path, msg);
+                        app.start_git_commit(project_path, msg, paths);
                     }
                 }
                 KeyCode::Char(c) => {
                     input.push(c);
                 }
                 _ => {}
+            }
+            return false;
+        }
+        Overlay::FileDiff {
+            lines,
+            scroll,
+            return_to,
+            ..
+        } => {
+            let max_scroll = lines.len().saturating_sub(1) as u16;
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                    let prev = (**return_to).clone();
+                    app.overlay = prev;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(15).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(15);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    *scroll = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    *scroll = max_scroll;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::Help => {
+            if matches!(
+                code,
+                KeyCode::Esc
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('?')
+                    | KeyCode::F(1)
+                    | KeyCode::Enter
+            ) {
+                app.overlay = Overlay::None;
             }
             return false;
         }
@@ -2653,7 +3428,10 @@ fn handle_key(
                 }
             }
             KeyCode::Tab => {
-                app.right_tab = app.right_tab.next();
+                app.switch_right_tab(app.right_tab.next(), store);
+            }
+            KeyCode::F(1) => {
+                app.overlay = Overlay::Help;
             }
             KeyCode::Enter => {
                 if app.chat_input.is_empty() && app.chat_typing.is_some() {
@@ -2741,26 +3519,22 @@ fn handle_key(
             }
         }
         KeyCode::Char('1') | KeyCode::Char('p') => {
-            app.right_tab = RightTab::Processes;
+            app.switch_right_tab(RightTab::Processes, store);
         }
-        KeyCode::Char('2') | KeyCode::Char('e') => {
-            app.right_tab = RightTab::Projects;
-            app.ensure_projects_loaded();
+        KeyCode::Char('2') | KeyCode::Char('v') => {
+            app.switch_right_tab(RightTab::Gpu, store);
         }
-        KeyCode::Char('3') | KeyCode::Char('v') => {
-            app.right_tab = RightTab::Gpu;
+        KeyCode::Char('3') | KeyCode::Char('e') => {
+            app.switch_right_tab(RightTab::Projects, store);
         }
         KeyCode::Char('4') | KeyCode::Char('a') => {
-            app.right_tab = RightTab::AiChat;
-            app.chat_scroll_from_bottom = 0;
+            app.switch_right_tab(RightTab::AiChat, store);
+        }
+        KeyCode::Char('5') | KeyCode::Char('h') => {
+            app.switch_right_tab(RightTab::History, store);
         }
         KeyCode::Tab => {
-            app.right_tab = app.right_tab.next();
-            if app.right_tab == RightTab::Projects {
-                app.ensure_projects_loaded();
-            } else if app.right_tab == RightTab::AiChat {
-                app.chat_scroll_from_bottom = 0;
-            }
+            app.switch_right_tab(app.right_tab.next(), store);
         }
         KeyCode::Left if app.right_tab == RightTab::Gpu && app.gpus.len() > 1 => {
             app.gpu_idx = if app.gpu_idx == 0 {
@@ -2773,6 +3547,16 @@ fn handle_key(
         KeyCode::Right if app.right_tab == RightTab::Gpu && app.gpus.len() > 1 => {
             app.gpu_idx = (app.gpu_idx + 1) % app.gpus.len();
             app.gpu_history.clear();
+        }
+        KeyCode::Left | KeyCode::Right if app.right_tab == RightTab::History => {
+            app.toggle_history_subtab();
+        }
+        KeyCode::Char('w') if app.right_tab == RightTab::History => {
+            app.history_window = app.history_window.next();
+            app.refresh_history_tab(store);
+        }
+        KeyCode::Char('?') | KeyCode::F(1) => {
+            app.overlay = Overlay::Help;
         }
         KeyCode::Char('/') => {
             app.filter_active = true;
@@ -2803,6 +3587,7 @@ fn handle_key(
                         app.overlay = Overlay::GitSyncDiff {
                             project_path: project.path,
                             report,
+                            selected: HashSet::new(),
                             state,
                         };
                     } else if let Some((remote, report)) =
@@ -2816,6 +3601,7 @@ fn handle_key(
                             project_path: project.path,
                             remote,
                             report,
+                            selected: HashSet::new(),
                             state,
                         };
                     } else if let Some(report) = app.project_git_cache.get(&project.path).cloned() {
@@ -2826,6 +3612,7 @@ fn handle_key(
                         app.overlay = Overlay::GitSyncDiff {
                             project_path: project.path,
                             report,
+                            selected: HashSet::new(),
                             state,
                         };
                     } else {
@@ -2833,7 +3620,7 @@ fn handle_key(
                     }
                 }
             }
-            RightTab::Gpu | RightTab::AiChat => {}
+            RightTab::Gpu | RightTab::AiChat | RightTab::History => {}
         },
         KeyCode::Char('x') if app.right_tab == RightTab::Processes => {
             if let Some(proc_) = app.selected_process() {
@@ -2859,32 +3646,38 @@ fn handle_key(
         KeyCode::Down | KeyCode::Char('j') => match app.right_tab {
             RightTab::Processes => app.move_selection(1),
             RightTab::Projects => app.move_project_selection(1),
+            RightTab::History => app.move_history_selection(1),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::Up | KeyCode::Char('k') => match app.right_tab {
             RightTab::Processes => app.move_selection(-1),
             RightTab::Projects => app.move_project_selection(-1),
+            RightTab::History => app.move_history_selection(-1),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::PageDown => match app.right_tab {
             RightTab::Processes => app.move_selection(10),
             RightTab::Projects => app.move_project_selection(10),
+            RightTab::History => app.scroll_history_files(5),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::PageUp => match app.right_tab {
             RightTab::Processes => app.move_selection(-10),
             RightTab::Projects => app.move_project_selection(-10),
+            RightTab::History => app.scroll_history_files(-5),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::Home => match app.right_tab {
             RightTab::Processes => app.select_first(),
             RightTab::Projects => app.select_first_project(),
+            RightTab::History => app.select_history_edge(true),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::Char('g') if app.right_tab == RightTab::Processes => app.select_first(),
         KeyCode::End | KeyCode::Char('G') => match app.right_tab {
             RightTab::Processes => app.select_last(),
             RightTab::Projects => app.select_last_project(),
+            RightTab::History => app.select_history_edge(false),
             RightTab::Gpu | RightTab::AiChat => {}
         },
         KeyCode::Char('m') if app.right_tab == RightTab::Processes => {
@@ -2898,11 +3691,11 @@ fn handle_key(
         KeyCode::Char('r') => {
             *request_refresh = true;
             if app.right_tab == RightTab::Projects {
-                app.refresh_projects();
-                app.set_toast(
-                    format!("✓ Rescanned {} project(s)", app.projects.len()),
-                    false,
-                );
+                app.start_project_refresh(true);
+                app.set_toast("◇ Rescanning project folders...", false);
+            } else if app.right_tab == RightTab::History {
+                app.refresh_history_tab(store);
+                app.set_toast("◇ Reloaded history log", false);
             }
         }
         _ => {}
@@ -2955,9 +3748,10 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
     draw_right_tabs(frame, right_stack[0], app);
     match app.right_tab {
         RightTab::Processes => draw_processes(frame, right_stack[1], app),
-        RightTab::Projects => draw_projects(frame, right_stack[1], app),
         RightTab::Gpu => draw_gpu(frame, right_stack[1], app),
+        RightTab::Projects => draw_projects(frame, right_stack[1], app),
         RightTab::AiChat => draw_ai_chat(frame, right_stack[1], app),
+        RightTab::History => draw_history(frame, right_stack[1], app),
     }
 
     draw_footer_bar(frame, root[3], app);
@@ -2980,12 +3774,14 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         Overlay::SyncDiff {
             remote,
             report,
+            selected,
             state,
             ..
         } => {
             let remote = remote.clone();
             let report = report.clone();
-            draw_sync_diff_overlay(frame, area, &remote, &report, state);
+            let selected = selected.clone();
+            draw_sync_diff_overlay(frame, area, &remote, &report, &selected, state);
         }
         Overlay::ConfirmUpload { remote, report, .. } => {
             let remote = remote.clone();
@@ -2997,9 +3793,15 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             let report = report.clone();
             draw_confirm_pull_overlay(frame, area, &remote, &report);
         }
-        Overlay::GitSyncDiff { report, state, .. } => {
+        Overlay::GitSyncDiff {
+            report,
+            selected,
+            state,
+            ..
+        } => {
             let report = report.clone();
-            draw_git_sync_diff_overlay(frame, area, &report, state);
+            let selected = selected.clone();
+            draw_git_sync_diff_overlay(frame, area, &report, &selected, state);
         }
         Overlay::ConfirmGitPull { report, .. } => {
             let report = report.clone();
@@ -3009,10 +3811,32 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             let report = report.clone();
             draw_confirm_git_push_overlay(frame, area, &report);
         }
-        Overlay::GitCommitInput { report, input, .. } => {
+        Overlay::GitCommitInput {
+            report,
+            selected_paths,
+            input,
+            ..
+        } => {
             let report = report.clone();
+            let selected_paths = selected_paths.clone();
             let input = input.clone();
-            draw_git_commit_input_overlay(frame, area, &report, &input);
+            draw_git_commit_input_overlay(frame, area, &report, &selected_paths, &input);
+        }
+        Overlay::FileDiff {
+            title,
+            subtitle,
+            lines,
+            scroll,
+            ..
+        } => {
+            let title = title.clone();
+            let subtitle = subtitle.clone();
+            let lines = lines.clone();
+            let scroll = *scroll;
+            draw_file_diff_overlay(frame, area, &title, &subtitle, &lines, scroll);
+        }
+        Overlay::Help => {
+            draw_help_overlay(frame, area);
         }
         Overlay::RemotePassword { remote, input, .. } => {
             let remote = remote.clone();
@@ -3945,16 +4769,16 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .filter(|p| p.git_dirty_count > 0)
             .count();
         let summary = if app.projects.is_empty() {
-            String::from("0 repos · press [2] to view")
+            String::from("0 repos · press [3] to view")
         } else if dirty > 0 {
             format!(
-                "{} repo(s) · {} dirty · press [2] or [e]",
+                "{} repo(s) · {} dirty · press [3] or [e]",
                 app.projects.len(),
                 dirty
             )
         } else {
             format!(
-                "{} repo(s) · all clean · press [2] or [e]",
+                "{} repo(s) · all clean · press [3] or [e]",
                 app.projects.len()
             )
         };
@@ -4084,27 +4908,45 @@ fn draw_right_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(format!("   {label} "), Style::default().fg(SAGE).bg(FOREST))
+            Span::styled(format!(" {label} "), Style::default().fg(SAGE).bg(FOREST))
         }
     };
 
+    let (l1, l2, l3, l4, l5) = if area.width < 60 {
+        ("1 PROC", "2 GPU", "3 PROJ", "4 AI", "5 HIST")
+    } else {
+        (
+            "1 PROCESSES",
+            "2 GPU",
+            "3 PROJECTS",
+            "4 AI CHAT",
+            "5 HISTORY",
+        )
+    };
+
     let tabs = Line::from(vec![
-        tab_span("1 PROCESSES", app.right_tab == RightTab::Processes),
+        tab_span(l1, app.right_tab == RightTab::Processes),
         Span::styled(" ", Style::default().bg(CANVAS)),
-        tab_span("2 PROJECTS", app.right_tab == RightTab::Projects),
+        tab_span(l2, app.right_tab == RightTab::Gpu),
         Span::styled(" ", Style::default().bg(CANVAS)),
-        tab_span("3 GPU", app.right_tab == RightTab::Gpu),
+        tab_span(l3, app.right_tab == RightTab::Projects),
         Span::styled(" ", Style::default().bg(CANVAS)),
-        tab_span("4 AI CHAT", app.right_tab == RightTab::AiChat),
+        tab_span(l4, app.right_tab == RightTab::AiChat),
+        Span::styled(" ", Style::default().bg(CANVAS)),
+        tab_span(l5, app.right_tab == RightTab::History),
     ]);
 
-    let hint = Line::from(Span::styled("Tab ↹ ", Style::default().fg(SAGE)));
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(38), Constraint::Length(8)])
-        .split(area);
-    frame.render_widget(Paragraph::new(tabs), cols[0]);
-    frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), cols[1]);
+    if area.width >= 68 {
+        let hint = Line::from(Span::styled("Tab ↹ ", Style::default().fg(SAGE)));
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(60), Constraint::Length(8)])
+            .split(area);
+        frame.render_widget(Paragraph::new(tabs), cols[0]);
+        frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), cols[1]);
+    } else {
+        frame.render_widget(Paragraph::new(tabs), area);
+    }
 }
 
 fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -4536,6 +5378,13 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         ),
         Span::styled(format!(" {root_label} "), Style::default().fg(SAGE)),
     ];
+    if app.project_scan_rx.is_some() {
+        let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
+        left_spans.push(Span::styled(
+            format!(" {wave} scanning "),
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.filter_active || !app.filter_query.is_empty() {
         let cursor = if app.filter_active { "█" } else { "" };
         left_spans.push(Span::styled(
@@ -4550,9 +5399,7 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let count_label = if !app.filter_query.is_empty() {
         format!(" {selected_pos}/{visible_len} filtered ({total} total) ")
     } else {
-        format!(
-            " {selected_pos}/{total} projects · [↵] open · [g] git sync · [s] remote · [f] folders "
-        )
+        format!(" {selected_pos}/{total} projects ")
     };
 
     let block = card_block(Line::from(left_spans)).title_bottom(
@@ -4563,7 +5410,10 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     if display_rows.is_empty() {
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let msg = if app.projects.is_empty() {
+        let msg = if app.project_scan_rx.is_some() {
+            let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
+            format!("{wave} Scanning watched project folders in background...")
+        } else if app.projects.is_empty() {
             String::from(
                 "No project folders found in selected workspaces. Press `f` to pick folders or `r` to rescan.",
             )
@@ -4861,6 +5711,11 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 "/new",
                 Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
             ),
+            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(
+                "/help",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
         ]));
         if !app.chat_has_key {
             lines.push(Line::raw(""));
@@ -4972,21 +5827,11 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.right_tab == RightTab::AiChat {
         let line = Line::from(vec![
             Span::styled(" ", Style::default().bg(FOREST)),
-            key("Enter"),
-            desc("send"),
-            key("←→"),
-            desc("cursor"),
-            key("↑↓"),
-            desc("scroll"),
-            key("/new"),
-            desc("new chat"),
-            key("/history"),
-            desc("chats"),
-            key("/model"),
-            desc("models"),
-            key("/effort"),
-            desc("effort"),
-            key("Esc/Tab"),
+            key("/help / F1"),
+            desc("commands & feature hints"),
+            key("Tab"),
+            desc("next tab"),
+            key("Esc"),
             desc("back"),
         ]);
         frame.render_widget(
@@ -5060,69 +5905,15 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let line = match app.right_tab {
-        RightTab::Projects => Line::from(vec![
-            Span::styled(" ", Style::default().bg(FOREST)),
-            key("1-4"),
-            desc("tabs"),
-            key("g"),
-            desc("git sync"),
-            key("s"),
-            desc("remote"),
-            key("f"),
-            desc("folders"),
-            key("↵"),
-            desc("open"),
-            key("/"),
-            desc("filter"),
-            key("r"),
-            desc("rescan"),
-            key("a"),
-            desc("AI chat"),
-            key("q"),
-            desc("quit"),
-        ]),
-        RightTab::Gpu => Line::from(vec![
-            Span::styled(" ", Style::default().bg(FOREST)),
-            key("1-4"),
-            desc("tabs"),
-            key("←/→"),
-            desc("switch GPU"),
-            key("r"),
-            desc("refresh"),
-            key("+/-"),
-            desc("speed"),
-            key("a"),
-            desc("AI chat"),
-            key("q"),
-            desc("quit"),
-        ]),
-        RightTab::Processes | RightTab::AiChat => Line::from(vec![
-            Span::styled(" ", Style::default().bg(FOREST)),
-            key("1-4"),
-            desc("tabs"),
-            key("e"),
-            desc("projects"),
-            key("v"),
-            desc("GPU"),
-            key("a"),
-            desc("AI chat"),
-            key("/"),
-            desc("filter"),
-            key("↵"),
-            desc("inspect"),
-            key("x"),
-            desc("kill"),
-            key("m/c"),
-            desc(if app.sort_mode == SortMode::Memory {
-                "RAM*"
-            } else {
-                "CPU*"
-            }),
-            key("q"),
-            desc("quit"),
-        ]),
-    };
+    let line = Line::from(vec![
+        Span::styled(" ", Style::default().bg(FOREST)),
+        key("?"),
+        desc("feature hints & commands"),
+        key("F1"),
+        desc("help"),
+        key("q"),
+        desc("quit"),
+    ]);
 
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(FOREST)),
@@ -5883,18 +6674,80 @@ fn parse_remote_uri(raw: &str, project_path: &std::path::Path) -> Result<Resolve
     })
 }
 
+fn recompute_sync_diff_counts(report: &mut SyncDiffReport) {
+    report.remote_newer_count = 0;
+    report.remote_new_count = 0;
+    report.local_new_count = 0;
+    report.local_newer_count = 0;
+    report.upload_bytes = 0;
+    report.pull_bytes = 0;
+    for item in &report.items {
+        match item.kind {
+            SyncItemKind::RemoteNewer => {
+                report.remote_newer_count += 1;
+                report.pull_bytes = report
+                    .pull_bytes
+                    .saturating_add(item.remote_size.unwrap_or(0));
+            }
+            SyncItemKind::RemoteNew => {
+                report.remote_new_count += 1;
+                report.pull_bytes = report
+                    .pull_bytes
+                    .saturating_add(item.remote_size.unwrap_or(0));
+            }
+            SyncItemKind::LocalNew => {
+                report.local_new_count += 1;
+                report.upload_bytes = report
+                    .upload_bytes
+                    .saturating_add(item.local_size.unwrap_or(0));
+            }
+            SyncItemKind::LocalNewer => {
+                report.local_newer_count += 1;
+                report.upload_bytes = report
+                    .upload_bytes
+                    .saturating_add(item.local_size.unwrap_or(0));
+            }
+        }
+    }
+}
+
 fn draw_sync_diff_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     remote: &ResolvedRemote,
     report: &SyncDiffReport,
+    selected: &HashSet<String>,
     state: &mut TableState,
 ) {
-    let popup = centered_fixed_rect(86, 23, area);
+    let popup = centered_fixed_rect(94, 24, area);
     frame.render_widget(Clear, popup);
 
     let pending_pull = report.pending_pull_count();
     let pending_push = report.pending_upload_count();
+    let sel_pull = if selected.is_empty() {
+        pending_pull
+    } else {
+        report
+            .items
+            .iter()
+            .filter(|i| {
+                selected.contains(&i.relative_path)
+                    && matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer)
+            })
+            .count()
+    };
+    let sel_push = if selected.is_empty() {
+        pending_push
+    } else {
+        report
+            .items
+            .iter()
+            .filter(|i| {
+                selected.contains(&i.relative_path)
+                    && matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer)
+            })
+            .count()
+    };
     let badge = if pending_pull > 0 {
         Span::styled(
             format!(" ↓ {pending_pull} ON SERVER · PULL FIRST "),
@@ -5921,9 +6774,9 @@ fn draw_sync_diff_overlay(
         )
     };
 
-    let title = Line::from(vec![
+    let mut title_spans = vec![
         Span::styled(
-            format!(" ◆ SERVER SYNC · {} ", truncate(&remote.target.name, 22)),
+            format!(" ◆ SERVER SYNC · {} ", truncate(&remote.target.name, 20)),
             Style::default()
                 .fg(FOREST)
                 .bg(BUTTER)
@@ -5931,17 +6784,42 @@ fn draw_sync_diff_overlay(
         ),
         Span::raw(" "),
         badge,
-    ]);
+    ];
+    if !selected.is_empty() {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" ✓ {} SELECTED ", selected.len()),
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let title = Line::from(title_spans);
 
     let mut actions = Vec::new();
-    if pending_pull > 0 {
-        actions.push(format!("[p] pull ({pending_pull})"));
+    if !report.items.is_empty() {
+        actions.push(String::from("[Space] sel"));
+        actions.push(String::from("[d/↵] diff"));
+        actions.push(String::from("[i/I] ignore"));
     }
-    if pending_push > 0 {
-        actions.push(format!("[u] upload ({pending_push})"));
+    if sel_pull > 0 {
+        let lbl = if selected.is_empty() {
+            format!("[p] pull ({sel_pull})")
+        } else {
+            format!("[p] pull ({sel_pull} sel)")
+        };
+        actions.push(lbl);
+    }
+    if sel_push > 0 {
+        let lbl = if selected.is_empty() {
+            format!("[u] upload ({sel_push})")
+        } else {
+            format!("[u] upload ({sel_push} sel)")
+        };
+        actions.push(lbl);
     }
     actions.push(String::from("[r] recheck"));
-    actions.push(String::from("[l] link"));
     actions.push(String::from("[Esc] close"));
     let footer = Line::from(vec![Span::styled(
         format!(" {} ", actions.join(" · ")),
@@ -6079,7 +6957,16 @@ fn draw_sync_diff_overlay(
                 (None, Some(r)) => format_bytes(r),
                 (None, None) => String::from("—"),
             };
+            let (chk_text, chk_color) = if selected.contains(&item.relative_path) {
+                ("[✓]", MINT)
+            } else if selected.is_empty() {
+                (" · ", SAGE)
+            } else {
+                ("[ ]", SAGE)
+            };
             Row::new(vec![
+                Cell::from(chk_text)
+                    .style(Style::default().fg(chk_color).add_modifier(Modifier::BOLD)),
                 Cell::from(tag).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(truncate(&item.relative_path, 48)).style(Style::default().fg(
                     if matches!(item.kind, SyncItemKind::RemoteNewer) {
@@ -6094,6 +6981,7 @@ fn draw_sync_diff_overlay(
         .collect();
 
     let header = Row::new(vec![
+        Cell::from("SEL"),
         Cell::from("  CHANGE"),
         Cell::from("FILE PATH"),
         Cell::from("       LOCAL / SRV"),
@@ -6103,6 +6991,7 @@ fn draw_sync_diff_overlay(
     let table = Table::new(
         rows,
         [
+            Constraint::Length(4),
             Constraint::Length(11),
             Constraint::Min(24),
             Constraint::Length(20),
@@ -6299,13 +7188,31 @@ fn draw_git_sync_diff_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     report: &GitSyncReport,
+    selected: &HashSet<String>,
     state: &mut TableState,
 ) {
-    let popup = centered_fixed_rect(88, 23, area);
+    let popup = centered_fixed_rect(94, 24, area);
     frame.render_widget(Clear, popup);
 
     let needs_pull = report.needs_pull_first();
     let local_dirty = report.local_dirty_count();
+    let sel_dirty = if selected.is_empty() {
+        local_dirty
+    } else {
+        report
+            .items
+            .iter()
+            .filter(|i| {
+                selected.contains(&i.relative_path)
+                    && matches!(
+                        i.kind,
+                        GitSyncItemKind::LocalNew
+                            | GitSyncItemKind::LocalModified
+                            | GitSyncItemKind::LocalDeleted
+                    )
+            })
+            .count()
+    };
     let badge = if report.conflict_count > 0 {
         Span::styled(
             format!(" ! {} CONFLICT · PULL FIRST ", report.conflict_count),
@@ -6345,9 +7252,9 @@ fn draw_git_sync_diff_overlay(
         )
     };
 
-    let title = Line::from(vec![
+    let mut title_spans = vec![
         Span::styled(
-            format!(" ◆ GIT SYNC · {} ", truncate(&report.repo_name, 22)),
+            format!(" ◆ GIT SYNC · {} ", truncate(&report.repo_name, 20)),
             Style::default()
                 .fg(FOREST)
                 .bg(BUTTER)
@@ -6355,17 +7262,37 @@ fn draw_git_sync_diff_overlay(
         ),
         Span::raw(" "),
         badge,
-    ]);
+    ];
+    if !selected.is_empty() {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" ✓ {} SELECTED ", selected.len()),
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let title = Line::from(title_spans);
 
     let mut actions = Vec::new();
+    if !report.items.is_empty() {
+        actions.push(String::from("[Space] sel"));
+        actions.push(String::from("[d/↵] diff"));
+    }
     if needs_pull {
         actions.push(format!(
             "[p] pull ({})",
             report.behind_commits.max(report.conflict_count)
         ));
     }
-    if local_dirty > 0 {
-        actions.push(format!("[c] commit ({local_dirty})"));
+    if sel_dirty > 0 {
+        let lbl = if selected.is_empty() {
+            format!("[c] commit ({sel_dirty})")
+        } else {
+            format!("[c] commit ({sel_dirty} sel)")
+        };
+        actions.push(lbl);
     }
     if report.ahead_commits > 0 {
         actions.push(format!("[u] push ({})", report.ahead_commits));
@@ -6523,7 +7450,16 @@ fn draw_git_sync_diff_overlay(
             } else {
                 BUTTER
             };
+            let (chk_text, chk_color) = if selected.contains(&item.relative_path) {
+                ("[✓]", MINT)
+            } else if selected.is_empty() {
+                (" · ", SAGE)
+            } else {
+                ("[ ]", SAGE)
+            };
             Row::new(vec![
+                Cell::from(chk_text)
+                    .style(Style::default().fg(chk_color).add_modifier(Modifier::BOLD)),
                 Cell::from(tag).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(truncate(&item.relative_path, 44))
                     .style(Style::default().fg(path_color)),
@@ -6533,6 +7469,7 @@ fn draw_git_sync_diff_overlay(
         .collect();
 
     let header = Row::new(vec![
+        Cell::from("SEL"),
         Cell::from("  CHANGE"),
         Cell::from("FILE PATH"),
         Cell::from("STATUS"),
@@ -6542,6 +7479,7 @@ fn draw_git_sync_diff_overlay(
     let table = Table::new(
         rows,
         [
+            Constraint::Length(4),
             Constraint::Length(12),
             Constraint::Min(26),
             Constraint::Length(26),
@@ -6751,6 +7689,7 @@ fn draw_git_commit_input_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     report: &GitSyncReport,
+    selected_paths: &[String],
     input: &str,
 ) {
     let popup = centered_fixed_rect(72, 10, area);
@@ -6766,14 +7705,23 @@ fn draw_git_commit_input_overlay(
             .bg(BUTTER)
             .add_modifier(Modifier::BOLD),
     )]);
+    let (hint, scope_label, cmd_hint) = if selected_paths.is_empty() {
+        (
+            " [Enter] stage all & commit · [Esc] back ",
+            format!("all {} local file(s)", report.local_dirty_count()),
+            " (`git add -A && git commit`) on ",
+        )
+    } else {
+        (
+            " [Enter] stage selected & commit · [Esc] back ",
+            format!("{} selected file(s)", selected_paths.len()),
+            " (`git add -- <sel> && git commit`) on ",
+        )
+    };
     let block = card_block(title)
         .border_style(Style::default().fg(BUTTER))
         .title_bottom(
-            Line::from(Span::styled(
-                " [Enter] stage all & commit · [Esc] back ",
-                Style::default().fg(SAGE),
-            ))
-            .alignment(Alignment::Center),
+            Line::from(Span::styled(hint, Style::default().fg(SAGE))).alignment(Alignment::Center),
         );
 
     let inner = block.inner(popup);
@@ -6784,13 +7732,10 @@ fn draw_git_commit_input_overlay(
         Line::from(vec![
             Span::styled("  Stages ", Style::default().fg(SAGE)),
             Span::styled(
-                format!("{} local file(s)", report.local_dirty_count()),
+                scope_label,
                 Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                " (`git add -A && git commit -m ...`) on ",
-                Style::default().fg(SAGE),
-            ),
+            Span::styled(cmd_hint, Style::default().fg(SAGE)),
             Span::styled(&report.branch, Style::default().fg(MINT)),
         ]),
         Line::raw(""),
@@ -6807,6 +7752,616 @@ fn draw_git_commit_input_overlay(
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_file_diff_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    file_title: &str,
+    subtitle: &str,
+    lines: &[String],
+    scroll: u16,
+) {
+    let w = area.width.saturating_sub(4).clamp(60, 104);
+    let h = area.height.saturating_sub(4).clamp(12, 28);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" ◆ FILE DIFF · {} ", truncate(file_title, 44)),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", truncate(subtitle, 32)),
+            Style::default().fg(MINT),
+        ),
+    ]);
+    let total = lines.len();
+    let footer = Line::from(vec![Span::styled(
+        format!(
+            " line {}/{} · [↑↓/PgUp/PgDn] scroll · [Esc/q] back ",
+            (scroll as usize + 1).min(total.max(1)),
+            total.max(1)
+        ),
+        Style::default().fg(SAGE),
+    )]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let styled_lines: Vec<Line<'_>> = lines
+        .iter()
+        .map(|raw| {
+            let style = if raw.starts_with("=== ") {
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)
+            } else if raw.starts_with("+++ ") || raw.starts_with("--- ") {
+                Style::default().fg(SAGE).add_modifier(Modifier::BOLD)
+            } else if raw.starts_with("@@") {
+                Style::default().fg(BUTTER)
+            } else if raw.starts_with('+') {
+                Style::default().fg(MINT)
+            } else if raw.starts_with('-') {
+                Style::default().fg(CORAL)
+            } else {
+                Style::default().fg(Color::Rgb(220, 232, 228))
+            };
+            Line::from(Span::styled(raw.as_str(), style))
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(styled_lines).scroll((scroll, 0)), inner);
+}
+
+fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let tab = app.history_tab;
+    let window = app.history_window;
+
+    let tab_pill = |label: &str, active: bool| -> Span<'static> {
+        if active {
+            Span::styled(
+                format!(" ◆ {label} "),
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::default().fg(SAGE).bg(FOREST))
+        }
+    };
+
+    let mut title_spans = vec![
+        Span::styled(
+            " ◆ HISTORY ",
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        tab_pill("VITALS", tab == HistoryTab::Vitals),
+        Span::raw(" "),
+        tab_pill("SYNC LOG", tab == HistoryTab::SyncLog),
+    ];
+    if tab == HistoryTab::Vitals {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" {} ", window.label()),
+            Style::default()
+                .fg(CANVAS)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if !app.history_activities.is_empty() {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" {} events ", app.history_activities.len()),
+            Style::default().fg(SAGE),
+        ));
+    }
+
+    let status_note = match tab {
+        HistoryTab::Vitals => {
+            let count = app.history_report.as_ref().map_or(0, |r| r.snapshots.len());
+            format!(" {} · {count} snaps · ←/→ switch ", window.label())
+        }
+        HistoryTab::SyncLog => {
+            let total = app.history_activities.len();
+            let pos = if total == 0 {
+                0
+            } else {
+                app.history_sync_state.selected().unwrap_or(0) + 1
+            };
+            format!(" {pos}/{total} events · ←/→ switch ")
+        }
+    };
+
+    let block = card_block(Line::from(title_spans)).title_bottom(
+        Line::from(Span::styled(status_note, Style::default().fg(SAGE)))
+            .alignment(Alignment::Right),
+    );
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    match tab {
+        HistoryTab::Vitals => {
+            draw_history_vitals_tab(
+                frame,
+                inner,
+                window,
+                app.history_report.as_ref(),
+                &mut app.history_vitals_state,
+            );
+        }
+        HistoryTab::SyncLog => {
+            draw_history_sync_log_tab(
+                frame,
+                inner,
+                &app.history_activities,
+                &mut app.history_sync_state,
+                app.history_file_scroll,
+            );
+        }
+    }
+}
+
+fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let w = area.width.saturating_sub(4).clamp(66, 94);
+    let h = area.height.saturating_sub(4).clamp(20, 27);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![
+        Span::styled(
+            " ◆ COMMANDS & SHORTCUTS ",
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Cremlyn Reference ", Style::default().fg(SAGE)),
+    ]);
+    let footer = Line::from(Span::styled(
+        " [Esc / q / ? / F1] close ",
+        Style::default().fg(SAGE),
+    ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let section = |label: &str| {
+        Line::from(vec![Span::styled(
+            format!("  {label}"),
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        )])
+    };
+    let row = |k: &str, desc: &str| {
+        Line::from(vec![
+            Span::styled(
+                format!("  {k:<11}"),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(desc.to_string(), Style::default().fg(SAGE)),
+        ])
+    };
+
+    let left_lines = vec![
+        section("TABS & GLOBAL"),
+        row("1 / p", "Processes view"),
+        row("2 / v", "GPU telemetry view"),
+        row("3 / e", "Dev Projects & sync view"),
+        row("4 / a", "Gemini AI Chat view"),
+        row("5 / h", "History & Sync Log view"),
+        row("Tab", "Cycle right tabs"),
+        row("/", "Filter active list"),
+        row("+ / -", "Faster / slower refresh"),
+        row("r", "Refresh metrics / reload"),
+        row("? / F1", "Show this commands overlay"),
+        row("q", "Quit Cremlyn"),
+        Line::raw(""),
+        section("PROCESSES (1) & GPU (2)"),
+        row("↑↓ / j k", "Move process selection"),
+        row("Enter", "Inspect process details"),
+        row("x", "Kill selected process"),
+        row("m / c", "Sort by RAM / CPU"),
+        row("← / →", "Switch GPU adapter"),
+    ];
+
+    let right_lines = vec![
+        section("DEV PROJECTS (3)"),
+        row("Enter", "Inspect / reopen diff"),
+        row("g", "Git status & sync"),
+        row("s", "Remote SFTP/FTP sync"),
+        row("f", "Manage watched folders"),
+        row("Sync keys", "Space pick · i ignore · d diff"),
+        Line::raw(""),
+        section("HISTORY (5)"),
+        row("← / →", "Toggle Vitals / Sync Log"),
+        row("w", "Cycle 24h / 7d / 30d window"),
+        row("↑↓ / j k", "Select snapshot or event"),
+        row("PgUp / Dn", "Scroll affected files"),
+        Line::raw(""),
+        section("AI CHAT (4)"),
+        row("/diag", "Analyze live system state"),
+        row("/preview", "Inspect redacted payload"),
+        row("/model", "Switch Gemini model"),
+        row("/effort", "Set reasoning effort"),
+        row("/new", "Start fresh thread"),
+        row("/history", "Browse saved threads"),
+        row("/help", "Open commands overlay"),
+    ];
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+
+    frame.render_widget(Paragraph::new(left_lines), cols[0]);
+    frame.render_widget(Paragraph::new(right_lines), cols[1]);
+}
+
+fn draw_history_vitals_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    window: HistoryWindow,
+    report: Option<&HistoryReport>,
+    state: &mut TableState,
+) {
+    let Some(rep) = report else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  ▲ Local SQLite history database is unavailable.",
+                    Style::default().fg(AMBER),
+                )),
+            ]),
+            area,
+        );
+        return;
+    };
+
+    if rep.snapshots.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  No workstation snapshots recorded in the last {}.",
+                        window.label()
+                    ),
+                    Style::default().fg(SAGE),
+                )),
+                Line::from(Span::styled(
+                    "  Cremlyn captures 15m baselines automatically, or run `cremlyn snapshot`.",
+                    Style::default().fg(SAGE),
+                )),
+            ]),
+            area,
+        );
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(5), Constraint::Min(4)])
+        .split(area);
+
+    // Build chronological sparklines (oldest -> newest)
+    let spark_w = area.width.saturating_sub(24).clamp(16, 48) as usize;
+    let cpu_series: Vec<f64> = rep
+        .snapshots
+        .iter()
+        .rev()
+        .map(|s| f64::from(s.cpu_usage_percent).clamp(0.0, 100.0))
+        .collect();
+    let ram_series: Vec<f64> = rep
+        .snapshots
+        .iter()
+        .rev()
+        .map(|s| ratio_percent(s.mem_used_bytes, s.mem_total_bytes).clamp(0.0, 100.0))
+        .collect();
+
+    let s = &rep.summary;
+    let ram_delta = s
+        .mem_delta_bytes
+        .map(|d| {
+            let sign = if d >= 0 { "+" } else { "-" };
+            format!("{sign}{}", format_bytes(d.unsigned_abs()))
+        })
+        .unwrap_or_else(|| String::from("—"));
+    let disk_delta = s
+        .root_disk_used_delta_bytes
+        .map(|d| {
+            let sign = if d >= 0 { "+" } else { "-" };
+            format!("{sign}{}", format_bytes(d.unsigned_abs()))
+        })
+        .unwrap_or_else(|| String::from("—"));
+
+    let summary_lines = vec![
+        Line::from(vec![
+            Span::styled("  SAMPLES ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!("{} in {}", s.sample_count, window.label()),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  RAM trend ", Style::default().fg(SAGE)),
+            Span::styled(ram_delta, Style::default().fg(MINT)),
+            Span::styled("  ·  Disk / ", Style::default().fg(SAGE)),
+            Span::styled(disk_delta, Style::default().fg(SAGE)),
+        ]),
+        Line::from(vec![
+            Span::styled("  CPU     ", Style::default().fg(SAGE)),
+            Span::styled(
+                render_block_sparkline(&cpu_series, spark_w),
+                Style::default().fg(BUTTER),
+            ),
+            Span::styled(
+                format!(
+                    "  avg {:.1}% · peak {:.1}%",
+                    s.avg_cpu_percent, s.peak_cpu_percent
+                ),
+                Style::default().fg(SAGE),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  RAM     ", Style::default().fg(SAGE)),
+            Span::styled(
+                render_block_sparkline(&ram_series, spark_w),
+                Style::default().fg(MINT),
+            ),
+            Span::styled(
+                format!(
+                    "  avg {} · peak {}",
+                    format_bytes(s.avg_mem_used_bytes),
+                    format_bytes(s.peak_mem_used_bytes)
+                ),
+                Style::default().fg(SAGE),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+    frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
+
+    let rows: Vec<Row<'_>> = rep
+        .snapshots
+        .iter()
+        .map(|snap| {
+            let age = format_relative_age(snap.captured_at);
+            let disk_free = snap
+                .root_disk_avail_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| String::from("—"));
+            let note_raw = snap
+                .note
+                .as_deref()
+                .or(snap.top_process_name.as_deref())
+                .unwrap_or("auto");
+            let is_event = note_raw.starts_with("event:");
+            Row::new(vec![
+                Cell::from(format!(" {age:<10}")).style(Style::default().fg(SAGE)),
+                Cell::from(format!("{:>5.1}%", snap.cpu_usage_percent))
+                    .style(Style::default().fg(level_color(f64::from(snap.cpu_usage_percent)))),
+                Cell::from(format!("{:>8}", format_bytes(snap.mem_used_bytes)))
+                    .style(Style::default().fg(BUTTER)),
+                Cell::from(format!("{:>8}", format_bytes(snap.swap_used_bytes)))
+                    .style(Style::default().fg(SAGE)),
+                Cell::from(format!("{disk_free:>9}")).style(Style::default().fg(SAGE)),
+                Cell::from(truncate(note_raw, 36)).style(Style::default().fg(if is_event {
+                    CORAL
+                } else {
+                    MINT
+                })),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from(" AGE"),
+        Cell::from("  CPU%"),
+        Cell::from("     RAM"),
+        Cell::from("    SWAP"),
+        Cell::from("DISK FREE"),
+        Cell::from("NOTE / ANOMALY"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(11),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(9),
+            Constraint::Length(10),
+            Constraint::Min(20),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, chunks[1], state);
+}
+
+fn draw_history_sync_log_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    activities: &[SyncActivityRecord],
+    state: &mut TableState,
+    file_scroll: u16,
+) {
+    if activities.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  No Remote or Git sync activities recorded yet.",
+                    Style::default().fg(SAGE),
+                )),
+                Line::from(Span::styled(
+                    "  Any SFTP/FTP pull or upload (`[s]`) and Git pull, commit, or push (`[g]`) will be logged here with its exact file list.",
+                    Style::default().fg(SAGE),
+                )),
+            ])
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(area);
+
+    let rows: Vec<Row<'_>> = activities
+        .iter()
+        .map(|act| {
+            let age = format_relative_age(act.occurred_at);
+            let tag_color = match act.kind {
+                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => MINT,
+                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => BUTTER,
+                SyncActivityKind::GitCommit => AMBER,
+            };
+            let file_count = format!("{} files", act.files.len());
+            Row::new(vec![
+                Cell::from(format!(" {age:<10}")).style(Style::default().fg(SAGE)),
+                Cell::from(act.kind.short_tag())
+                    .style(Style::default().fg(tag_color).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(&act.project_name, 16))
+                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                Cell::from(format!("{file_count:>8}")).style(Style::default().fg(MINT)),
+                Cell::from(truncate(&act.summary, 36)).style(Style::default().fg(SAGE)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from(" AGE"),
+        Cell::from("ACTION"),
+        Cell::from("PROJECT"),
+        Cell::from("   FILES"),
+        Cell::from("SUMMARY"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(11),
+            Constraint::Length(11),
+            Constraint::Length(17),
+            Constraint::Length(9),
+            Constraint::Min(20),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, chunks[0], state);
+
+    // Bottom detail pane: shows the exact list of files affected by the highlighted activity!
+    let selected_act = state
+        .selected()
+        .and_then(|idx| activities.get(idx))
+        .or_else(|| activities.first());
+    if let Some(act) = selected_act {
+        let detail_title = Line::from(vec![
+            Span::styled(
+                format!(
+                    " ▸ AFFECTED FILES ({}) · {} ",
+                    act.files.len(),
+                    truncate(&act.project_name, 20)
+                ),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} ", truncate(&act.target, 38)),
+                Style::default().fg(MINT),
+            ),
+        ]);
+        let detail_block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER))
+            .title(detail_title);
+        let detail_inner = detail_block.inner(chunks[1]);
+        frame.render_widget(detail_block, chunks[1]);
+
+        let mut file_lines = Vec::new();
+        if act.files.is_empty() {
+            file_lines.push(Line::from(Span::styled(
+                format!("  {} (no individual file paths reported)", act.summary),
+                Style::default().fg(SAGE),
+            )));
+        } else {
+            let prefix = match act.kind {
+                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => ("  ↓ ", MINT),
+                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => ("  ↑ ", BUTTER),
+                SyncActivityKind::GitCommit => ("  ◆ ", AMBER),
+            };
+            for path in &act.files {
+                file_lines.push(Line::from(vec![
+                    Span::styled(prefix.0, Style::default().fg(prefix.1)),
+                    Span::styled(
+                        path.as_str(),
+                        Style::default().fg(Color::Rgb(228, 240, 235)),
+                    ),
+                ]));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(file_lines).scroll((file_scroll, 0)),
+            detail_inner,
+        );
+    }
+}
+
+fn render_block_sparkline(values: &[f64], max_cols: usize) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if values.is_empty() || max_cols == 0 {
+        return String::from("—");
+    }
+    let slice = if values.len() > max_cols {
+        &values[values.len() - max_cols..]
+    } else {
+        values
+    };
+    slice
+        .iter()
+        .map(|&v| {
+            let idx = ((v.clamp(0.0, 100.0) / 100.0) * 7.0).round() as usize;
+            BLOCKS[idx.min(7)]
+        })
+        .collect()
 }
 
 fn draw_remote_password_overlay(
@@ -8426,6 +9981,7 @@ mod tests {
             project_path: PathBuf::from("/tmp/demo"),
             remote: demo_remote.clone(),
             report: demo_report.clone(),
+            selected: HashSet::new(),
             state: sync_state,
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
@@ -8444,6 +10000,8 @@ mod tests {
             project_path: PathBuf::from("/tmp/demo"),
             remote: demo_remote.clone(),
             report: demo_report.clone(),
+            return_report: demo_report.clone(),
+            selected: HashSet::new(),
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let pull_rendered: String = terminal
@@ -8459,7 +10017,9 @@ mod tests {
         app.overlay = Overlay::ConfirmUpload {
             project_path: PathBuf::from("/tmp/demo"),
             remote: demo_remote.clone(),
-            report: demo_report,
+            report: demo_report.clone(),
+            return_report: demo_report,
+            selected: HashSet::new(),
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let up_rendered: String = terminal
@@ -8979,11 +10539,59 @@ mod tests {
         handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
         assert!(matches!(app.overlay, Overlay::GitSyncDiff { .. }));
 
-        // Pressing `c` opens GitCommitInput, `u` opens ConfirmGitPush
+        // Verify Space toggles selection and `[c]` passes only selected dirty file to GitCommitInput
+        // Row 2 is `src/new_file.rs` (`LocalNew`)
+        handle_key(&mut app, None, KeyCode::Down, &mut req_refresh);
+        handle_key(&mut app, None, KeyCode::Down, &mut req_refresh);
+        handle_key(&mut app, None, KeyCode::Char(' '), &mut req_refresh);
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let sel_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sel_rendered.contains("1 SELECTED"));
+        assert!(sel_rendered.contains("[✓]"));
+
         handle_key(&mut app, None, KeyCode::Char('c'), &mut req_refresh);
-        assert!(matches!(app.overlay, Overlay::GitCommitInput { .. }));
+        match &app.overlay {
+            Overlay::GitCommitInput { selected_paths, .. } => {
+                assert_eq!(selected_paths, &vec![String::from("src/new_file.rs")]);
+            }
+            other => return Err(format!("expected GitCommitInput, got {other:?}").into()),
+        }
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+
+        // Verify FileDiff overlay renders color-coded diff and Esc returns to GitSyncDiff
+        let prev = app.overlay.clone();
+        app.overlay = Overlay::FileDiff {
+            title: String::from("src/shared.rs"),
+            subtitle: String::from("git · origin/main"),
+            lines: vec![
+                String::from("--- a/src/shared.rs"),
+                String::from("+++ b/src/shared.rs"),
+                String::from("@@ -1 +1 @@"),
+                String::from("-old line"),
+                String::from("+new line"),
+            ],
+            scroll: 0,
+            return_to: Box::new(prev),
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let fdiff_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(fdiff_rendered.contains("FILE DIFF"));
+        assert!(fdiff_rendered.contains("+new line"));
+        handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::GitSyncDiff { .. }));
 
         handle_key(&mut app, None, KeyCode::Char('u'), &mut req_refresh);
         assert!(matches!(app.overlay, Overlay::ConfirmGitPush { .. }));
@@ -8997,6 +10605,94 @@ mod tests {
             .collect();
         assert!(push_rendered.contains("CONFIRM GIT PUSH"));
         assert!(push_rendered.contains("pull with [p] first"));
+        Ok(())
+    }
+
+    #[test]
+    fn history_overlay_renders_vitals_sparklines_and_sync_activity_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = HistoryStore::open_in_memory()?;
+        let st = sample_status();
+        store.record_snapshot(&st, Some("event: high cpu (88%)"), 30)?;
+        store.record_sync_activity(
+            SyncActivityKind::RemotePull,
+            "clloo_files",
+            Path::new("/tmp/clloo_files"),
+            "sftp://103.127.99.237/html/pro",
+            "Pulled 2 file(s) (46.2 KiB)",
+            &[
+                String::from("backend/views/template/emailindex.php"),
+                String::from("backend/config/main.php"),
+            ],
+            47_308,
+        )?;
+
+        let mut app = App::new(st, 1);
+        app.right_tab = RightTab::Projects;
+        let mut req_refresh = false;
+
+        // Verify swapped GPU (2) and Projects (3) tab order + History (5) right beside AI Chat (4)
+        handle_key(&mut app, Some(&store), KeyCode::Char('2'), &mut req_refresh);
+        assert_eq!(app.right_tab, RightTab::Gpu);
+        handle_key(&mut app, Some(&store), KeyCode::Char('3'), &mut req_refresh);
+        assert_eq!(app.right_tab, RightTab::Projects);
+
+        // Pressing `h` on Projects switches to `5 HISTORY` tab defaulting to Sync Log
+        handle_key(&mut app, Some(&store), KeyCode::Char('h'), &mut req_refresh);
+        assert_eq!(app.right_tab, RightTab::History);
+        assert_eq!(app.history_tab, HistoryTab::SyncLog);
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let sync_log_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sync_log_rendered.contains("2 GPU"));
+        assert!(sync_log_rendered.contains("3 PROJECTS"));
+        assert!(sync_log_rendered.contains("5 HISTORY"));
+        assert!(sync_log_rendered.contains("REM PULL"));
+        assert!(sync_log_rendered.contains("clloo_files"));
+        assert!(sync_log_rendered.contains("backend/views/template/emailindex.php"));
+        assert!(sync_log_rendered.contains("feature hints & commands"));
+        assert!(!sync_log_rendered.contains("inspect"));
+
+        // Pressing `Right` switches to Vitals inside History tab, `w` cycles to 7d
+        handle_key(&mut app, Some(&store), KeyCode::Right, &mut req_refresh);
+        handle_key(&mut app, Some(&store), KeyCode::Char('w'), &mut req_refresh);
+        assert_eq!(app.history_tab, HistoryTab::Vitals);
+        assert_eq!(app.history_window, HistoryWindow::Days7);
+
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let vitals_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(vitals_rendered.contains("7d"));
+        assert!(vitals_rendered.contains("event: high cpu"));
+
+        // Pressing `?` opens the commands & shortcuts overlay, `Esc` closes it
+        handle_key(&mut app, Some(&store), KeyCode::Char('?'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::Help));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let help_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(help_rendered.contains("COMMANDS & SHORTCUTS"));
+        assert!(help_rendered.contains("DEV PROJECTS (3)"));
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::None));
         Ok(())
     }
 }

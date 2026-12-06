@@ -29,7 +29,7 @@ pub use env::{
 pub use error::CremlynError;
 pub use git_sync::{
     GitActionReport, GitSyncItem, GitSyncItemKind, GitSyncReport, diff_git_repo, git_commit_all,
-    git_pull_repo, git_push_repo,
+    git_commit_paths, git_pull_repo, git_push_repo, preview_git_file_diff,
 };
 pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
 pub use refresh::{
@@ -37,9 +37,10 @@ pub use refresh::{
 };
 pub use remote::{
     PullReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote,
-    SyncDiffReport, SyncItem, SyncItemKind, UploadReport, default_filezilla_sitemanager_path,
-    default_remotes_config_path, diff_remote, discover_all_remotes, discover_project_remote,
-    load_filezilla_remotes, parse_filezilla_sitemanager, parse_vscode_sftp_json,
+    SyncDiffReport, SyncItem, SyncItemKind, UploadReport, add_remote_ignore_pattern,
+    default_filezilla_sitemanager_path, default_remotes_config_path, diff_remote,
+    discover_all_remotes, discover_project_remote, load_filezilla_remotes, matches_remote_ignore,
+    parse_filezilla_sitemanager, parse_vscode_sftp_json, preview_remote_file_diff,
     pull_remote_changes, save_remote_link, upload_pending,
 };
 pub use status::{
@@ -52,8 +53,9 @@ pub use status::{
 pub use store::{
     AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AutoSnapshotOutcome, ChatSessionSummary,
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_RETENTION_DAYS, HistoryReport,
-    HistoryStore, HistorySummary, SnapshotRecord, StoredChatMessage, default_db_path,
-    detect_anomaly_note, new_chat_session_id, parse_window_secs,
+    HistoryStore, HistorySummary, SnapshotRecord, StoredChatMessage, SyncActivityKind,
+    SyncActivityRecord, default_db_path, detect_anomaly_note, new_chat_session_id,
+    parse_window_secs,
 };
 pub use timer::{
     DEFAULT_TIMER_INTERVAL_MINS, TimerInstallPlan, TimerStatus, default_systemd_user_dir,
