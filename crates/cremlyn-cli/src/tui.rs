@@ -54,6 +54,19 @@ const TYPING_TICK_MS: u64 = 25;
 const SPEED_PRESETS_MS: &[u64] = &[500, 1_000, 2_000, 5_000];
 const DIAMOND_PULSE: &[&str] = &["◇", "◈", "◆", "◈"];
 const DIAMOND_WAVE: &[&str] = &["◆◇◇", "◈◆◇", "◇◈◆", "◇◇◈", "◇◈◇", "◈◇◇"];
+const SPLASH_DURATION: Duration = Duration::from_millis(2_100);
+const SPLASH_FADE_DURATION: Duration = Duration::from_millis(520);
+const SPLASH_FRAME_MS: u64 = 40;
+const DASHBOARD_ENTRANCE_DURATION: Duration = Duration::from_millis(720);
+const TAB_REVEAL_DURATION: Duration = Duration::from_millis(360);
+const DASHBOARD_ENTRANCE_FRAME_MS: u64 = 35;
+const SPLASH_LOGO: &[&str] = &[
+    " ▄█████ █████▄  ██████ ██▄  ▄██ ██     ██  ██ ███  ██",
+    "██      ██  ██  ██     ████████ ██     ▀████▀ ████ ██",
+    "██      █████▀  █████  ██ ██ ██ ██       ██   ██ ████",
+    "██      ██  ██  ██     ██    ██ ██       ██   ██  ███",
+    " ▀█████ ██  ██  ██████ ██    ██ ██████   ██   ██   ██",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
@@ -447,6 +460,8 @@ struct App {
     history_activities: Vec<SyncActivityRecord>,
     history_sync_state: TableState,
     history_file_scroll: u16,
+    entrance_start: Option<Instant>,
+    tab_reveal_start: Option<Instant>,
     anim_frame: usize,
 }
 
@@ -519,6 +534,8 @@ impl App {
             history_activities: Vec::new(),
             history_sync_state: TableState::default(),
             history_file_scroll: 0,
+            entrance_start: None,
+            tab_reveal_start: None,
             anim_frame: 0,
         };
         app.record_history();
@@ -949,6 +966,9 @@ impl App {
     }
 
     fn switch_right_tab(&mut self, tab: RightTab, store: Option<&HistoryStore>) {
+        if tab != self.right_tab {
+            self.tab_reveal_start = Some(Instant::now());
+        }
         if tab == RightTab::History && self.right_tab == RightTab::Projects {
             self.history_tab = HistoryTab::SyncLog;
         }
@@ -1699,6 +1719,37 @@ impl App {
         }
     }
 
+    fn start_entrance_animation(&mut self) {
+        self.entrance_start = Some(Instant::now());
+    }
+
+    fn anim_progress(slot: Option<Instant>, dur: Duration) -> Option<f64> {
+        let elapsed = slot?.elapsed();
+        (elapsed < dur).then(|| (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0))
+    }
+
+    fn is_animating(&self) -> bool {
+        Self::anim_progress(self.entrance_start, DASHBOARD_ENTRANCE_DURATION).is_some()
+            || Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION).is_some()
+    }
+
+    fn refresh_animations(&mut self) {
+        if Self::anim_progress(self.entrance_start, DASHBOARD_ENTRANCE_DURATION).is_none() {
+            self.entrance_start = None;
+        }
+        if Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION).is_none() {
+            self.tab_reveal_start = None;
+        }
+    }
+
+    fn entrance_progress(&self) -> Option<f64> {
+        Self::anim_progress(self.entrance_start, DASHBOARD_ENTRANCE_DURATION)
+    }
+
+    fn tab_reveal_progress(&self) -> Option<f64> {
+        Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION)
+    }
+
     fn load_chat_session(&mut self, store: &HistoryStore, session_id: &str) {
         self.finish_typing();
         match store.load_chat_session(session_id, 80) {
@@ -2357,15 +2408,50 @@ fn compute_observatory_summary(store: Option<&HistoryStore>) -> String {
     format!("{hist_part} · {timer_label}")
 }
 
+struct BootSample {
+    collector: LiveCollector,
+    gpu_collector: GpuCollector,
+    initial: SystemStatus,
+    gpus: Vec<GpuSnapshot>,
+}
+
 /// Launch the full-screen interactive Cremlyn observatory TUI.
 pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
-    let mut collector = LiveCollector::new(TUI_PROCESS_LIMIT);
-    let mut gpu_collector = GpuCollector::new();
-    // Prime one short interval so the very first frame already has real CPU/GPU/process deltas.
-    std::thread::sleep(Duration::from_millis(200));
-    let initial = collector.sample(true);
-    let mut app = App::new(initial, initial_interval_secs);
-    app.update_gpus(gpu_collector.sample(true));
+    let (boot_tx, boot_rx) = mpsc::channel::<BootSample>();
+    thread::spawn(move || {
+        let mut collector = LiveCollector::new(TUI_PROCESS_LIMIT);
+        let mut gpu_collector = GpuCollector::new();
+        // Prime one short interval so the first dashboard frame has real CPU/GPU deltas.
+        std::thread::sleep(Duration::from_millis(200));
+        let initial = collector.sample(true);
+        let gpus = gpu_collector.sample(true);
+        let _ = boot_tx.send(BootSample {
+            collector,
+            gpu_collector,
+            initial,
+            gpus,
+        });
+    });
+
+    let mut terminal = ratatui::init();
+    let splash_res = play_splash_screen(&mut terminal, &boot_rx);
+    let boot = match splash_res {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            ratatui::restore();
+            return Ok(());
+        }
+        Err(err) => {
+            ratatui::restore();
+            return Err(err);
+        }
+    };
+
+    let mut collector = boot.collector;
+    let mut gpu_collector = boot.gpu_collector;
+    let mut app = App::new(boot.initial, initial_interval_secs);
+    app.update_gpus(boot.gpus);
+    app.start_entrance_animation();
 
     // Best-effort local SQLite store for silent 15m baselines, anomaly captures, and /history archive.
     // Chat always starts fresh on launch; users can load any past thread via `/history`.
@@ -2414,13 +2500,299 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
         }
     });
 
-    let mut terminal = ratatui::init();
     let run_result = event_loop(&mut terminal, &cmd_tx, &upd_rx, store.as_ref(), &mut app);
     let _ = cmd_tx.send(TelemetryCmd::Shutdown);
     // Restore terminal immediately so quitting never freezes waiting for a slow telemetry sample.
     ratatui::restore();
     drop(worker_handle);
     run_result
+}
+
+fn play_splash_screen(
+    terminal: &mut ratatui::DefaultTerminal,
+    boot_rx: &Receiver<BootSample>,
+) -> Result<Option<BootSample>> {
+    let start = Instant::now();
+    let mut frame_idx: usize = 0;
+    let mut boot: Option<BootSample> = None;
+    let mut user_skipped = false;
+    let mut fade_start: Option<Instant> = None;
+
+    loop {
+        if boot.is_none() {
+            match boot_rx.try_recv() {
+                Ok(sample) => boot = Some(sample),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let mut collector = LiveCollector::new(TUI_PROCESS_LIMIT);
+                    let mut gpu_collector = GpuCollector::new();
+                    let initial = collector.sample(true);
+                    let gpus = gpu_collector.sample(true);
+                    boot = Some(BootSample {
+                        collector,
+                        gpu_collector,
+                        initial,
+                        gpus,
+                    });
+                }
+            }
+        }
+
+        let elapsed = start.elapsed();
+        if fade_start.is_none() && (elapsed >= SPLASH_DURATION || user_skipped) && boot.is_some() {
+            fade_start = Some(Instant::now());
+        }
+
+        let fade = match fade_start {
+            Some(fs) => {
+                let fade_elapsed = fs.elapsed();
+                if fade_elapsed >= SPLASH_FADE_DURATION {
+                    return Ok(boot);
+                }
+                (fade_elapsed.as_secs_f64() / SPLASH_FADE_DURATION.as_secs_f64()).clamp(0.0, 1.0)
+            }
+            None => 0.0,
+        };
+
+        let progress = if fade_start.is_some() {
+            1.0
+        } else {
+            (elapsed.as_secs_f64() / SPLASH_DURATION.as_secs_f64()).clamp(0.0, 1.0)
+        };
+
+        let telemetry_ready = boot.is_some();
+        let hostname = boot.as_ref().map(|b| b.initial.hostname.as_str());
+        terminal.draw(|frame| {
+            draw_splash(frame, progress, fade, frame_idx, telemetry_ready, hostname);
+        })?;
+
+        if event::poll(Duration::from_millis(SPLASH_FRAME_MS))? {
+            loop {
+                if let Event::Key(key) = event::read()?
+                    && key.kind == KeyEventKind::Press
+                {
+                    if key.code == KeyCode::Char('q')
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        return Ok(None);
+                    }
+                    // Second key press during fade-out jumps straight into the dashboard.
+                    if fade_start.is_some() && boot.is_some() {
+                        return Ok(boot);
+                    }
+                    user_skipped = true;
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+
+        frame_idx = frame_idx.wrapping_add(1);
+    }
+}
+
+fn lerp_color(from: Color, to: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let mix = |a: u8, b: u8| -> u8 {
+                (f64::from(a) + (f64::from(b) - f64::from(a)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+        }
+        _ => {
+            if t < 0.5 {
+                from
+            } else {
+                to
+            }
+        }
+    }
+}
+
+fn draw_splash(
+    frame: &mut Frame<'_>,
+    progress: f64,
+    fade: f64,
+    frame_idx: usize,
+    telemetry_ready: bool,
+    hostname: Option<&str>,
+) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(CANVAS)), area);
+
+    let fade = fade.clamp(0.0, 1.0);
+    let tone = |color: Color| -> Color { lerp_color(color, CANVAS, fade) };
+
+    let wave = DIAMOND_WAVE[frame_idx % DIAMOND_WAVE.len()];
+    let pulse = DIAMOND_PULSE[(frame_idx / 2) % DIAMOND_PULSE.len()];
+    let compact_logo = area.width < 58 || area.height < 18;
+    let bar_width = (area.width.saturating_sub(14) as usize).clamp(16, 48);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(14);
+    lines.push(Line::from(vec![
+        Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
+        Span::styled(
+            format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
+    ]));
+    lines.push(Line::raw(""));
+
+    if compact_logo {
+        let color = if progress >= 0.6 { BUTTER } else { MINT };
+        lines.push(Line::from(Span::styled(
+            format!("{pulse}  C R E M L Y N  {pulse}"),
+            Style::default()
+                .fg(tone(color))
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        // Sweep a bright Butter highlight crest from left to right across the block wordmark.
+        let sweep = -0.15 + progress * 1.45;
+        for row_text in SPLASH_LOGO {
+            let char_count = row_text.chars().count().max(1);
+            let spans: Vec<Span<'static>> = row_text
+                .chars()
+                .enumerate()
+                .map(|(col, ch)| {
+                    if ch == ' ' {
+                        return Span::raw(" ");
+                    }
+                    let x = col as f64 / char_count as f64;
+                    let style = if progress >= 0.80 || (x - sweep).abs() < 0.09 {
+                        Style::default()
+                            .fg(tone(BUTTER))
+                            .add_modifier(Modifier::BOLD)
+                    } else if x < sweep {
+                        Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(tone(FOREST))
+                    };
+                    Span::styled(ch.to_string(), style)
+                })
+                .collect();
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Linux System & Dev Workspace Observatory",
+        Style::default().fg(tone(SAGE)),
+    )));
+    lines.push(Line::raw(""));
+
+    let filled = ((progress * bar_width as f64).round() as usize).min(bar_width);
+    let pct = (progress * 100.0).round() as u8;
+    let tip = usize::from(filled > 0 && filled < bar_width);
+    let mint_len = filled.saturating_sub(tip);
+    let rest_len = bar_width.saturating_sub(filled);
+    lines.push(Line::from(vec![
+        Span::styled("━".repeat(mint_len), Style::default().fg(tone(MINT))),
+        Span::styled(
+            if tip == 1 { "◆" } else { "" },
+            Style::default().fg(tone(BUTTER)),
+        ),
+        Span::styled("─".repeat(rest_len), Style::default().fg(tone(FOREST))),
+        Span::styled(
+            format!(" {pct:>3}%"),
+            Style::default()
+                .fg(tone(BUTTER))
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::raw(""));
+
+    let stage1 = if telemetry_ready {
+        let host = hostname.unwrap_or("workstation");
+        Line::from(vec![
+            Span::styled(
+                "✓ ",
+                Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("Live host telemetry ready ({host})"),
+                Style::default().fg(tone(SAGE)),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                "Sampling live CPU & process deltas...",
+                Style::default().fg(tone(BUTTER)),
+            ),
+        ])
+    };
+    let stage2 = if progress >= 0.62 {
+        Line::from(vec![
+            Span::styled(
+                "✓ ",
+                Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "GPU adapters & thermal sensors linked",
+                Style::default().fg(tone(SAGE)),
+            ),
+        ])
+    } else if progress >= 0.25 {
+        Line::from(vec![
+            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                "Probing GPU adapters & sensors...",
+                Style::default().fg(tone(BUTTER)),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "· GPU adapters & thermal sensors",
+            Style::default().fg(tone(FOREST)),
+        ))
+    };
+    let stage3 = if progress >= 0.90 {
+        Line::from(vec![
+            Span::styled(
+                "◆ ",
+                Style::default()
+                    .fg(tone(BUTTER))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Entering Cremlyn dashboard",
+                Style::default()
+                    .fg(tone(BUTTER))
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else if progress >= 0.55 {
+        Line::from(vec![
+            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                "Loading SQLite history & workspaces...",
+                Style::default().fg(tone(BUTTER)),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "· SQLite history & workspace tree",
+            Style::default().fg(tone(FOREST)),
+        ))
+    };
+
+    lines.push(stage1);
+    lines.push(stage2);
+    lines.push(stage3);
+
+    let content_h = (lines.len() as u16).min(area.height);
+    let content_w = area.width.saturating_sub(2).min(68).max(area.width.min(24));
+    let popup = centered_fixed_rect(content_w, content_h, area);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), popup);
 }
 
 fn event_loop(
@@ -2453,17 +2825,20 @@ fn event_loop(
         let was_busy = app.chat_thinking
             || app.sync_rx.is_some()
             || app.project_scan_rx.is_some()
-            || app.chat_typing.is_some();
+            || app.chat_typing.is_some()
+            || app.is_animating();
         app.poll_ai_reply(store);
         app.poll_sync_worker(store);
         if app.poll_project_scan() {
             needs_redraw = true;
         }
         app.tick_typing();
+        app.refresh_animations();
         let is_busy = app.chat_thinking
             || app.sync_rx.is_some()
             || app.project_scan_rx.is_some()
-            || app.chat_typing.is_some();
+            || app.chat_typing.is_some()
+            || app.is_animating();
         if was_busy || is_busy {
             needs_redraw = true;
         }
@@ -2474,7 +2849,9 @@ fn event_loop(
         }
 
         let tick_remaining = app.interval().saturating_sub(last_tick.elapsed());
-        let timeout = if app.chat_typing.is_some() {
+        let timeout = if app.is_animating() {
+            tick_remaining.min(Duration::from_millis(DASHBOARD_ENTRANCE_FRAME_MS))
+        } else if app.chat_typing.is_some() {
             tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
         } else if telemetry_in_flight {
             Duration::from_millis(25)
@@ -3424,7 +3801,7 @@ fn handle_key(
                 if app.chat_typing.is_some() {
                     app.finish_typing();
                 } else {
-                    app.right_tab = RightTab::Processes;
+                    app.switch_right_tab(RightTab::Processes, store);
                 }
             }
             KeyCode::Tab => {
@@ -3754,6 +4131,13 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         RightTab::History => draw_history(frame, right_stack[1], app),
     }
 
+    let entrance_progress = app.entrance_progress();
+    if entrance_progress.is_none()
+        && let Some(tab_progress) = app.tab_reveal_progress()
+    {
+        apply_pixel_reveal(frame.buffer_mut(), right_stack[1], tab_progress);
+    }
+
     draw_footer_bar(frame, root[3], app);
 
     match &mut app.overlay {
@@ -3889,6 +4273,58 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         }
         Overlay::EffortPicker { state } => {
             draw_effort_picker_overlay(frame, area, app.chat_effort, state);
+        }
+    }
+
+    if let Some(progress) = entrance_progress {
+        apply_pixel_reveal(frame.buffer_mut(), area, progress);
+    }
+}
+
+fn apply_pixel_reveal(buf: &mut ratatui::buffer::Buffer, area: Rect, progress: f64) {
+    const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    if area.width == 0 || area.height == 0 || progress >= 1.0 {
+        return;
+    }
+
+    let w = f64::from(area.width.max(1));
+    let h = f64::from(area.height.max(1));
+    let sweep = progress.clamp(0.0, 1.0) * 1.16;
+
+    for y in area.top()..area.bottom() {
+        let ny = f64::from(y - area.top()) / h;
+        for x in area.left()..area.right() {
+            let nx = f64::from(x - area.left()) / w;
+            let dither = f64::from(BAYER_4X4[(y as usize) & 3][(x as usize) & 3]) / 16.0;
+            let threshold = 0.56 * (0.65 * nx + 0.35 * ny) + 0.44 * dither;
+            if sweep >= threshold {
+                continue;
+            }
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            if sweep < threshold - 0.14 {
+                cell.set_symbol(" ");
+                cell.set_fg(CANVAS);
+                cell.set_bg(CANVAS);
+            } else {
+                let edge = (sweep - (threshold - 0.14)) / 0.14;
+                let (glyph, color) = if edge > 0.68 {
+                    let sym = if ((x as usize) ^ (y as usize)).is_multiple_of(3) {
+                        "◈"
+                    } else {
+                        "▓"
+                    };
+                    (sym, BUTTER)
+                } else if edge > 0.32 {
+                    ("▒", MINT)
+                } else {
+                    ("░", FOREST)
+                };
+                cell.set_symbol(glyph);
+                cell.set_fg(color);
+                cell.set_bg(CANVAS);
+            }
         }
     }
 }
@@ -10641,6 +11077,9 @@ mod tests {
         handle_key(&mut app, Some(&store), KeyCode::Char('h'), &mut req_refresh);
         assert_eq!(app.right_tab, RightTab::History);
         assert_eq!(app.history_tab, HistoryTab::SyncLog);
+        assert!(app.tab_reveal_start.is_some());
+        // Fast-forward past tab transition to inspect settled content
+        app.tab_reveal_start = None;
 
         let backend = TestBackend::new(120, 36);
         let mut terminal = Terminal::new(backend)?;
@@ -10693,6 +11132,118 @@ mod tests {
         assert!(help_rendered.contains("DEV PROJECTS (3)"));
         handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
         assert!(matches!(app.overlay, Overlay::None));
+        Ok(())
+    }
+
+    #[test]
+    fn splash_screen_animates_fades_and_adapts_to_compact_sizes() -> Result<()> {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+
+        terminal.draw(|frame| draw_splash(frame, 0.15, 0.0, 2, false, None))?;
+        let early: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(early.contains("CREMLYN OBSERVATORY"));
+        assert!(early.contains("Linux System & Dev Workspace Observatory"));
+        assert!(early.contains("Sampling live CPU & process deltas"));
+
+        terminal.draw(|frame| draw_splash(frame, 1.0, 0.0, 48, true, Some("fedora-dev")))?;
+        let settled: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(settled.contains("100%"));
+        assert!(settled.contains("fedora-dev"));
+        assert!(settled.contains("Entering Cremlyn dashboard"));
+        assert!(!settled.contains("[any key] skip"));
+        assert!(!settled.contains("[q] quit"));
+
+        // At fade = 1.0 every cell dims cleanly to the CANVAS background color.
+        terminal.draw(|frame| draw_splash(frame, 1.0, 1.0, 60, true, Some("fedora-dev")))?;
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|c| c.fg == CANVAS || c.symbol() == " ")
+        );
+
+        let compact_backend = TestBackend::new(50, 16);
+        let mut compact_term = Terminal::new(compact_backend)?;
+        compact_term.draw(|frame| draw_splash(frame, 0.7, 0.0, 10, true, Some("fedora-dev")))?;
+        let compact: String = compact_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(compact.contains("C R E M L Y N"));
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_pixel_entrance_reveals_cells_and_completes_cleanly() -> Result<()> {
+        let mut app = App::new(sample_status(), 1);
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+
+        // Mid-reveal frame draws pixelated transition glyphs across the dither frontier.
+        terminal.draw(|frame| {
+            draw_dashboard(frame, &mut app);
+            let area = frame.area();
+            apply_pixel_reveal(frame.buffer_mut(), area, 0.35);
+        })?;
+        let mid_symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            mid_symbols.contains('░') || mid_symbols.contains('▒') || mid_symbols.contains('▓')
+        );
+
+        // Switching tabs schedules the tab-pane pixel transition while leaving left panes intact.
+        app.switch_right_tab(RightTab::Gpu, None);
+        assert!(app.tab_reveal_start.is_some());
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let tab_mid: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(tab_mid.contains("CREMLYN"));
+        assert!(tab_mid.contains('░') || tab_mid.contains('▒') || tab_mid.contains('▓'));
+
+        // Settled frame (progress >= 1.0) shows the full dashboard cleanly.
+        app.tab_reveal_start = None;
+        terminal.draw(|frame| {
+            draw_dashboard(frame, &mut app);
+            let area = frame.area();
+            apply_pixel_reveal(frame.buffer_mut(), area, 1.0);
+        })?;
+        let settled: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(settled.contains("CREMLYN"));
+        assert!(settled.contains("1 PROCESSES"));
         Ok(())
     }
 }
