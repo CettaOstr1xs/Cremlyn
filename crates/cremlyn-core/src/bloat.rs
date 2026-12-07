@@ -1,5 +1,6 @@
 //! Scanner and safe cleaner for regenerable local developer build artifacts.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,27 @@ pub struct BloatScan {
     pub entries: Vec<BloatEntry>,
     /// Sum of `size_bytes` across all reported entries.
     pub total_bytes: u64,
+}
+
+impl BloatScan {
+    /// Return a narrowed scan keeping only entries whose paths are in `selected`.
+    pub fn filter_paths(&self, selected: &HashSet<PathBuf>) -> Self {
+        let entries: Vec<BloatEntry> = self
+            .entries
+            .iter()
+            .filter(|e| selected.contains(&e.path))
+            .cloned()
+            .collect();
+        let total_bytes = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        Self {
+            root: self.root.clone(),
+            min_bytes: self.min_bytes,
+            entries,
+            total_bytes,
+        }
+    }
 }
 
 /// Result summary returned after removing bloat entries via [`clean_bloat`].
@@ -350,6 +372,11 @@ mod tests {
         assert_eq!(scan.entries[1].kind, BloatKind::NodeModules);
         assert_eq!(scan.entries[2].kind, BloatKind::PythonVenv);
         assert_eq!(scan.entries[3].kind, BloatKind::FlutterBuild);
+
+        let only_rust: HashSet<PathBuf> = [rust_proj.join("target")].into_iter().collect();
+        let narrowed = scan.filter_paths(&only_rust);
+        assert_eq!(narrowed.entries.len(), 1);
+        assert_eq!(narrowed.total_bytes, scan.entries[0].size_bytes);
 
         let cleaned = clean_bloat(&scan)?;
         assert_eq!(cleaned.removed_dirs, 4);

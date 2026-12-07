@@ -263,6 +263,94 @@ fn drop_kernel_caches() -> Result<(), CremlynError> {
     }
 }
 
+fn validate_systemd_unit_name(unit: &str) -> Result<&str, CremlynError> {
+    let trimmed = unit.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
+        return Err(CremlynError::System(format!(
+            "invalid systemd unit name: `{unit}`"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | ':' | '-'))
+    {
+        return Err(CremlynError::System(format!(
+            "unsupported characters in systemd unit name: `{unit}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn run_systemctl_user(verb: &str, unit: &str) -> Result<String, CremlynError> {
+    let unit = validate_systemd_unit_name(unit)?;
+    let output = Command::new("systemctl")
+        .args(["--user", verb, unit])
+        .output()?;
+    if output.status.success() {
+        return Ok(format!("systemctl --user {verb} {unit} completed"));
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(CremlynError::CommandFailed {
+        command: format!("systemctl --user {verb} {unit}"),
+        detail: if detail.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            detail
+        },
+    })
+}
+
+/// Read recent `journalctl --user` log lines for a single user unit without executing a shell.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::System`] on invalid unit names, or [`CremlynError::Io`] if
+/// `journalctl` fails to launch.
+pub fn read_unit_journal_logs(unit: &str, max_lines: usize) -> Result<Vec<String>, CremlynError> {
+    let unit = validate_systemd_unit_name(unit)?;
+    let count = max_lines.clamp(1, 200).to_string();
+    let output = Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            unit,
+            "-n",
+            &count,
+            "--no-pager",
+            "-o",
+            "short-iso",
+        ])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines: Vec<String> = stdout
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if lines.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() && !stderr.is_empty() {
+            return Err(CremlynError::CommandFailed {
+                command: format!("journalctl --user -u {unit}"),
+                detail: stderr,
+            });
+        }
+        lines.push(format!("(no user journal entries found for {unit})"));
+    }
+    Ok(lines)
+}
+
+/// Restart a `systemd --user` unit safely via `systemctl --user restart <unit>`.
+pub fn restart_user_unit(unit: &str) -> Result<String, CremlynError> {
+    run_systemctl_user("restart", unit)
+}
+
+/// Clear the failed state of a `systemd --user` unit (`systemctl --user reset-failed <unit>`).
+pub fn reset_failed_user_unit(unit: &str) -> Result<String, CremlynError> {
+    run_systemctl_user("reset-failed", unit)
+}
+
 fn pick_elevator() -> Result<&'static str, CremlynError> {
     if Path::new("/usr/bin/sudo").exists() {
         Ok("sudo")
@@ -422,5 +510,15 @@ mod tests {
             ..RefreshOptions::default()
         });
         assert!(ram_plan.requires_elevation);
+    }
+
+    #[test]
+    fn validate_systemd_unit_name_enforces_strict_allowlist() {
+        assert!(validate_systemd_unit_name("cremlyn-snapshot.timer").is_ok());
+        assert!(validate_systemd_unit_name("user@1000.service").is_ok());
+        assert!(validate_systemd_unit_name("").is_err());
+        assert!(validate_systemd_unit_name("--help").is_err());
+        assert!(validate_systemd_unit_name("foo;rm -rf").is_err());
+        assert!(validate_systemd_unit_name("../evil.service").is_err());
     }
 }

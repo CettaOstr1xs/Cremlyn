@@ -3,12 +3,14 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::CremlynError;
+use crate::gpu::GpuSnapshot;
 use crate::status::SystemStatus;
 
 /// Default retention window (in days) for automatic pruning of old snapshots.
@@ -898,6 +900,244 @@ pub fn detect_anomaly_note(status: &SystemStatus) -> Option<String> {
     (!alerts.is_empty()).then(|| format!("event: {}", alerts.join(", ")))
 }
 
+/// Configurable resource & thermal alert thresholds persisted to `~/.config/cremlyn/alerts.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    /// CPU usage percentage threshold (`0.0..=100.0`).
+    pub cpu_percent: f64,
+    /// RAM usage percentage threshold (`0.0..=100.0`).
+    pub ram_percent: f64,
+    /// CPU package temperature threshold in Celsius.
+    pub cpu_temp_c: f64,
+    /// Swap usage percentage threshold (`0.0..=100.0`).
+    pub swap_percent: f64,
+    /// Root/filesystem usage percentage threshold (`0.0..=100.0`).
+    pub disk_percent: f64,
+    /// GPU temperature threshold in Celsius.
+    pub gpu_temp_c: f64,
+    /// Emit desktop notifications via `notify-send` when thresholds are crossed.
+    pub desktop_notify: bool,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            cpu_percent: 85.0,
+            ram_percent: 85.0,
+            cpu_temp_c: 80.0,
+            swap_percent: 80.0,
+            disk_percent: 90.0,
+            gpu_temp_c: 85.0,
+            desktop_notify: false,
+        }
+    }
+}
+
+/// Single active threshold alert with an optional offending process or mount point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlertFinding {
+    /// Stable alert category identifier (for cooldown tracking).
+    pub kind: &'static str,
+    /// Short pill label (e.g. `CPU 94%`).
+    pub label: String,
+    /// Detailed explanation including current value vs threshold.
+    pub detail: String,
+    /// Highest-impact offender (process + PID or disk mount), when identifiable.
+    pub offender: Option<String>,
+}
+
+/// Resolve Cremlyn's XDG alert threshold config path (`~/.config/cremlyn/alerts.json`).
+pub fn default_alerts_config_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("cremlyn").join("alerts.json");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("cremlyn")
+            .join("alerts.json");
+    }
+    PathBuf::from("alerts.json")
+}
+
+/// Load user alert thresholds from `~/.config/cremlyn/alerts.json`, falling back to defaults.
+pub fn load_alert_config() -> AlertConfig {
+    load_alert_config_from(&default_alerts_config_path())
+}
+
+/// Load user alert thresholds from an explicit JSON file path, falling back to defaults.
+pub fn load_alert_config_from(path: &Path) -> AlertConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AlertConfig::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Save user alert thresholds to `~/.config/cremlyn/alerts.json`.
+pub fn save_alert_config(config: &AlertConfig) -> Result<(), CremlynError> {
+    save_alert_config_to(&default_alerts_config_path(), config)
+}
+
+/// Save user alert thresholds to an explicit JSON file path.
+pub fn save_alert_config_to(path: &Path, config: &AlertConfig) -> Result<(), CremlynError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| CremlynError::System(format!("failed to serialize alert config: {e}")))?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Evaluate active threshold alerts against live host status & GPUs, attributing top offenders.
+pub fn evaluate_alerts(
+    status: &SystemStatus,
+    gpus: &[GpuSnapshot],
+    cfg: &AlertConfig,
+) -> Vec<AlertFinding> {
+    let mut findings = Vec::new();
+
+    if f64::from(status.cpu_usage_percent) >= cfg.cpu_percent {
+        let offender = status
+            .top_memory_processes
+            .iter()
+            .max_by(|a, b| a.cpu_usage_percent.total_cmp(&b.cpu_usage_percent))
+            .map(|p| {
+                format!(
+                    "{} (PID {}, {:.0}% CPU)",
+                    p.name, p.pid, p.cpu_usage_percent
+                )
+            });
+        findings.push(AlertFinding {
+            kind: "cpu",
+            label: format!("CPU {:.0}%", status.cpu_usage_percent),
+            detail: format!(
+                "CPU usage {:.1}% >= {:.0}% threshold",
+                status.cpu_usage_percent, cfg.cpu_percent
+            ),
+            offender,
+        });
+    }
+
+    if status.memory.total_bytes > 0 {
+        let ram_pct = (status.memory.used_bytes as f64 / status.memory.total_bytes as f64) * 100.0;
+        if ram_pct >= cfg.ram_percent {
+            let offender = status
+                .top_memory_processes
+                .iter()
+                .max_by_key(|p| p.memory_bytes)
+                .map(|p| {
+                    let mib = p.memory_bytes as f64 / (1024.0 * 1024.0);
+                    format!("{} (PID {}, {mib:.0} MiB)", p.name, p.pid)
+                });
+            findings.push(AlertFinding {
+                kind: "ram",
+                label: format!("RAM {ram_pct:.0}%"),
+                detail: format!(
+                    "RAM usage {ram_pct:.1}% >= {:.0}% threshold",
+                    cfg.ram_percent
+                ),
+                offender,
+            });
+        }
+    }
+
+    if let Some(temp) = status.cpu_temp_celsius
+        && f64::from(temp) >= cfg.cpu_temp_c
+    {
+        findings.push(AlertFinding {
+            kind: "cpu_temp",
+            label: format!("CPU {temp:.0}C"),
+            detail: format!(
+                "CPU temperature {temp:.1} C >= {:.0} C threshold",
+                cfg.cpu_temp_c
+            ),
+            offender: None,
+        });
+    }
+
+    if status.memory.swap_total_bytes > 0 {
+        let swap_pct =
+            (status.memory.swap_used_bytes as f64 / status.memory.swap_total_bytes as f64) * 100.0;
+        if swap_pct >= cfg.swap_percent {
+            findings.push(AlertFinding {
+                kind: "swap",
+                label: format!("SWAP {swap_pct:.0}%"),
+                detail: format!(
+                    "Swap usage {swap_pct:.1}% >= {:.0}% threshold",
+                    cfg.swap_percent
+                ),
+                offender: None,
+            });
+        }
+    }
+
+    if let Some((mount, used_pct)) = status
+        .disks
+        .iter()
+        .filter(|d| d.total_bytes > 0)
+        .map(|d| {
+            let used = d.total_bytes.saturating_sub(d.available_bytes);
+            let pct = (used as f64 / d.total_bytes as f64) * 100.0;
+            (d.mount_point.as_str(), pct)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        && used_pct >= cfg.disk_percent
+    {
+        findings.push(AlertFinding {
+            kind: "disk",
+            label: format!("DISK {used_pct:.0}%"),
+            detail: format!(
+                "Mount `{mount}` {used_pct:.1}% full >= {:.0}% threshold",
+                cfg.disk_percent
+            ),
+            offender: Some(mount.to_string()),
+        });
+    }
+
+    if let Some((gpu_name, temp)) = gpus
+        .iter()
+        .filter_map(|g| g.temp_celsius.map(|t| (g.name.as_str(), t)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        && f64::from(temp) >= cfg.gpu_temp_c
+    {
+        findings.push(AlertFinding {
+            kind: "gpu_temp",
+            label: format!("GPU {temp:.0}C"),
+            detail: format!(
+                "GPU `{gpu_name}` {temp:.1} C >= {:.0} C threshold",
+                cfg.gpu_temp_c
+            ),
+            offender: Some(gpu_name.to_string()),
+        });
+    }
+
+    if !status.failed_user_units.is_empty() {
+        findings.push(AlertFinding {
+            kind: "units",
+            label: format!("{} UNIT FAIL", status.failed_user_units.len()),
+            detail: format!(
+                "{} failed systemd user unit(s): {}",
+                status.failed_user_units.len(),
+                status.failed_user_units.join(", ")
+            ),
+            offender: status.failed_user_units.first().cloned(),
+        });
+    }
+
+    findings
+}
+
+/// Best-effort desktop notification via `notify-send`; silently ignored if unavailable.
+pub fn send_desktop_notification(summary: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["--app-name=Cremlyn", "--urgency=normal", summary, body])
+        .spawn();
+}
+
 /// Resolve Cremlyn's XDG data database path (`~/.local/share/cremlyn/cremlyn.db`).
 pub fn default_db_path() -> PathBuf {
     if let Ok(xdg_data) = env::var("XDG_DATA_HOME")
@@ -1289,6 +1529,51 @@ mod tests {
         assert_eq!(list[1].files.len(), 2);
         assert_eq!(list[1].files[0], "backend/views/template/emailindex.php");
         assert_eq!(list[1].bytes_transferred, 49_356);
+        Ok(())
+    }
+
+    #[test]
+    fn alert_config_roundtrips_and_evaluates_top_offenders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cfg_path = env::temp_dir().join(format!("cremlyn-alerts-{nanos}.json"));
+
+        let custom = AlertConfig {
+            cpu_percent: 70.0,
+            ram_percent: 60.0,
+            disk_percent: 80.0,
+            desktop_notify: true,
+            ..AlertConfig::default()
+        };
+        save_alert_config_to(&cfg_path, &custom)?;
+        let reloaded = load_alert_config_from(&cfg_path);
+        assert_eq!(reloaded, custom);
+        let _ = fs::remove_file(&cfg_path);
+
+        let mut st = fake_status(78.0, 6, 40);
+        st.top_memory_processes = vec![
+            ProcessInfo {
+                pid: 4242,
+                name: String::from("cargo"),
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                cpu_usage_percent: 142.0,
+            },
+            ProcessInfo {
+                pid: 1001,
+                name: String::from("gnome-shell"),
+                memory_bytes: 512 * 1024 * 1024,
+                cpu_usage_percent: 8.0,
+            },
+        ];
+
+        let findings = evaluate_alerts(&st, &[], &reloaded);
+        assert!(findings.iter().any(|f| {
+            f.kind == "cpu" && f.offender.as_deref().is_some_and(|o| o.contains("cargo"))
+        }));
+        assert!(findings.iter().any(|f| f.kind == "ram"));
         Ok(())
     }
 }

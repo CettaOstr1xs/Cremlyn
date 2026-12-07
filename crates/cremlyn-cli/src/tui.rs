@@ -8,20 +8,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use cremlyn_core::{
-    AgentTurn, AiEffort, AiModelPreset, AutoSnapshotOutcome, ChatSessionSummary,
-    DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport, GitSyncItem,
-    GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport, HistoryStore,
-    ListeningPort, LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo,
-    PullReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote,
-    SyncActivityKind, SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus,
-    UploadReport, add_remote_ignore_pattern, build_diagnostic_context, curated_ai_models,
-    default_api_key_path, default_db_path, default_systemd_user_dir,
-    default_workspaces_config_path, diff_git_repo, diff_remote, discover_all_remotes,
-    discover_project_remote, expand_tilde, git_commit_paths, git_pull_repo, git_push_repo,
-    inspect_process, list_subdirectories, load_workspace_roots, matches_remote_ignore,
-    new_chat_session_id, normalize_model, preview_git_file_diff, preview_remote_file_diff,
-    pull_remote_changes, resolve_api_key, save_remote_link, save_workspace_roots, scan_workspaces,
-    terminate_process, timer_status, upload_pending,
+    AgentTurn, AiEffort, AiModelPreset, AlertConfig, AlertFinding, AutoSnapshotOutcome,
+    BloatCleanReport, BloatScan, ChatSessionSummary, ContainerInfo, DEFAULT_GEMINI_MODEL,
+    DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport, GitSyncItem, GitSyncItemKind,
+    GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport, HistoryStore, ListeningPort,
+    LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport,
+    RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource,
+    RemoteTarget, ResolvedRemote, SyncActivityKind, SyncActivityRecord, SyncDiffReport, SyncItem,
+    SyncItemKind, SystemStatus, UploadReport, add_remote_ignore_pattern, build_diagnostic_context,
+    clean_bloat, curated_ai_models, default_api_key_path, default_db_path,
+    default_systemd_user_dir, default_workspace_root, default_workspaces_config_path,
+    diff_git_repo, diff_remote, discover_all_remotes, discover_project_remote, evaluate_alerts,
+    execute_refresh, expand_tilde, git_commit_paths, git_pull_repo, git_push_repo, inspect_process,
+    list_subdirectories, load_alert_config, load_workspace_roots, matches_remote_ignore,
+    new_chat_session_id, normalize_model, plan_refresh, preview_git_file_diff,
+    preview_remote_file_diff, pull_remote_changes, read_podman_logs, read_unit_journal_logs,
+    reset_failed_user_unit, resolve_api_key, restart_user_unit, save_alert_config,
+    save_remote_link, save_workspace_roots, scan_bloat, scan_workspaces, send_desktop_notification,
+    stop_podman_container, terminate_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -318,6 +322,100 @@ enum Overlay {
     EffortPicker {
         state: TableState,
     },
+    BloatCleaner {
+        scope_label: String,
+        root: PathBuf,
+        scan: Option<BloatScan>,
+        selected: HashSet<PathBuf>,
+        state: TableState,
+        pending_confirm: bool,
+    },
+    Maintenance {
+        options: RefreshOptions,
+        plan: RefreshPlan,
+        selected_row: usize,
+        pending_confirm: bool,
+    },
+    DevOps {
+        items: Vec<DevOpsItem>,
+        state: TableState,
+        pending_confirm: Option<DevOpsAction>,
+    },
+    LogView {
+        title: String,
+        subtitle: String,
+        lines: Vec<String>,
+        scroll: u16,
+        return_to: Box<Overlay>,
+    },
+    AlertsConfig {
+        config: AlertConfig,
+        selected_row: usize,
+        dirty: bool,
+    },
+    CommandPalette {
+        query: String,
+        state: TableState,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum DevOpsItem {
+    Port(ListeningPort),
+    Container(ContainerInfo),
+    FailedUnit(String),
+}
+
+#[derive(Debug, Clone)]
+enum DevOpsAction {
+    KillPortPid { pid: u32, label: String },
+    StopContainer(String),
+    RestartUnit(String),
+    ResetFailedUnit(String),
+}
+
+enum MaintWorkerMsg {
+    BloatScanned {
+        root: PathBuf,
+        result: std::result::Result<BloatScan, String>,
+    },
+    BloatCleaned(std::result::Result<BloatCleanReport, String>),
+    Refreshed(std::result::Result<RefreshReport, String>),
+    LogsLoaded {
+        title: String,
+        subtitle: String,
+        result: std::result::Result<Vec<String>, String>,
+    },
+    ServiceActionDone(std::result::Result<String, String>),
+}
+
+#[derive(Clone, Copy)]
+enum PaletteTarget {
+    Tab(RightTab),
+    HistorySubTab(HistoryTab),
+    HistoryWindowCycle,
+    OpenBloatCurrent,
+    OpenBloatWorkspace,
+    OpenMaintenance,
+    OpenDevOps,
+    OpenAlerts,
+    OpenHelp,
+    OpenWorkspaces,
+    AiSlash(&'static str),
+    GitSyncProject(usize),
+    RemoteSyncProject(usize),
+    BloatScanProject(usize),
+    SortRam,
+    SortCpu,
+    ToggleFilter,
+    ForceRefresh,
+}
+
+struct PaletteItem {
+    category: &'static str,
+    label: String,
+    hint: &'static str,
+    target: PaletteTarget,
 }
 
 enum ChatWorkerMsg {
@@ -460,6 +558,10 @@ struct App {
     history_activities: Vec<SyncActivityRecord>,
     history_sync_state: TableState,
     history_file_scroll: u16,
+    alert_config: AlertConfig,
+    active_alerts: Vec<AlertFinding>,
+    last_notified_alerts: HashMap<&'static str, Instant>,
+    maint_rx: Option<Receiver<MaintWorkerMsg>>,
     entrance_start: Option<Instant>,
     tab_reveal_start: Option<Instant>,
     anim_frame: usize,
@@ -534,10 +636,15 @@ impl App {
             history_activities: Vec::new(),
             history_sync_state: TableState::default(),
             history_file_scroll: 0,
+            alert_config: load_alert_config(),
+            active_alerts: Vec::new(),
+            last_notified_alerts: HashMap::new(),
+            maint_rx: None,
             entrance_start: None,
             tab_reveal_start: None,
             anim_frame: 0,
         };
+        app.refresh_alerts(false);
         app.record_history();
         app.clamp_selection();
         app
@@ -981,22 +1088,42 @@ impl App {
         }
     }
 
-    fn refresh_history_tab(&mut self, store: Option<&HistoryStore>) {
-        let report = store.and_then(|s| s.query_history(self.history_window.secs(), 60).ok());
-        let activities = store
-            .and_then(|s| s.list_sync_activities(60).ok())
-            .unwrap_or_default();
+    fn filtered_history_snapshots(&self) -> Vec<&cremlyn_core::SnapshotRecord> {
+        let q = if self.right_tab == RightTab::History {
+            self.filter_query.as_str()
+        } else {
+            ""
+        };
+        filter_history_snapshots(self.history_report.as_ref(), q)
+    }
 
-        let snap_len = report.as_ref().map_or(0, |r| r.snapshots.len());
+    fn filtered_history_activities(&self) -> Vec<&SyncActivityRecord> {
+        let q = if self.right_tab == RightTab::History {
+            self.filter_query.as_str()
+        } else {
+            ""
+        };
+        filter_history_activities(&self.history_activities, q)
+    }
+
+    fn clamp_history_selection(&mut self) {
+        let snap_len = self.filtered_history_snapshots().len();
         clamp_table_selection(&mut self.history_vitals_state, snap_len);
         let prev_sync = self.history_sync_state.selected();
-        clamp_table_selection(&mut self.history_sync_state, activities.len());
-        if self.history_sync_state.selected() != prev_sync || activities.is_empty() {
+        let act_len = self.filtered_history_activities().len();
+        clamp_table_selection(&mut self.history_sync_state, act_len);
+        if self.history_sync_state.selected() != prev_sync || act_len == 0 {
             self.history_file_scroll = 0;
         }
+    }
 
-        self.history_report = report;
-        self.history_activities = activities;
+    fn refresh_history_tab(&mut self, store: Option<&HistoryStore>) {
+        self.history_report =
+            store.and_then(|s| s.query_history(self.history_window.secs(), 60).ok());
+        self.history_activities = store
+            .and_then(|s| s.list_sync_activities(60).ok())
+            .unwrap_or_default();
+        self.clamp_history_selection();
     }
 
     fn toggle_history_subtab(&mut self) {
@@ -1009,19 +1136,13 @@ impl App {
     fn move_history_selection(&mut self, delta: isize) {
         match self.history_tab {
             HistoryTab::Vitals => {
-                let len = self
-                    .history_report
-                    .as_ref()
-                    .map_or(0, |r| r.snapshots.len());
+                let len = self.filtered_history_snapshots().len();
                 step_table_selection(&mut self.history_vitals_state, len, delta);
             }
             HistoryTab::SyncLog => {
                 let prev = self.history_sync_state.selected();
-                step_table_selection(
-                    &mut self.history_sync_state,
-                    self.history_activities.len(),
-                    delta,
-                );
+                let len = self.filtered_history_activities().len();
+                step_table_selection(&mut self.history_sync_state, len, delta);
                 if self.history_sync_state.selected() != prev {
                     self.history_file_scroll = 0;
                 }
@@ -1032,17 +1153,14 @@ impl App {
     fn select_history_edge(&mut self, first: bool) {
         match self.history_tab {
             HistoryTab::Vitals => {
-                let len = self
-                    .history_report
-                    .as_ref()
-                    .map_or(0, |r| r.snapshots.len());
+                let len = self.filtered_history_snapshots().len();
                 if len > 0 {
                     self.history_vitals_state
                         .select(Some(if first { 0 } else { len - 1 }));
                 }
             }
             HistoryTab::SyncLog => {
-                let len = self.history_activities.len();
+                let len = self.filtered_history_activities().len();
                 if len > 0 {
                     let target = if first { 0 } else { len - 1 };
                     if self.history_sync_state.selected() != Some(target) {
@@ -1069,13 +1187,515 @@ impl App {
         let file_len = self
             .history_sync_state
             .selected()
-            .and_then(|idx| self.history_activities.get(idx))
+            .and_then(|idx| self.filtered_history_activities().get(idx).copied())
             .map_or(0, |a| a.files.len());
         let max_scroll = file_len.saturating_sub(1) as u16;
         self.history_file_scroll = self
             .history_file_scroll
             .saturating_add(delta as u16)
             .min(max_scroll);
+    }
+
+    fn ask_ai_about_selected_history(&mut self, store: Option<&HistoryStore>) {
+        let prompt = match self.history_tab {
+            HistoryTab::SyncLog => {
+                let Some(act) = self
+                    .history_sync_state
+                    .selected()
+                    .and_then(|idx| self.filtered_history_activities().get(idx).copied())
+                    .or_else(|| self.filtered_history_activities().first().copied())
+                else {
+                    self.set_toast("▲ No sync activity selected", true);
+                    return;
+                };
+                let sample_files: Vec<&str> =
+                    act.files.iter().take(12).map(String::as_str).collect();
+                let files_note = if sample_files.is_empty() {
+                    String::from("none listed")
+                } else {
+                    sample_files.join(", ")
+                };
+                format!(
+                    "Review this {} activity for project `{}` ({}) from {} ago: {}. Files ({} total): {}. Summarize what happened and check for potential risks or follow-up steps.",
+                    act.kind.as_str(),
+                    act.project_name,
+                    act.target,
+                    format_relative_age(act.occurred_at),
+                    act.summary,
+                    act.files.len(),
+                    files_note
+                )
+            }
+            HistoryTab::Vitals => {
+                let Some(snap) = self
+                    .history_vitals_state
+                    .selected()
+                    .and_then(|idx| self.filtered_history_snapshots().get(idx).copied())
+                    .or_else(|| self.filtered_history_snapshots().first().copied())
+                else {
+                    self.set_toast("▲ No snapshot selected", true);
+                    return;
+                };
+                let note = snap.note.as_deref().unwrap_or("routine baseline");
+                let top_proc = snap.top_process_name.as_deref().unwrap_or("unknown");
+                format!(
+                    "Analyze this recorded system snapshot from {} ago: CPU {:.1}%, RAM {} / {}, Swap {}, Top process: {}, Note: {}. Explain likely causes and safe checks.",
+                    format_relative_age(snap.captured_at),
+                    snap.cpu_usage_percent,
+                    format_bytes(snap.mem_used_bytes),
+                    format_bytes(snap.mem_total_bytes),
+                    format_bytes(snap.swap_used_bytes),
+                    top_proc,
+                    note
+                )
+            }
+        };
+
+        self.switch_right_tab(RightTab::AiChat, store);
+        self.chat_input = prompt;
+        self.chat_cursor = self.chat_input.chars().count();
+        self.submit_chat_input(store);
+    }
+
+    fn refresh_alerts(&mut self, notify: bool) {
+        self.active_alerts = evaluate_alerts(&self.status, &self.gpus, &self.alert_config);
+        if !notify || !self.alert_config.desktop_notify || self.active_alerts.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(120);
+        for finding in &self.active_alerts {
+            let due = self
+                .last_notified_alerts
+                .get(finding.kind)
+                .is_none_or(|prev| now.duration_since(*prev) >= cooldown);
+            if due {
+                self.last_notified_alerts.insert(finding.kind, now);
+                let body = match &finding.offender {
+                    Some(off) => format!("{} (top: {off})", finding.detail),
+                    None => finding.detail.clone(),
+                };
+                send_desktop_notification(&format!("Cremlyn Alert: {}", finding.label), &body);
+            }
+        }
+    }
+
+    fn open_bloat_cleaner(&mut self, scope_label: String, root: PathBuf) {
+        if self.maint_rx.is_some() {
+            self.set_toast("◇ Another maintenance task is running...", false);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        self.overlay = Overlay::BloatCleaner {
+            scope_label,
+            root: root.clone(),
+            scan: None,
+            selected: HashSet::new(),
+            state: TableState::default(),
+            pending_confirm: false,
+        };
+        thread::spawn(move || {
+            let res = scan_bloat(&root, 0).map_err(|e| e.to_string());
+            let _ = tx.send(MaintWorkerMsg::BloatScanned { root, result: res });
+        });
+    }
+
+    fn clean_selected_bloat(&mut self, scan: BloatScan, selected: HashSet<PathBuf>) {
+        let narrowed = scan.filter_paths(&selected);
+        if narrowed.entries.is_empty() {
+            self.set_toast("▲ Select at least one artifact directory first", true);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        self.overlay = Overlay::None;
+        self.set_toast(
+            format!(
+                "◇ Removing {} artifact dir(s) ({})...",
+                narrowed.entries.len(),
+                format_bytes(narrowed.total_bytes)
+            ),
+            false,
+        );
+        thread::spawn(move || {
+            let res = clean_bloat(&narrowed).map_err(|e| e.to_string());
+            let _ = tx.send(MaintWorkerMsg::BloatCleaned(res));
+        });
+    }
+
+    fn open_maintenance_overlay(&mut self) {
+        let options = RefreshOptions::default();
+        let plan = plan_refresh(options);
+        self.overlay = Overlay::Maintenance {
+            options,
+            plan,
+            selected_row: 0,
+            pending_confirm: false,
+        };
+    }
+
+    fn run_maintenance_refresh(&mut self, plan: RefreshPlan) {
+        if self.maint_rx.is_some() {
+            self.set_toast("◇ Maintenance task already running...", false);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        self.overlay = Overlay::None;
+        self.set_toast("◇ Running workstation refresh...", false);
+        thread::spawn(move || {
+            let res = execute_refresh(&plan).map_err(|e| e.to_string());
+            let _ = tx.send(MaintWorkerMsg::Refreshed(res));
+        });
+    }
+
+    fn build_dev_ops_items(&self) -> Vec<DevOpsItem> {
+        let mut items = Vec::new();
+        for unit in &self.status.failed_user_units {
+            items.push(DevOpsItem::FailedUnit(unit.clone()));
+        }
+        for container in &self.status.containers {
+            items.push(DevOpsItem::Container(container.clone()));
+        }
+        for port in prioritized_ports(&self.status.listening_ports) {
+            items.push(DevOpsItem::Port(port.clone()));
+        }
+        items
+    }
+
+    fn open_dev_ops_overlay(&mut self) {
+        let items = self.build_dev_ops_items();
+        let mut state = TableState::default();
+        if !items.is_empty() {
+            state.select(Some(0));
+        }
+        self.overlay = Overlay::DevOps {
+            items,
+            state,
+            pending_confirm: None,
+        };
+    }
+
+    fn load_dev_ops_logs(&mut self, item: &DevOpsItem) {
+        if self.maint_rx.is_some() {
+            self.set_toast("◇ Loading another log stream...", false);
+            return;
+        }
+        let (title, subtitle, unit_or_box, is_unit) = match item {
+            DevOpsItem::FailedUnit(unit) => (
+                format!("UNIT LOG · {unit}"),
+                String::from("journalctl --user -n 80"),
+                unit.clone(),
+                true,
+            ),
+            DevOpsItem::Container(c) => (
+                format!("CONTAINER LOG · {}", c.name),
+                c.image.clone(),
+                c.name.clone(),
+                false,
+            ),
+            DevOpsItem::Port(p) => {
+                if let Some(pid) = p.pid
+                    && let Some(detail) = inspect_process(pid)
+                {
+                    self.overlay = Overlay::Inspect(detail);
+                } else {
+                    self.set_toast(
+                        format!("▲ No inspectable user PID for port :{}", p.port),
+                        true,
+                    );
+                }
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        self.set_toast(format!("◇ Reading logs for {unit_or_box}..."), false);
+        thread::spawn(move || {
+            let result = if is_unit {
+                read_unit_journal_logs(&unit_or_box, 80).map_err(|e| e.to_string())
+            } else {
+                read_podman_logs(&unit_or_box, 80).map_err(|e| e.to_string())
+            };
+            let _ = tx.send(MaintWorkerMsg::LogsLoaded {
+                title,
+                subtitle,
+                result,
+            });
+        });
+    }
+
+    fn run_dev_ops_action(&mut self, action: DevOpsAction) {
+        if self.maint_rx.is_some() {
+            self.set_toast("◇ Another service action is in flight...", false);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        match &action {
+            DevOpsAction::KillPortPid { pid, label } => {
+                self.set_toast(format!("◇ Stopping {label} (PID {pid})..."), false);
+            }
+            DevOpsAction::StopContainer(name) => {
+                self.set_toast(format!("◇ Stopping container {name}..."), false);
+            }
+            DevOpsAction::RestartUnit(unit) => {
+                self.set_toast(format!("◇ Restarting {unit}..."), false);
+            }
+            DevOpsAction::ResetFailedUnit(unit) => {
+                self.set_toast(format!("◇ Resetting failed state for {unit}..."), false);
+            }
+        }
+        thread::spawn(move || {
+            let res = match action {
+                DevOpsAction::KillPortPid { pid, label } => terminate_process(pid)
+                    .map(|()| format!("Sent SIGTERM to {label} (PID {pid})"))
+                    .map_err(|e| e.to_string()),
+                DevOpsAction::StopContainer(name) => {
+                    stop_podman_container(&name).map_err(|e| e.to_string())
+                }
+                DevOpsAction::RestartUnit(unit) => {
+                    restart_user_unit(&unit).map_err(|e| e.to_string())
+                }
+                DevOpsAction::ResetFailedUnit(unit) => {
+                    reset_failed_user_unit(&unit).map_err(|e| e.to_string())
+                }
+            };
+            let _ = tx.send(MaintWorkerMsg::ServiceActionDone(res));
+        });
+    }
+
+    fn open_alerts_overlay(&mut self) {
+        self.overlay = Overlay::AlertsConfig {
+            config: self.alert_config.clone(),
+            selected_row: 0,
+            dirty: false,
+        };
+    }
+
+    fn open_command_palette(&mut self) {
+        let mut state = TableState::default();
+        if !self.filtered_palette_items("").is_empty() {
+            state.select(Some(0));
+        }
+        self.overlay = Overlay::CommandPalette {
+            query: String::new(),
+            state,
+        };
+    }
+
+    fn filtered_palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        build_filtered_palette_items(
+            &self.projects,
+            &self.project_remotes,
+            self.selected_project().is_some(),
+            query,
+        )
+    }
+
+    fn execute_palette_item(
+        &mut self,
+        item: &PaletteItem,
+        store: Option<&HistoryStore>,
+        request_refresh: &mut bool,
+    ) {
+        self.overlay = Overlay::None;
+        match item.target {
+            PaletteTarget::Tab(tab) => self.switch_right_tab(tab, store),
+            PaletteTarget::HistorySubTab(sub) => {
+                self.history_tab = sub;
+                self.switch_right_tab(RightTab::History, store);
+            }
+            PaletteTarget::HistoryWindowCycle => {
+                self.history_window = self.history_window.next();
+                self.switch_right_tab(RightTab::History, store);
+            }
+            PaletteTarget::OpenBloatCurrent => {
+                if let Some(proj) = self.selected_project() {
+                    self.open_bloat_cleaner(proj.name, proj.path);
+                } else {
+                    let root = self
+                        .workspace_roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(default_workspace_root);
+                    self.open_bloat_cleaner(compact_home_path(&root), root);
+                }
+            }
+            PaletteTarget::OpenBloatWorkspace => {
+                let root = self
+                    .workspace_roots
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(default_workspace_root);
+                self.open_bloat_cleaner(compact_home_path(&root), root);
+            }
+            PaletteTarget::OpenMaintenance => self.open_maintenance_overlay(),
+            PaletteTarget::OpenDevOps => self.open_dev_ops_overlay(),
+            PaletteTarget::OpenAlerts => self.open_alerts_overlay(),
+            PaletteTarget::OpenHelp => self.overlay = Overlay::Help,
+            PaletteTarget::OpenWorkspaces => self.open_workspace_picker(),
+            PaletteTarget::AiSlash(cmd) => {
+                self.switch_right_tab(RightTab::AiChat, store);
+                self.chat_input = cmd.to_string();
+                self.chat_cursor = self.chat_input.chars().count();
+                self.submit_chat_input(store);
+            }
+            PaletteTarget::GitSyncProject(idx) => {
+                if let Some(proj) = self.projects.get(idx).cloned() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.trigger_git_sync(&proj);
+                }
+            }
+            PaletteTarget::RemoteSyncProject(idx) => {
+                if let Some(proj) = self.projects.get(idx).cloned() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.trigger_project_sync(&proj);
+                }
+            }
+            PaletteTarget::BloatScanProject(idx) => {
+                if let Some(proj) = self.projects.get(idx).cloned() {
+                    self.open_bloat_cleaner(proj.name, proj.path);
+                }
+            }
+            PaletteTarget::SortRam => {
+                self.sort_mode = SortMode::Memory;
+                self.switch_right_tab(RightTab::Processes, store);
+            }
+            PaletteTarget::SortCpu => {
+                self.sort_mode = SortMode::Cpu;
+                self.switch_right_tab(RightTab::Processes, store);
+            }
+            PaletteTarget::ToggleFilter => {
+                self.filter_active = true;
+            }
+            PaletteTarget::ForceRefresh => {
+                *request_refresh = true;
+                self.set_toast("◇ Refreshing live host metrics...", false);
+            }
+        }
+    }
+
+    fn poll_maint_worker(&mut self) -> bool {
+        let Some(ref rx) = self.maint_rx else {
+            return false;
+        };
+        let Ok(msg) = rx.try_recv() else {
+            return false;
+        };
+        self.maint_rx = None;
+        match msg {
+            MaintWorkerMsg::BloatScanned { root, result } => {
+                if let Overlay::BloatCleaner {
+                    root: overlay_root,
+                    scan,
+                    selected,
+                    state,
+                    pending_confirm,
+                    ..
+                } = &mut self.overlay
+                    && *overlay_root == root
+                {
+                    match result {
+                        Ok(report) => {
+                            *selected = report.entries.iter().map(|e| e.path.clone()).collect();
+                            if report.entries.is_empty() {
+                                state.select(None);
+                            } else {
+                                state.select(Some(0));
+                            }
+                            *pending_confirm = false;
+                            *scan = Some(report);
+                        }
+                        Err(err) => {
+                            self.overlay = Overlay::None;
+                            self.set_toast(format!("▲ Bloat scan failed: {err}"), true);
+                        }
+                    }
+                }
+            }
+            MaintWorkerMsg::BloatCleaned(result) => match result {
+                Ok(report) => {
+                    self.start_project_refresh(true);
+                    if report.errors.is_empty() {
+                        self.set_toast(
+                            format!(
+                                "✓ Removed {} artifact dir(s) · freed {}",
+                                report.removed_dirs,
+                                format_bytes(report.freed_bytes)
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.set_toast(
+                            format!(
+                                "▲ Freed {}, {} warning(s): {}",
+                                format_bytes(report.freed_bytes),
+                                report.errors.len(),
+                                report.errors[0]
+                            ),
+                            true,
+                        );
+                    }
+                }
+                Err(err) => self.set_toast(format!("▲ Bloat cleanup failed: {err}"), true),
+            },
+            MaintWorkerMsg::Refreshed(result) => match result {
+                Ok(rep) => {
+                    let mut parts = Vec::new();
+                    if rep.thumbnails_removed_files > 0 {
+                        parts.push(format!(
+                            "cleaned {} thumbnails ({})",
+                            rep.thumbnails_removed_files,
+                            format_bytes(rep.thumbnails_freed_bytes)
+                        ));
+                    }
+                    if rep.systemd_user_reloaded {
+                        parts.push(String::from("reloaded systemd --user"));
+                    }
+                    if rep.ram_caches_dropped {
+                        parts.push(String::from("dropped kernel caches"));
+                    }
+                    let summary = if parts.is_empty() {
+                        String::from("Workstation already clean")
+                    } else {
+                        parts.join(" · ")
+                    };
+                    self.set_toast(format!("✓ {summary}"), !rep.warnings.is_empty());
+                }
+                Err(err) => self.set_toast(format!("▲ Refresh failed: {err}"), true),
+            },
+            MaintWorkerMsg::LogsLoaded {
+                title,
+                subtitle,
+                result,
+            } => match result {
+                Ok(lines) => {
+                    let return_to = Box::new(self.overlay.clone());
+                    self.overlay = Overlay::LogView {
+                        title,
+                        subtitle,
+                        lines,
+                        scroll: 0,
+                        return_to,
+                    };
+                    self.toast = None;
+                }
+                Err(err) => self.set_toast(format!("▲ {err}"), true),
+            },
+            MaintWorkerMsg::ServiceActionDone(result) => match result {
+                Ok(msg) => {
+                    self.set_toast(format!("✓ {msg}"), false);
+                    if matches!(self.overlay, Overlay::DevOps { .. }) {
+                        self.open_dev_ops_overlay();
+                    }
+                }
+                Err(err) => self.set_toast(format!("▲ {err}"), true),
+            },
+        }
+        true
     }
 
     fn poll_sync_worker(&mut self, store: Option<&HistoryStore>) {
@@ -2204,6 +2824,7 @@ impl App {
             self.gpu_history.pop_front();
         }
         self.gpu_history.push_back(sample);
+        self.refresh_alerts(true);
     }
 
     fn update(&mut self, next: SystemStatus) {
@@ -2231,6 +2852,7 @@ impl App {
         self.status = next;
         self.tick_count = self.tick_count.saturating_add(1);
         self.record_history();
+        self.refresh_alerts(true);
         self.clamp_selection();
         if let Some(ref toast) = self.toast
             && toast.shown_at.elapsed() >= TOAST_DURATION
@@ -2825,10 +3447,16 @@ fn event_loop(
         let was_busy = app.chat_thinking
             || app.sync_rx.is_some()
             || app.project_scan_rx.is_some()
+            || app.maint_rx.is_some()
             || app.chat_typing.is_some()
             || app.is_animating();
+        let mut force_refresh = false;
         app.poll_ai_reply(store);
         app.poll_sync_worker(store);
+        if app.poll_maint_worker() {
+            needs_redraw = true;
+            force_refresh = true;
+        }
         if app.poll_project_scan() {
             needs_redraw = true;
         }
@@ -2837,6 +3465,7 @@ fn event_loop(
         let is_busy = app.chat_thinking
             || app.sync_rx.is_some()
             || app.project_scan_rx.is_some()
+            || app.maint_rx.is_some()
             || app.chat_typing.is_some()
             || app.is_animating();
         if was_busy || is_busy {
@@ -2855,7 +3484,11 @@ fn event_loop(
             tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
         } else if telemetry_in_flight {
             Duration::from_millis(25)
-        } else if app.chat_thinking || app.sync_rx.is_some() || app.project_scan_rx.is_some() {
+        } else if app.chat_thinking
+            || app.sync_rx.is_some()
+            || app.project_scan_rx.is_some()
+            || app.maint_rx.is_some()
+        {
             tick_remaining.min(Duration::from_millis(100))
         } else {
             tick_remaining.min(Duration::from_millis(250))
@@ -2863,7 +3496,6 @@ fn event_loop(
 
         if event::poll(timeout)? {
             let mut should_exit = false;
-            let mut force_refresh = false;
             // Drain all queued input events before redrawing so fast typing never lags behind.
             loop {
                 match event::read()? {
@@ -2874,6 +3506,15 @@ fn event_loop(
                         {
                             should_exit = true;
                             break;
+                        }
+                        if key.code == KeyCode::Char('k')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            app.open_command_palette();
+                            if !event::poll(Duration::ZERO)? {
+                                break;
+                            }
+                            continue;
                         }
                         let mut req_refresh = false;
                         if handle_key(app, store, key.code, &mut req_refresh) {
@@ -2896,15 +3537,16 @@ fn event_loop(
             if should_exit {
                 break;
             }
-            if force_refresh && !telemetry_in_flight {
-                if telemetry_tx
-                    .send(TelemetryCmd::Sample { refresh_slow: true })
-                    .is_ok()
-                {
-                    telemetry_in_flight = true;
-                }
-                last_tick = Instant::now();
+        }
+
+        if force_refresh && !telemetry_in_flight {
+            if telemetry_tx
+                .send(TelemetryCmd::Sample { refresh_slow: true })
+                .is_ok()
+            {
+                telemetry_in_flight = true;
             }
+            last_tick = Instant::now();
         }
 
         if !telemetry_in_flight && last_tick.elapsed() >= app.interval() {
@@ -2939,6 +3581,7 @@ fn handle_key(
     code: KeyCode,
     request_refresh: &mut bool,
 ) -> bool {
+    let has_selected_project = app.selected_project().is_some();
     match &mut app.overlay {
         Overlay::ConfirmKill { pid, name } => {
             let (pid, name) = (*pid, name.clone());
@@ -3482,6 +4125,12 @@ fn handle_key(
             scroll,
             return_to,
             ..
+        }
+        | Overlay::LogView {
+            lines,
+            scroll,
+            return_to,
+            ..
         } => {
             let max_scroll = lines.len().saturating_sub(1) as u16;
             match code {
@@ -3792,6 +4441,334 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::BloatCleaner {
+            root,
+            scan,
+            selected,
+            state,
+            pending_confirm,
+            scope_label,
+        } => {
+            if *pending_confirm {
+                match code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        if let Some(scan_rep) = scan.clone() {
+                            let picked = selected.clone();
+                            app.clean_selected_bloat(scan_rep, picked);
+                        } else {
+                            *pending_confirm = false;
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        *pending_confirm = false;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            let len = scan.as_ref().map_or(0, |s| s.entries.len());
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Char('w') => {
+                    let next_root = app
+                        .workspace_roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(default_workspace_root);
+                    if *root != next_root {
+                        app.open_bloat_cleaner(compact_home_path(&next_root), next_root);
+                    }
+                }
+                KeyCode::Char('r') => {
+                    let (lbl, r) = (scope_label.clone(), root.clone());
+                    app.open_bloat_cleaner(lbl, r);
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(rep) = scan.as_ref()
+                        && let Some(idx) = state.selected()
+                        && let Some(entry) = rep.entries.get(idx)
+                        && !selected.remove(&entry.path)
+                    {
+                        selected.insert(entry.path.clone());
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(rep) = scan.as_ref() {
+                        if selected.len() == rep.entries.len() {
+                            selected.clear();
+                        } else {
+                            *selected = rep.entries.iter().map(|e| e.path.clone()).collect();
+                        }
+                    }
+                }
+                KeyCode::Char('c') | KeyCode::Enter if len > 0 => {
+                    if selected.is_empty() {
+                        app.set_toast("▲ Select at least one artifact directory ([Space])", true);
+                    } else {
+                        *pending_confirm = true;
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::Maintenance {
+            options,
+            plan,
+            selected_row,
+            pending_confirm,
+        } => {
+            if *pending_confirm {
+                match code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        let exec_plan = plan.clone();
+                        app.run_maintenance_refresh(exec_plan);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        *pending_confirm = false;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected_row = (*selected_row + 1).min(2);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected_row = selected_row.saturating_sub(1);
+                }
+                KeyCode::Char(' ') => {
+                    match *selected_row {
+                        0 => options.clean_thumbnails = !options.clean_thumbnails,
+                        1 => options.reload_systemd_user = !options.reload_systemd_user,
+                        _ => options.drop_ram_caches = !options.drop_ram_caches,
+                    }
+                    *plan = plan_refresh(*options);
+                }
+                KeyCode::Char('r') | KeyCode::Enter => {
+                    *pending_confirm = true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::DevOps {
+            items,
+            state,
+            pending_confirm,
+        } => {
+            if let Some(act) = pending_confirm.clone() {
+                match code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        *pending_confirm = None;
+                        app.run_dev_ops_action(act);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        *pending_confirm = None;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            let len = items.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if let Some(item) = state.selected().and_then(|i| items.get(i)).cloned() {
+                        app.load_dev_ops_logs(&item);
+                    }
+                }
+                KeyCode::Char('x') => {
+                    let mut no_pid_port = None;
+                    if let Some(item) = state.selected().and_then(|i| items.get(i)) {
+                        match item {
+                            DevOpsItem::Port(p) => {
+                                if let Some(pid) = p.pid {
+                                    let label = p
+                                        .process
+                                        .clone()
+                                        .unwrap_or_else(|| format!("port :{}", p.port));
+                                    *pending_confirm =
+                                        Some(DevOpsAction::KillPortPid { pid, label });
+                                } else {
+                                    no_pid_port = Some(p.port);
+                                }
+                            }
+                            DevOpsItem::Container(c) => {
+                                *pending_confirm =
+                                    Some(DevOpsAction::StopContainer(c.name.clone()));
+                            }
+                            DevOpsItem::FailedUnit(u) => {
+                                *pending_confirm = Some(DevOpsAction::ResetFailedUnit(u.clone()));
+                            }
+                        }
+                    }
+                    if let Some(port) = no_pid_port {
+                        app.set_toast(format!("▲ No owning PID visible for port :{port}"), true);
+                    }
+                }
+                KeyCode::Char('R') => {
+                    if let Some(DevOpsItem::FailedUnit(u)) =
+                        state.selected().and_then(|i| items.get(i))
+                    {
+                        *pending_confirm = Some(DevOpsAction::RestartUnit(u.clone()));
+                    }
+                }
+                KeyCode::Char('r') => {
+                    *request_refresh = true;
+                    app.open_dev_ops_overlay();
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::AlertsConfig {
+            config,
+            selected_row,
+            dirty,
+        } => {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected_row = (*selected_row + 1).min(6);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected_row = selected_row.saturating_sub(1);
+                }
+                KeyCode::Left
+                | KeyCode::Char('-')
+                | KeyCode::Right
+                | KeyCode::Char('+')
+                | KeyCode::Char('=')
+                | KeyCode::Char(' ') => {
+                    let up = matches!(
+                        code,
+                        KeyCode::Right
+                            | KeyCode::Char('+')
+                            | KeyCode::Char('=')
+                            | KeyCode::Char(' ')
+                    );
+                    let delta = if up { 5.0 } else { -5.0 };
+                    match *selected_row {
+                        0 => config.cpu_percent = (config.cpu_percent + delta).clamp(20.0, 99.0),
+                        1 => config.ram_percent = (config.ram_percent + delta).clamp(20.0, 99.0),
+                        2 => config.cpu_temp_c = (config.cpu_temp_c + delta).clamp(50.0, 105.0),
+                        3 => config.swap_percent = (config.swap_percent + delta).clamp(20.0, 99.0),
+                        4 => config.disk_percent = (config.disk_percent + delta).clamp(30.0, 99.0),
+                        5 => config.gpu_temp_c = (config.gpu_temp_c + delta).clamp(50.0, 110.0),
+                        _ => config.desktop_notify = !config.desktop_notify,
+                    }
+                    *dirty = true;
+                }
+                KeyCode::Char('s') | KeyCode::Enter => {
+                    let saved = config.clone();
+                    match save_alert_config(&saved) {
+                        Ok(()) => {
+                            app.alert_config = saved;
+                            app.refresh_alerts(false);
+                            app.overlay = Overlay::None;
+                            app.set_toast("✓ Saved alert thresholds", false);
+                        }
+                        Err(err) => {
+                            app.set_toast(format!("▲ Failed to save alerts: {err}"), true);
+                        }
+                    }
+                }
+                KeyCode::Char('R') => {
+                    *config = AlertConfig::default();
+                    *dirty = true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::CommandPalette { query, state } => {
+            let matches = build_filtered_palette_items(
+                &app.projects,
+                &app.project_remotes,
+                has_selected_project,
+                query,
+            );
+            let len = matches.len();
+            match code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down => {
+                    if len > 0 {
+                        let cur = state.selected().unwrap_or(0);
+                        state.select(Some((cur + 1).min(len - 1)));
+                    }
+                }
+                KeyCode::Up => {
+                    if len > 0 {
+                        let cur = state.selected().unwrap_or(0);
+                        state.select(Some(cur.saturating_sub(1)));
+                    }
+                }
+                KeyCode::Enter => {
+                    let chosen = state
+                        .selected()
+                        .and_then(|idx| matches.get(idx))
+                        .or_else(|| matches.first());
+                    if let Some(item) = chosen {
+                        app.execute_palette_item(item, store, request_refresh);
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    let next_len = build_filtered_palette_items(
+                        &app.projects,
+                        &app.project_remotes,
+                        has_selected_project,
+                        query,
+                    )
+                    .len();
+                    clamp_table_selection(state, next_len);
+                }
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    query.push(ch);
+                    let next_len = build_filtered_palette_items(
+                        &app.projects,
+                        &app.project_remotes,
+                        has_selected_project,
+                        query,
+                    )
+                    .len();
+                    state.select((next_len > 0).then_some(0));
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
     }
 
@@ -3865,6 +4842,7 @@ fn handle_key(
                 app.filter_active = false;
                 app.clamp_selection();
                 app.clamp_project_selection();
+                app.clamp_history_selection();
             }
             KeyCode::Enter => {
                 app.filter_active = false;
@@ -3873,11 +4851,13 @@ fn handle_key(
                 app.filter_query.pop();
                 app.clamp_selection();
                 app.clamp_project_selection();
+                app.clamp_history_selection();
             }
             KeyCode::Char(ch) if !ch.is_control() => {
                 app.filter_query.push(ch);
                 app.clamp_selection();
                 app.clamp_project_selection();
+                app.clamp_history_selection();
             }
             _ => {}
         }
@@ -3891,6 +4871,7 @@ fn handle_key(
                 app.filter_query.clear();
                 app.clamp_selection();
                 app.clamp_project_selection();
+                app.clamp_history_selection();
             } else {
                 return true;
             }
@@ -3934,6 +4915,26 @@ fn handle_key(
         }
         KeyCode::Char('?') | KeyCode::F(1) => {
             app.overlay = Overlay::Help;
+        }
+        KeyCode::Char(':') => {
+            app.open_command_palette();
+        }
+        KeyCode::Char('o') => {
+            app.open_dev_ops_overlay();
+        }
+        KeyCode::Char('!') => {
+            app.open_alerts_overlay();
+        }
+        KeyCode::Char('B') => {
+            let root = app
+                .workspace_roots
+                .first()
+                .cloned()
+                .unwrap_or_else(default_workspace_root);
+            app.open_bloat_cleaner(compact_home_path(&root), root);
+        }
+        KeyCode::Char('M') => {
+            app.open_maintenance_overlay();
         }
         KeyCode::Char('/') => {
             app.filter_active = true;
@@ -3997,8 +4998,16 @@ fn handle_key(
                     }
                 }
             }
-            RightTab::Gpu | RightTab::AiChat | RightTab::History => {}
+            RightTab::History => {
+                app.ask_ai_about_selected_history(store);
+            }
+            RightTab::Gpu | RightTab::AiChat => {}
         },
+        KeyCode::Char('b') if app.right_tab == RightTab::Projects => {
+            if let Some(proj) = app.selected_project() {
+                app.open_bloat_cleaner(proj.name, proj.path);
+            }
+        }
         KeyCode::Char('x') if app.right_tab == RightTab::Processes => {
             if let Some(proc_) = app.selected_process() {
                 app.overlay = Overlay::ConfirmKill {
@@ -4140,6 +5149,7 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_footer_bar(frame, root[3], app);
 
+    let has_selected_project = app.selected_project().is_some();
     match &mut app.overlay {
         Overlay::None => {}
         Overlay::Inspect(detail) => {
@@ -4274,6 +5284,66 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         Overlay::EffortPicker { state } => {
             draw_effort_picker_overlay(frame, area, app.chat_effort, state);
         }
+        Overlay::BloatCleaner {
+            scope_label,
+            scan,
+            selected,
+            state,
+            pending_confirm,
+            ..
+        } => {
+            draw_bloat_cleaner_overlay(
+                frame,
+                area,
+                scope_label,
+                scan.as_ref(),
+                selected,
+                state,
+                *pending_confirm,
+                app.anim_frame,
+            );
+        }
+        Overlay::Maintenance {
+            options,
+            plan,
+            selected_row,
+            pending_confirm,
+        } => {
+            draw_maintenance_overlay(frame, area, *options, plan, *selected_row, *pending_confirm);
+        }
+        Overlay::DevOps {
+            items,
+            state,
+            pending_confirm,
+        } => {
+            draw_dev_ops_overlay(frame, area, items, state, pending_confirm.as_ref());
+        }
+        Overlay::LogView {
+            title,
+            subtitle,
+            lines,
+            scroll,
+            ..
+        } => {
+            draw_text_viewer_overlay(frame, area, "LOGS", title, subtitle, lines, *scroll, false);
+        }
+        Overlay::AlertsConfig {
+            config,
+            selected_row,
+            dirty,
+        } => {
+            let active = evaluate_alerts(&app.status, &app.gpus, config);
+            draw_alerts_config_overlay(frame, area, config, &active, *selected_row, *dirty);
+        }
+        Overlay::CommandPalette { query, state } => {
+            let items = build_filtered_palette_items(
+                &app.projects,
+                &app.project_remotes,
+                has_selected_project,
+                query,
+            );
+            draw_command_palette_overlay(frame, area, query, &items, state);
+        }
     }
 
     if let Some(progress) = entrance_progress {
@@ -4331,7 +5401,24 @@ fn apply_pixel_reveal(buf: &mut ratatui::buffer::Buffer, area: Rect, progress: f
 
 fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let os_clean = clean_os_name(&app.status.os_version);
-    let health = if app.status.failed_user_units.is_empty() {
+    let health = if !app.active_alerts.is_empty() {
+        let lbl = if app.active_alerts.len() == 1 {
+            format!(" ▲ {} ", app.active_alerts[0].label)
+        } else {
+            format!(
+                " ▲ {} ALERTS ({}) ",
+                app.active_alerts.len(),
+                app.active_alerts[0].label
+            )
+        };
+        Span::styled(
+            lbl,
+            Style::default()
+                .fg(CANVAS)
+                .bg(CORAL)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.status.failed_user_units.is_empty() {
         Span::styled(
             " ● HEALTHY ",
             Style::default()
@@ -4387,7 +5474,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(38)])
+        .constraints([Constraint::Min(20), Constraint::Length(44)])
         .split(area);
     frame.render_widget(Paragraph::new(left), cols[0]);
     frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
@@ -6345,8 +7432,8 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(" ", Style::default().bg(FOREST)),
         key("?"),
         desc("feature hints & commands"),
-        key("F1"),
-        desc("help"),
+        key("Ctrl+K / :"),
+        desc("palette"),
         key("q"),
         desc("quit"),
     ]);
@@ -8198,6 +9285,29 @@ fn draw_file_diff_overlay(
     lines: &[String],
     scroll: u16,
 ) {
+    draw_text_viewer_overlay(
+        frame,
+        area,
+        "FILE DIFF",
+        file_title,
+        subtitle,
+        lines,
+        scroll,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_viewer_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    kind_label: &str,
+    item_title: &str,
+    subtitle: &str,
+    lines: &[String],
+    scroll: u16,
+    highlight_diff: bool,
+) {
     let w = area.width.saturating_sub(4).clamp(60, 104);
     let h = area.height.saturating_sub(4).clamp(12, 28);
     let popup = centered_fixed_rect(w, h, area);
@@ -8205,7 +9315,7 @@ fn draw_file_diff_overlay(
 
     let title = Line::from(vec![
         Span::styled(
-            format!(" ◆ FILE DIFF · {} ", truncate(file_title, 44)),
+            format!(" ◆ {kind_label} · {} ", truncate(item_title, 44)),
             Style::default()
                 .fg(FOREST)
                 .bg(BUTTER)
@@ -8239,18 +9349,29 @@ fn draw_file_diff_overlay(
     let styled_lines: Vec<Line<'_>> = lines
         .iter()
         .map(|raw| {
-            let style = if raw.starts_with("=== ") {
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)
-            } else if raw.starts_with("+++ ") || raw.starts_with("--- ") {
-                Style::default().fg(SAGE).add_modifier(Modifier::BOLD)
-            } else if raw.starts_with("@@") {
-                Style::default().fg(BUTTER)
-            } else if raw.starts_with('+') {
-                Style::default().fg(MINT)
-            } else if raw.starts_with('-') {
-                Style::default().fg(CORAL)
+            let style = if highlight_diff {
+                if raw.starts_with("=== ") {
+                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)
+                } else if raw.starts_with("+++ ") || raw.starts_with("--- ") {
+                    Style::default().fg(SAGE).add_modifier(Modifier::BOLD)
+                } else if raw.starts_with("@@") {
+                    Style::default().fg(BUTTER)
+                } else if raw.starts_with('+') {
+                    Style::default().fg(MINT)
+                } else if raw.starts_with('-') {
+                    Style::default().fg(CORAL)
+                } else {
+                    Style::default().fg(Color::Rgb(220, 232, 228))
+                }
             } else {
-                Style::default().fg(Color::Rgb(220, 232, 228))
+                let lower = raw.to_ascii_lowercase();
+                if lower.contains("error") || lower.contains("failed") || lower.contains("fatal") {
+                    Style::default().fg(CORAL)
+                } else if lower.contains("warn") {
+                    Style::default().fg(AMBER)
+                } else {
+                    Style::default().fg(Color::Rgb(220, 232, 228))
+                }
             };
             Line::from(Span::styled(raw.as_str(), style))
         })
@@ -8259,9 +9380,59 @@ fn draw_file_diff_overlay(
     frame.render_widget(Paragraph::new(styled_lines).scroll((scroll, 0)), inner);
 }
 
+fn filter_history_snapshots<'a>(
+    report: Option<&'a HistoryReport>,
+    query: &str,
+) -> Vec<&'a cremlyn_core::SnapshotRecord> {
+    let Some(rep) = report else {
+        return Vec::new();
+    };
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return rep.snapshots.iter().collect();
+    }
+    rep.snapshots
+        .iter()
+        .filter(|snap| {
+            let note = snap.note.as_deref().unwrap_or("");
+            let proc_name = snap.top_process_name.as_deref().unwrap_or("");
+            let age = format_relative_age(snap.captured_at);
+            note.to_ascii_lowercase().contains(&q)
+                || proc_name.to_ascii_lowercase().contains(&q)
+                || age.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+fn filter_history_activities<'a>(
+    activities: &'a [SyncActivityRecord],
+    query: &str,
+) -> Vec<&'a SyncActivityRecord> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return activities.iter().collect();
+    }
+    activities
+        .iter()
+        .filter(|act| {
+            act.project_name.to_ascii_lowercase().contains(&q)
+                || act.kind.short_tag().to_ascii_lowercase().contains(&q)
+                || act.kind.as_str().to_ascii_lowercase().contains(&q)
+                || act.target.to_ascii_lowercase().contains(&q)
+                || act.summary.to_ascii_lowercase().contains(&q)
+                || act
+                    .files
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
 fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let tab = app.history_tab;
     let window = app.history_window;
+    let filtered_snaps = filter_history_snapshots(app.history_report.as_ref(), &app.filter_query);
+    let filtered_acts = filter_history_activities(&app.history_activities, &app.filter_query);
 
     let tab_pill = |label: &str, active: bool| -> Span<'static> {
         if active {
@@ -8299,27 +9470,41 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 .bg(AMBER)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if !app.history_activities.is_empty() {
+    } else if !filtered_acts.is_empty() {
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
-            format!(" {} events ", app.history_activities.len()),
+            format!(" {} events ", filtered_acts.len()),
             Style::default().fg(SAGE),
+        ));
+    }
+    if app.filter_active || !app.filter_query.is_empty() {
+        let cursor = if app.filter_active { "█" } else { "" };
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" /{}{cursor} ", app.filter_query),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
     let status_note = match tab {
         HistoryTab::Vitals => {
-            let count = app.history_report.as_ref().map_or(0, |r| r.snapshots.len());
-            format!(" {} · {count} snaps · ←/→ switch ", window.label())
+            format!(
+                " {} · {} snaps · [↵] ask AI · ←/→ switch ",
+                window.label(),
+                filtered_snaps.len()
+            )
         }
         HistoryTab::SyncLog => {
-            let total = app.history_activities.len();
+            let total = filtered_acts.len();
             let pos = if total == 0 {
                 0
             } else {
                 app.history_sync_state.selected().unwrap_or(0) + 1
             };
-            format!(" {pos}/{total} events · ←/→ switch ")
+            format!(" {pos}/{total} events · [↵] ask AI · [/] filter ")
         }
     };
 
@@ -8338,6 +9523,7 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 inner,
                 window,
                 app.history_report.as_ref(),
+                &filtered_snaps,
                 &mut app.history_vitals_state,
             );
         }
@@ -8345,7 +9531,7 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             draw_history_sync_log_tab(
                 frame,
                 inner,
-                &app.history_activities,
+                &filtered_acts,
                 &mut app.history_sync_state,
                 app.history_file_scroll,
             );
@@ -8354,8 +9540,8 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.saturating_sub(4).clamp(66, 94);
-    let h = area.height.saturating_sub(4).clamp(20, 27);
+    let w = area.width.saturating_sub(4).clamp(68, 98);
+    let h = area.height.saturating_sub(4).clamp(22, 29);
     let popup = centered_fixed_rect(w, h, area);
     frame.render_widget(Clear, popup);
 
@@ -8402,22 +9588,19 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
 
     let left_lines = vec![
         section("TABS & GLOBAL"),
-        row("1 / p", "Processes view"),
-        row("2 / v", "GPU telemetry view"),
-        row("3 / e", "Dev Projects & sync view"),
-        row("4 / a", "Gemini AI Chat view"),
-        row("5 / h", "History & Sync Log view"),
-        row("Tab", "Cycle right tabs"),
-        row("/", "Filter active list"),
-        row("+ / -", "Faster / slower refresh"),
-        row("r", "Refresh metrics / reload"),
-        row("? / F1", "Show this commands overlay"),
+        row("1-5 / Tab", "Switch Processes, GPU, Projects, AI, History"),
+        row("Ctrl+K / :", "Open fuzzy Command Palette"),
+        row("o", "Dev Services (ports, containers, failed units)"),
+        row("!", "Alerts & thresholds / top offenders"),
+        row("B / M", "Workspace bloat cleaner / Maintenance refresh"),
+        row("/", "Filter Processes, Projects, or History"),
+        row("+ / - / r", "Refresh speed / reload metrics"),
+        row("? / F1", "Open this shortcuts overlay"),
         row("q", "Quit Cremlyn"),
         Line::raw(""),
         section("PROCESSES (1) & GPU (2)"),
-        row("↑↓ / j k", "Move process selection"),
-        row("Enter", "Inspect process details"),
-        row("x", "Kill selected process"),
+        row("↑↓ / j k", "Move selection"),
+        row("Enter / x", "Inspect details / kill process"),
         row("m / c", "Sort by RAM / CPU"),
         row("← / →", "Switch GPU adapter"),
     ];
@@ -8425,16 +9608,14 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let right_lines = vec![
         section("DEV PROJECTS (3)"),
         row("Enter", "Inspect / reopen diff"),
-        row("g", "Git status & sync"),
-        row("s", "Remote SFTP/FTP sync"),
-        row("f", "Manage watched folders"),
+        row("g / s", "Git sync / Remote SFTP-FTP sync"),
+        row("b / f", "Project bloat cleaner / watched folders"),
         row("Sync keys", "Space pick · i ignore · d diff"),
         Line::raw(""),
         section("HISTORY (5)"),
-        row("← / →", "Toggle Vitals / Sync Log"),
-        row("w", "Cycle 24h / 7d / 30d window"),
-        row("↑↓ / j k", "Select snapshot or event"),
-        row("PgUp / Dn", "Scroll affected files"),
+        row("← / → / w", "Vitals / Sync Log · 24h / 7d / 30d"),
+        row("Enter", "Send selected event/spike to AI Chat"),
+        row("PgUp / Dn", "Scroll affected files list"),
         Line::raw(""),
         section("AI CHAT (4)"),
         row("/diag", "Analyze live system state"),
@@ -8455,11 +9636,882 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(right_lines), cols[1]);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_bloat_cleaner_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scope_label: &str,
+    scan: Option<&BloatScan>,
+    selected: &HashSet<PathBuf>,
+    state: &mut TableState,
+    pending_confirm: bool,
+    anim_frame: usize,
+) {
+    let w = area.width.saturating_sub(4).clamp(66, 102);
+    let h = area.height.saturating_sub(4).clamp(16, 26);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let selected_bytes: u64 = scan.map_or(0, |rep| {
+        rep.entries
+            .iter()
+            .filter(|e| selected.contains(&e.path))
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes))
+    });
+    let mut title_spans = vec![
+        Span::styled(
+            format!(" ◆ BLOAT CLEANER · {} ", truncate(scope_label, 24)),
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+    if let Some(rep) = scan {
+        title_spans.push(Span::styled(
+            format!(
+                "{} dir(s) · {} reclaimable ",
+                selected.len(),
+                format_bytes(selected_bytes)
+            ),
+            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+        ));
+        title_spans.push(Span::styled(
+            format!("({} total)", format_bytes(rep.total_bytes)),
+            Style::default().fg(SAGE),
+        ));
+    }
+
+    let footer_text = if pending_confirm {
+        format!(
+            " ▲ DELETE {} selected dir(s) ({})?  [y/Enter] confirm · [Esc/n] cancel ",
+            selected.len(),
+            format_bytes(selected_bytes)
+        )
+    } else {
+        String::from(
+            " [Space] toggle · [a] all · [c/Enter] clean · [w] all workspaces · [r] rescan · [Esc] close ",
+        )
+    };
+    let footer_style = if pending_confirm {
+        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(SAGE)
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if pending_confirm { CORAL } else { BUTTER }))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(title_spans))
+        .title_bottom(
+            Line::from(Span::styled(footer_text, footer_style)).alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let Some(rep) = scan else {
+        let wave = DIAMOND_WAVE[anim_frame % DIAMOND_WAVE.len()];
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled(format!("  {wave} "), Style::default().fg(BUTTER)),
+                    Span::styled(
+                        "Scanning regenerable build artifacts (node_modules, target, build, .venv)...",
+                        Style::default().fg(SAGE),
+                    ),
+                ]),
+            ]),
+            inner,
+        );
+        return;
+    };
+
+    if rep.entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  ✓ No marker-verified build bloat found under {}.",
+                        compact_home_path(&rep.root)
+                    ),
+                    Style::default().fg(MINT),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = rep
+        .entries
+        .iter()
+        .map(|entry| {
+            let checked = selected.contains(&entry.path);
+            let box_cell = if checked {
+                Cell::from(" [✓]").style(Style::default().fg(MINT).add_modifier(Modifier::BOLD))
+            } else {
+                Cell::from(" [ ]").style(Style::default().fg(SAGE))
+            };
+            let rel = entry
+                .path
+                .strip_prefix(&rep.root)
+                .ok()
+                .map(|p| p.display().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| compact_home_path(&entry.path));
+            Row::new(vec![
+                box_cell,
+                Cell::from(truncate(&entry.project, 18)).style(Style::default().fg(BUTTER)),
+                Cell::from(entry.kind.label()).style(Style::default().fg(MINT)),
+                Cell::from(format!("{:>7}", entry.file_count)).style(Style::default().fg(SAGE)),
+                Cell::from(format!("{:>10}", format_bytes(entry.size_bytes)))
+                    .style(Style::default().fg(AMBER)),
+                Cell::from(truncate(&rel, 36)).style(Style::default().fg(SAGE)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from(" SEL"),
+        Cell::from("PROJECT"),
+        Cell::from("KIND"),
+        Cell::from("  FILES"),
+        Cell::from("      SIZE"),
+        Cell::from("PATH"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(5),
+            Constraint::Length(19),
+            Constraint::Length(14),
+            Constraint::Length(8),
+            Constraint::Length(11),
+            Constraint::Min(18),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, inner, state);
+}
+
+fn draw_maintenance_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    options: RefreshOptions,
+    plan: &RefreshPlan,
+    selected_row: usize,
+    pending_confirm: bool,
+) {
+    let w = area.width.saturating_sub(6).clamp(62, 86);
+    let h = area.height.saturating_sub(6).clamp(16, 23);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let footer_text = if pending_confirm {
+        " ▲ Run planned actions now?  [y/Enter] execute · [Esc/n] cancel "
+    } else {
+        " [↑↓] choose · [Space] toggle · [r/Enter] preview & run · [Esc] close "
+    };
+    let footer_style = if pending_confirm {
+        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(SAGE)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if pending_confirm { CORAL } else { BUTTER }))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(Span::styled(
+            " ◆ WORKSTATION MAINTENANCE & REFRESH ",
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(
+            Line::from(Span::styled(footer_text, footer_style)).alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let toggle_line = |idx: usize, checked: bool, label: &str, meta: String| {
+        let mark = if checked { "[✓]" } else { "[ ]" };
+        let marker = if idx == selected_row { "▸ " } else { "  " };
+        let bg = if idx == selected_row { FOREST } else { CANVAS };
+        Line::from(vec![
+            Span::styled(
+                format!("{marker}{mark} {label:<30} "),
+                Style::default()
+                    .fg(if idx == selected_row { BUTTER } else { SAGE })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(meta, Style::default().fg(MINT).bg(bg)),
+        ])
+    };
+
+    let mem_pct = ratio_percent(
+        plan.memory_before.used_bytes,
+        plan.memory_before.total_bytes,
+    );
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("  RAM Usage: ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{} / {} ({mem_pct:.0}%)",
+                    format_bytes(plan.memory_before.used_bytes),
+                    format_bytes(plan.memory_before.total_bytes)
+                ),
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · cache {}", format_bytes(plan.memory_before.cached_bytes)),
+                Style::default().fg(SAGE),
+            ),
+        ]),
+        Line::raw(""),
+        toggle_line(
+            0,
+            options.clean_thumbnails,
+            "Clean thumbnail cache",
+            format!(
+                "{} file(s), {}",
+                plan.thumbnail_file_count,
+                format_bytes(plan.thumbnail_cache_bytes)
+            ),
+        ),
+        toggle_line(
+            1,
+            options.reload_systemd_user,
+            "Reload systemd --user daemon",
+            format!("{} failed unit(s)", plan.failed_user_units.len()),
+        ),
+        toggle_line(
+            2,
+            options.drop_ram_caches,
+            "Drop kernel RAM caches",
+            String::from(if options.drop_ram_caches {
+                "requires sudo/pkexec"
+            } else {
+                "optional (privileged)"
+            }),
+        ),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "  Planned Impact Preview:",
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    for act in &plan.actions {
+        let tag = if act.requires_elevation {
+            "[root] "
+        } else {
+            "· "
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("    {tag}"),
+                Style::default().fg(if act.requires_elevation { CORAL } else { MINT }),
+            ),
+            Span::styled(act.summary.clone(), Style::default().fg(SAGE)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_dev_ops_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    items: &[DevOpsItem],
+    state: &mut TableState,
+    pending_confirm: Option<&DevOpsAction>,
+) {
+    let w = area.width.saturating_sub(4).clamp(68, 104);
+    let h = area.height.saturating_sub(4).clamp(16, 26);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let footer_text = match pending_confirm {
+        Some(DevOpsAction::KillPortPid { pid, label }) => {
+            format!(" ▲ Send SIGTERM to {label} (PID {pid})?  [y/Enter] confirm · [Esc/n] cancel ")
+        }
+        Some(DevOpsAction::StopContainer(name)) => {
+            format!(" ▲ Stop Podman container `{name}`?  [y/Enter] confirm · [Esc/n] cancel ")
+        }
+        Some(DevOpsAction::RestartUnit(unit)) => {
+            format!(" ▲ Restart user unit `{unit}`?  [y/Enter] confirm · [Esc/n] cancel ")
+        }
+        Some(DevOpsAction::ResetFailedUnit(unit)) => {
+            format!(" ▲ Reset failed state for `{unit}`?  [y/Enter] confirm · [Esc/n] cancel ")
+        }
+        None => String::from(
+            " [Enter/l] logs/inspect · [x] kill/stop/reset · [R] restart unit · [r] refresh · [Esc] close ",
+        ),
+    };
+    let footer_style = if pending_confirm.is_some() {
+        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(SAGE)
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if pending_confirm.is_some() {
+            CORAL
+        } else {
+            BUTTER
+        }))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(vec![
+            Span::styled(
+                " ◆ DEV SERVICES · UNITS · CONTAINERS · PORTS ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {} items ", items.len()),
+                Style::default().fg(SAGE),
+            ),
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(footer_text, footer_style)).alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  ✓ No failed user units, running containers, or listening TCP ports detected.",
+                    Style::default().fg(MINT),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = items
+        .iter()
+        .map(|item| match item {
+            DevOpsItem::FailedUnit(unit) => Row::new(vec![
+                Cell::from(" UNIT FAIL")
+                    .style(Style::default().fg(CORAL).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(unit, 26)).style(Style::default().fg(BUTTER)),
+                Cell::from("systemd --user").style(Style::default().fg(AMBER)),
+                Cell::from("Enter logs · R restart · x reset").style(Style::default().fg(SAGE)),
+            ]),
+            DevOpsItem::Container(c) => Row::new(vec![
+                Cell::from(if c.is_toolbox { " TOOLBOX" } else { " PODMAN" })
+                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
+                Cell::from(truncate(&c.name, 26)).style(Style::default().fg(BUTTER)),
+                Cell::from(truncate(&c.status, 18)).style(Style::default().fg(SAGE)),
+                Cell::from(format!("{} · Enter logs · x stop", truncate(&c.image, 22)))
+                    .style(Style::default().fg(SAGE)),
+            ]),
+            DevOpsItem::Port(p) => {
+                let owner = p
+                    .process
+                    .as_deref()
+                    .unwrap_or_else(|| well_known_port_label(p.port));
+                let pid_str = p
+                    .pid
+                    .map_or_else(|| String::from("—"), |pid| format!("PID {pid}"));
+                Row::new(vec![
+                    Cell::from(format!(" PORT :{}", p.port))
+                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                    Cell::from(truncate(owner, 26)).style(Style::default().fg(MINT)),
+                    Cell::from(format!("{} ({pid_str})", truncate(&p.address, 10)))
+                        .style(Style::default().fg(SAGE)),
+                    Cell::from("Enter inspect · x kill owner").style(Style::default().fg(SAGE)),
+                ])
+            }
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from(" KIND"),
+        Cell::from("NAME / OWNER"),
+        Cell::from("STATUS / BIND"),
+        Cell::from("ACTIONS / IMAGE"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(13),
+            Constraint::Length(27),
+            Constraint::Length(20),
+            Constraint::Min(24),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, inner, state);
+}
+
+fn draw_alerts_config_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    config: &AlertConfig,
+    active: &[AlertFinding],
+    selected_row: usize,
+    dirty: bool,
+) {
+    let w = area.width.saturating_sub(6).clamp(64, 90);
+    let h = area.height.saturating_sub(4).clamp(18, 26);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let dirty_note = if dirty { " · UNSAVED" } else { "" };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if active.is_empty() { BUTTER } else { CORAL }))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" ◆ THRESHOLD ALERTS{dirty_note} "),
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {} active ", active.len()),
+                Style::default().fg(if active.is_empty() { MINT } else { CORAL }),
+            ),
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(
+                " [↑↓] row · [←→/+/-] adjust · [s/Enter] save · [R] defaults · [Esc] close ",
+                Style::default().fg(SAGE),
+            ))
+            .alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines = vec![Line::from(Span::styled(
+        "  ACTIVE FINDINGS & TOP OFFENDERS",
+        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+    ))];
+    if active.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  ✓ All monitored metrics are below configured thresholds.",
+            Style::default().fg(MINT),
+        )));
+    } else {
+        for f in active.iter().take(4) {
+            let off = f
+                .offender
+                .as_deref()
+                .map(|o| format!(" · top: {o}"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  ▲ {}: ", f.label),
+                    Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{}{off}", f.detail), Style::default().fg(BUTTER)),
+            ]));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  THRESHOLDS & NOTIFICATIONS",
+        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+    )));
+
+    let rows = [
+        ("CPU Usage Alert", format!("{:.0}%", config.cpu_percent)),
+        ("RAM Usage Alert", format!("{:.0}%", config.ram_percent)),
+        ("CPU Temp Alert", format!("{:.0} C", config.cpu_temp_c)),
+        ("Swap Usage Alert", format!("{:.0}%", config.swap_percent)),
+        ("Disk Usage Alert", format!("{:.0}%", config.disk_percent)),
+        ("GPU Temp Alert", format!("{:.0} C", config.gpu_temp_c)),
+        (
+            "Desktop Notifications (notify-send)",
+            if config.desktop_notify {
+                String::from("ON (2m cooldown)")
+            } else {
+                String::from("OFF")
+            },
+        ),
+    ];
+    for (idx, (label, val)) in rows.iter().enumerate() {
+        let is_sel = idx == selected_row;
+        let bg = if is_sel { FOREST } else { CANVAS };
+        let marker = if is_sel { "▸ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{marker}{label:<36} "),
+                Style::default()
+                    .fg(if is_sel { BUTTER } else { SAGE })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                format!(" {val} "),
+                Style::default()
+                    .fg(MINT)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn build_filtered_palette_items(
+    projects: &[ProjectInfo],
+    remotes: &HashMap<PathBuf, ResolvedRemote>,
+    has_selected_project: bool,
+    query: &str,
+) -> Vec<PaletteItem> {
+    let mut items = vec![
+        PaletteItem {
+            category: "TAB",
+            label: String::from("Processes view"),
+            hint: "1 / p",
+            target: PaletteTarget::Tab(RightTab::Processes),
+        },
+        PaletteItem {
+            category: "TAB",
+            label: String::from("GPU telemetry view"),
+            hint: "2 / v",
+            target: PaletteTarget::Tab(RightTab::Gpu),
+        },
+        PaletteItem {
+            category: "TAB",
+            label: String::from("Dev Projects & sync view"),
+            hint: "3 / e",
+            target: PaletteTarget::Tab(RightTab::Projects),
+        },
+        PaletteItem {
+            category: "TAB",
+            label: String::from("Gemini AI Chat view"),
+            hint: "4 / a",
+            target: PaletteTarget::Tab(RightTab::AiChat),
+        },
+        PaletteItem {
+            category: "TAB",
+            label: String::from("History & Sync Log view"),
+            hint: "5 / h",
+            target: PaletteTarget::Tab(RightTab::History),
+        },
+        PaletteItem {
+            category: "HISTORY",
+            label: String::from("History: Vitals Sparklines"),
+            hint: "←/→",
+            target: PaletteTarget::HistorySubTab(HistoryTab::Vitals),
+        },
+        PaletteItem {
+            category: "HISTORY",
+            label: String::from("History: Remote & Git Sync Log"),
+            hint: "←/→",
+            target: PaletteTarget::HistorySubTab(HistoryTab::SyncLog),
+        },
+        PaletteItem {
+            category: "HISTORY",
+            label: String::from("Cycle History Window (24h / 7d / 30d)"),
+            hint: "w",
+            target: PaletteTarget::HistoryWindowCycle,
+        },
+        PaletteItem {
+            category: "OPS",
+            label: String::from("Bloat Cleaner: All Workspace Folders"),
+            hint: "B",
+            target: PaletteTarget::OpenBloatWorkspace,
+        },
+        PaletteItem {
+            category: "OPS",
+            label: String::from("Workstation Maintenance & Cache Refresh"),
+            hint: "M",
+            target: PaletteTarget::OpenMaintenance,
+        },
+        PaletteItem {
+            category: "OPS",
+            label: String::from("Dev Services: Ports, Containers & Failed Units"),
+            hint: "o",
+            target: PaletteTarget::OpenDevOps,
+        },
+        PaletteItem {
+            category: "OPS",
+            label: String::from("Threshold Alerts & Top Offenders"),
+            hint: "!",
+            target: PaletteTarget::OpenAlerts,
+        },
+        PaletteItem {
+            category: "PROJECT",
+            label: String::from("Manage Watched Project Folders"),
+            hint: "f",
+            target: PaletteTarget::OpenWorkspaces,
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from("AI: Analyze Live System Diagnostics (/diag)"),
+            hint: "/diag",
+            target: PaletteTarget::AiSlash("/diag"),
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from("AI: Start Fresh Conversation (/new)"),
+            hint: "/new",
+            target: PaletteTarget::AiSlash("/new"),
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from("AI: Choose Gemini Model (/model)"),
+            hint: "/model",
+            target: PaletteTarget::AiSlash("/model"),
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from("AI: Set Reasoning Effort (/effort)"),
+            hint: "/effort",
+            target: PaletteTarget::AiSlash("/effort"),
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from("AI: Browse Past Chat Threads (/history)"),
+            hint: "/history",
+            target: PaletteTarget::AiSlash("/history"),
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Sort Processes by RAM"),
+            hint: "m",
+            target: PaletteTarget::SortRam,
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Sort Processes by CPU"),
+            hint: "c",
+            target: PaletteTarget::SortCpu,
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Filter Active List"),
+            hint: "/",
+            target: PaletteTarget::ToggleFilter,
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Refresh Live Telemetry"),
+            hint: "r",
+            target: PaletteTarget::ForceRefresh,
+        },
+        PaletteItem {
+            category: "HELP",
+            label: String::from("Commands & Shortcuts Reference"),
+            hint: "? / F1",
+            target: PaletteTarget::OpenHelp,
+        },
+    ];
+
+    if has_selected_project {
+        items.insert(
+            8,
+            PaletteItem {
+                category: "OPS",
+                label: String::from("Bloat Cleaner: Selected Project"),
+                hint: "b",
+                target: PaletteTarget::OpenBloatCurrent,
+            },
+        );
+    }
+
+    for (idx, proj) in projects.iter().enumerate() {
+        if proj.git_branch.is_some() {
+            items.push(PaletteItem {
+                category: "GIT",
+                label: format!("Git Sync: {}", proj.name),
+                hint: "g",
+                target: PaletteTarget::GitSyncProject(idx),
+            });
+        }
+        if remotes.contains_key(&proj.path) {
+            items.push(PaletteItem {
+                category: "REMOTE",
+                label: format!("Remote Sync: {}", proj.name),
+                hint: "s",
+                target: PaletteTarget::RemoteSyncProject(idx),
+            });
+        }
+        items.push(PaletteItem {
+            category: "BLOAT",
+            label: format!("Scan Bloat: {}", proj.name),
+            hint: "b",
+            target: PaletteTarget::BloatScanProject(idx),
+        });
+    }
+
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|item| {
+            let hay =
+                format!("{} {} {}", item.category, item.label, item.hint).to_ascii_lowercase();
+            q.split_whitespace().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+
+fn draw_command_palette_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    query: &str,
+    items: &[PaletteItem],
+    state: &mut TableState,
+) {
+    let w = area.width.saturating_sub(6).clamp(62, 88);
+    let h = area.height.saturating_sub(6).clamp(16, 24);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(Span::styled(
+            " ◆ COMMAND PALETTE ",
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(
+            Line::from(Span::styled(
+                format!(
+                    " {} matches · [↑↓] select · [Enter] run · [Esc] close ",
+                    items.len()
+                ),
+                Style::default().fg(SAGE),
+            ))
+            .alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(4)])
+        .split(inner);
+
+    let input_line = Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{query}█"),
+            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(vec![input_line]).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(BORDER)),
+        ),
+        chunks[0],
+    );
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  No matching commands.",
+                    Style::default().fg(SAGE),
+                )),
+            ]),
+            chunks[1],
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = items
+        .iter()
+        .map(|item| {
+            Row::new(vec![
+                Cell::from(format!(" {:<8}", item.category))
+                    .style(Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
+                Cell::from(item.label.as_str()).style(Style::default().fg(BUTTER)),
+                Cell::from(format!("{:>10}", item.hint)).style(Style::default().fg(MINT)),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(10),
+            Constraint::Min(30),
+            Constraint::Length(12),
+        ],
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(FOREST)
+            .fg(BUTTER)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸");
+    frame.render_stateful_widget(table, chunks[1], state);
+}
+
 fn draw_history_vitals_tab(
     frame: &mut Frame<'_>,
     area: Rect,
     window: HistoryWindow,
     report: Option<&HistoryReport>,
+    filtered_snaps: &[&cremlyn_core::SnapshotRecord],
     state: &mut TableState,
 ) {
     let Some(rep) = report else {
@@ -8578,8 +10630,7 @@ fn draw_history_vitals_tab(
     ];
     frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
 
-    let rows: Vec<Row<'_>> = rep
-        .snapshots
+    let rows: Vec<Row<'_>> = filtered_snaps
         .iter()
         .map(|snap| {
             let age = format_relative_age(snap.captured_at);
@@ -8646,7 +10697,7 @@ fn draw_history_vitals_tab(
 fn draw_history_sync_log_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    activities: &[SyncActivityRecord],
+    activities: &[&SyncActivityRecord],
     state: &mut TableState,
     file_scroll: u16,
 ) {
@@ -8728,8 +10779,8 @@ fn draw_history_sync_log_tab(
     // Bottom detail pane: shows the exact list of files affected by the highlighted activity!
     let selected_act = state
         .selected()
-        .and_then(|idx| activities.get(idx))
-        .or_else(|| activities.first());
+        .and_then(|idx| activities.get(idx).copied())
+        .or_else(|| activities.first().copied());
     if let Some(act) = selected_act {
         let detail_title = Line::from(vec![
             Span::styled(
@@ -11244,6 +13295,172 @@ mod tests {
             .collect();
         assert!(settled.contains("CREMLYN"));
         assert!(settled.contains("1 PROCESSES"));
+        Ok(())
+    }
+
+    #[test]
+    fn command_palette_dev_ops_alerts_maintenance_and_history_bridge_work() -> Result<()> {
+        let mut st = sample_status();
+        st.cpu_usage_percent = 93.0;
+        st.failed_user_units = vec![String::from("waybar.service")];
+        st.containers = vec![cremlyn_core::ContainerInfo {
+            name: String::from("fedora-dev"),
+            status: String::from("Up 2 hours"),
+            image: String::from("fedora-toolbox:44"),
+            is_toolbox: true,
+        }];
+
+        let store = HistoryStore::open_in_memory()?;
+        store.record_sync_activity_at(
+            SyncActivityKind::RemotePull,
+            "clloo_files",
+            Path::new("/home/cee/Documents/clloo_files"),
+            "sftp://103.127.99.237/html/pro",
+            "Pulled 1 file (4.2 KiB)",
+            &[String::from("backend/views/emailindex.php")],
+            4_300,
+            1_796_300_100,
+        )?;
+        store.record_sync_activity_at(
+            SyncActivityKind::GitCommit,
+            "Cremlyn",
+            Path::new("/home/cee/Personal.Projects/Cremlyn"),
+            "main",
+            "update dashboard",
+            &[String::from("crates/cremlyn-cli/src/tui.rs")],
+            0,
+            1_796_300_200,
+        )?;
+
+        let mut app = App::new(st, 1);
+        let mut req_refresh = false;
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+
+        // 1. Alert pill shows breached CPU% in top bar, and `[!]` opens Threshold Alerts with top offender.
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let top_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(top_rendered.contains("CPU 93%"));
+
+        // 2. `:` opens Command Palette; typing `alerts` + Enter opens AlertsConfig.
+        handle_key(&mut app, Some(&store), KeyCode::Char(':'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::CommandPalette { .. }));
+        for ch in "alerts".chars() {
+            handle_key(&mut app, Some(&store), KeyCode::Char(ch), &mut req_refresh);
+        }
+        handle_key(&mut app, Some(&store), KeyCode::Enter, &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::AlertsConfig { .. }));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let alerts_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(alerts_buf.contains("THRESHOLD ALERTS"));
+        assert!(alerts_buf.contains("Desktop Notifications"));
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+
+        // 3. `o` opens Dev Services (failed unit, podman/toolbox container, listening port) + confirms kill.
+        handle_key(&mut app, Some(&store), KeyCode::Char('o'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::DevOps { .. }));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let ops_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(ops_buf.contains("DEV SERVICES"));
+        assert!(ops_buf.contains("waybar.service"));
+        assert!(ops_buf.contains("fedora-dev"));
+        handle_key(&mut app, Some(&store), KeyCode::Char('x'), &mut req_refresh);
+        assert!(matches!(
+            app.overlay,
+            Overlay::DevOps {
+                pending_confirm: Some(DevOpsAction::ResetFailedUnit(_)),
+                ..
+            }
+        ));
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+
+        // 4. `M` opens Workstation Maintenance preview & `BloatCleaner` renders selective entries.
+        handle_key(&mut app, Some(&store), KeyCode::Char('M'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::Maintenance { .. }));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let maint_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(maint_buf.contains("WORKSTATION MAINTENANCE"));
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+
+        let bloat_path = PathBuf::from("/tmp/demo/target");
+        app.overlay = Overlay::BloatCleaner {
+            scope_label: String::from("demo"),
+            root: PathBuf::from("/tmp/demo"),
+            scan: Some(BloatScan {
+                root: PathBuf::from("/tmp/demo"),
+                min_bytes: 0,
+                entries: vec![cremlyn_core::BloatEntry {
+                    path: bloat_path.clone(),
+                    project: String::from("demo"),
+                    kind: cremlyn_core::BloatKind::RustTarget,
+                    size_bytes: 64 * 1024 * 1024,
+                    file_count: 120,
+                }],
+                total_bytes: 64 * 1024 * 1024,
+            }),
+            selected: [bloat_path].into_iter().collect(),
+            state: TableState::default(),
+            pending_confirm: false,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let bloat_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(bloat_buf.contains("BLOAT CLEANER"));
+        assert!(bloat_buf.contains("Rust target"));
+        handle_key(&mut app, Some(&store), KeyCode::Esc, &mut req_refresh);
+
+        // 5. History `/` filtering narrows Sync Log by file path, and `Enter` hands event off to AI Chat.
+        handle_key(&mut app, Some(&store), KeyCode::Char('5'), &mut req_refresh);
+        app.tab_reveal_start = None;
+        app.history_tab = HistoryTab::SyncLog;
+        handle_key(&mut app, Some(&store), KeyCode::Char('/'), &mut req_refresh);
+        for ch in "emailindex".chars() {
+            handle_key(&mut app, Some(&store), KeyCode::Char(ch), &mut req_refresh);
+        }
+        handle_key(&mut app, Some(&store), KeyCode::Enter, &mut req_refresh);
+        assert_eq!(app.filtered_history_activities().len(), 1);
+        assert_eq!(
+            app.filtered_history_activities()[0].project_name,
+            "clloo_files"
+        );
+
+        handle_key(&mut app, Some(&store), KeyCode::Enter, &mut req_refresh);
+        assert_eq!(app.right_tab, RightTab::AiChat);
+        assert!(
+            app.chat_messages
+                .iter()
+                .any(|m| m.text.contains("clloo_files") || m.text.contains("API key"))
+        );
         Ok(())
     }
 }

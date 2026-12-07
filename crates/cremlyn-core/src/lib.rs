@@ -34,6 +34,7 @@ pub use git_sync::{
 pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
 pub use refresh::{
     PlannedAction, RefreshOptions, RefreshPlan, RefreshReport, execute_refresh, plan_refresh,
+    read_unit_journal_logs, reset_failed_user_unit, restart_user_unit,
 };
 pub use remote::{
     PullReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote,
@@ -48,14 +49,17 @@ pub use status::{
     ListeningPort, LiveCollector, LoadAverage, MemoryPressure, MemoryStats, NetTrafficRate,
     NetworkInfo, ProcessDetail, ProcessInfo, SystemStatus, ThermalReading, ToolchainInfo,
     ZramStats, collect_memory_stats, collect_status, collect_status_with_top,
-    collect_top_memory_processes, inspect_process, terminate_process,
+    collect_top_memory_processes, inspect_process, read_podman_logs, stop_podman_container,
+    terminate_process,
 };
 pub use store::{
-    AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AutoSnapshotOutcome, ChatSessionSummary,
-    DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_RETENTION_DAYS, HistoryReport,
-    HistoryStore, HistorySummary, SnapshotRecord, StoredChatMessage, SyncActivityKind,
-    SyncActivityRecord, default_db_path, detect_anomaly_note, new_chat_session_id,
-    parse_window_secs,
+    AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AlertConfig, AlertFinding,
+    AutoSnapshotOutcome, ChatSessionSummary, DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW,
+    DEFAULT_RETENTION_DAYS, HistoryReport, HistoryStore, HistorySummary, SnapshotRecord,
+    StoredChatMessage, SyncActivityKind, SyncActivityRecord, default_alerts_config_path,
+    default_db_path, detect_anomaly_note, evaluate_alerts, load_alert_config,
+    load_alert_config_from, new_chat_session_id, parse_window_secs, save_alert_config,
+    save_alert_config_to, send_desktop_notification,
 };
 pub use timer::{
     DEFAULT_TIMER_INTERVAL_MINS, TimerInstallPlan, TimerStatus, default_systemd_user_dir,

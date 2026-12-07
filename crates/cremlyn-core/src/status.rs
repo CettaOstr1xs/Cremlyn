@@ -648,6 +648,84 @@ pub fn terminate_process(pid: u32) -> Result<(), CremlynError> {
     }
 }
 
+fn validate_container_name(name: &str) -> Result<&str, CremlynError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(CremlynError::System(format!(
+            "invalid container name: `{name}`"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(CremlynError::System(format!(
+            "unsupported characters in container name: `{name}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Read recent log lines from a Podman/Toolbox container (`podman logs --tail <N>`).
+///
+/// # Errors
+///
+/// Returns [`CremlynError::System`] on invalid container names, [`CremlynError::Io`] if
+/// `podman` cannot be spawned, or [`CremlynError::CommandFailed`] if `podman logs` fails.
+pub fn read_podman_logs(container: &str, max_lines: usize) -> Result<Vec<String>, CremlynError> {
+    let name = validate_container_name(container)?;
+    let tail = max_lines.clamp(1, 200).to_string();
+    let output = Command::new("podman")
+        .args(["logs", "--tail", &tail, name])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CremlynError::CommandFailed {
+            command: format!("podman logs --tail {tail} {name}"),
+            detail: if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+    let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&output.stderr).lines())
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if lines.is_empty() {
+        lines.push(format!("(no container log output for {name})"));
+    }
+    Ok(lines)
+}
+
+/// Gracefully stop a running Podman or Toolbox container (`podman stop <name>`).
+pub fn stop_podman_container(container: &str) -> Result<String, CremlynError> {
+    let name = validate_container_name(container)?;
+    let output = Command::new("podman").args(["stop", name]).output()?;
+    if output.status.success() {
+        return Ok(format!("Stopped container {name}"));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(CremlynError::CommandFailed {
+        command: format!("podman stop {name}"),
+        detail: if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        },
+    })
+}
+
 /// Collect current memory, Linux cache, and swap statistics quickly without sleeping.
 pub fn collect_memory_stats() -> MemoryStats {
     let sys = System::new_with_specifics(
@@ -1591,5 +1669,15 @@ pg-dev\tUp 45 minutes\tdocker.io/library/postgres:16
             extract_compact_version("v22.14.0"),
             Some(String::from("22.14"))
         );
+    }
+
+    #[test]
+    fn validate_container_name_rejects_flags_and_whitespace() {
+        assert!(validate_container_name("fedora-toolbox-44").is_ok());
+        assert!(validate_container_name("db_dev.1").is_ok());
+        assert!(validate_container_name("-it").is_err());
+        assert!(validate_container_name("bad name").is_err());
+        assert!(validate_container_name("box;id").is_err());
+        assert!(validate_container_name("").is_err());
     }
 }
