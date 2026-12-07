@@ -60,21 +60,22 @@ const TYPING_TICK_MS: u64 = 25;
 const SPEED_PRESETS_MS: &[u64] = &[500, 1_000, 2_000, 5_000];
 const DIAMOND_PULSE: &[&str] = &["◇", "◈", "◆", "◈"];
 const DIAMOND_WAVE: &[&str] = &["◆◇◇", "◈◆◇", "◇◈◆", "◇◇◈", "◇◈◇", "◈◇◇"];
-const SPLASH_DURATION: Duration = Duration::from_millis(2_100);
-const SPLASH_FADE_DURATION: Duration = Duration::from_millis(520);
-const SPLASH_FRAME_MS: u64 = 40;
-const DASHBOARD_ENTRANCE_DURATION: Duration = Duration::from_millis(720);
-const TAB_REVEAL_DURATION: Duration = Duration::from_millis(360);
-const OVERLAY_REVEAL_DURATION: Duration = Duration::from_millis(200);
-const EXIT_FADE_DURATION: Duration = Duration::from_millis(260);
-const DASHBOARD_ENTRANCE_FRAME_MS: u64 = 35;
+const SPLASH_DURATION: Duration = Duration::from_millis(2_600);
+const SPLASH_FADE_DURATION: Duration = Duration::from_millis(720);
+const SPLASH_FRAME_MS: u64 = 25;
+const DASHBOARD_ENTRANCE_DURATION: Duration = Duration::from_millis(1_100);
+const TAB_REVEAL_DURATION: Duration = Duration::from_millis(560);
+const OVERLAY_REVEAL_DURATION: Duration = Duration::from_millis(480);
+const EXIT_FADE_DURATION: Duration = Duration::from_millis(520);
+const DASHBOARD_ENTRANCE_FRAME_MS: u64 = 20;
 const VISUAL_TICK_MS: u64 = 50;
 const SPLASH_LOGO: &[&str] = &[
-    " ▄█████ █████▄  ██████ ██▄  ▄██ ██     ██  ██ ███  ██",
-    "██      ██  ██  ██     ████████ ██     ▀████▀ ████ ██",
-    "██      █████▀  █████  ██ ██ ██ ██       ██   ██ ████",
-    "██      ██  ██  ██     ██    ██ ██       ██   ██  ███",
-    " ▀█████ ██  ██  ██████ ██    ██ ██████   ██   ██   ██",
+    "▄█████▄ ██████▄ ▄██████ ██▄   ▄██ ██     ██    ██ ██▄   ██ ",
+    "██░░░░░░██░░░██░██░░░░░░████▄████░██░     ▀█▄▄█▀░░██▀█▄ ██░",
+    "██░     █████▀░░█████▀  ██░▀█▀░██░██░      ░██░░░ ██░▀█▄██░",
+    "██░     ██░░▀█▄ ██░░░░░ ██░ ░░░██░██░       ██░   ██░ ░▀██░",
+    "▀█████▀ ██░  ██░▀██████ ██░    ██░▀█████    ██░   ██░   ██░",
+    " ░░░░░░░ ░░   ░░ ░░░░░░░ ░░     ░░ ░░░░░░    ░░    ░░    ░░",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +367,12 @@ enum Overlay {
     FlightRecorder {
         cursor: usize,
         show_peak: bool,
+    },
+    PauseMenu {
+        selected: usize,
+    },
+    Settings {
+        selected_row: usize,
     },
 }
 
@@ -2451,7 +2458,11 @@ impl App {
 
     fn anim_progress(slot: Option<Instant>, dur: Duration) -> Option<f64> {
         let elapsed = slot?.elapsed();
-        (elapsed < dur).then(|| (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0))
+        (elapsed < dur).then(|| {
+            let t = (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0);
+            // Smoothstep easing so pixel wipes accelerate gently and settle softly.
+            t * t * (3.0 - 2.0 * t)
+        })
     }
 
     fn is_animating(&self) -> bool {
@@ -3636,10 +3647,11 @@ fn play_exit_dissolve(terminal: &mut ratatui::DefaultTerminal, app: &mut App) ->
             break;
         }
         let fade = (elapsed.as_secs_f64() / EXIT_FADE_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+        let smooth_fade = fade * fade * (3.0 - 2.0 * fade);
         terminal.draw(|frame| {
             let area = frame.area();
             draw_dashboard(frame, app);
-            apply_pixel_reveal(frame.buffer_mut(), area, 1.0 - fade);
+            apply_pixel_reveal(frame.buffer_mut(), area, 1.0 - smooth_fade);
         })?;
         if event::poll(Duration::from_millis(DASHBOARD_ENTRANCE_FRAME_MS))? {
             while event::poll(Duration::ZERO)? {
@@ -3773,18 +3785,31 @@ fn draw_splash(
 
     let wave = DIAMOND_WAVE[frame_idx % DIAMOND_WAVE.len()];
     let pulse = DIAMOND_PULSE[(frame_idx / 2) % DIAMOND_PULSE.len()];
-    let compact_logo = area.width < 58 || area.height < 18;
+    let compact_logo = area.width < 63 || area.height < 19;
     let bar_width = (area.width.saturating_sub(14) as usize).clamp(16, 48);
 
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(14);
-    lines.push(Line::from(vec![
-        Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
-        Span::styled(
-            format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
-    ]));
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(16);
+    if compact_logo {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
+            Span::styled(
+                format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("░▒▓ ", Style::default().fg(tone(FOREST))),
+            Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
+            Span::styled(
+                format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
+            Span::styled(" ▓▒░", Style::default().fg(tone(FOREST))),
+        ]));
+    }
     lines.push(Line::raw(""));
 
     if compact_logo {
@@ -3796,9 +3821,14 @@ fn draw_splash(
                 .add_modifier(Modifier::BOLD),
         )));
     } else {
-        // Sweep a bright Butter highlight crest from left to right across the block wordmark.
-        let sweep = -0.15 + progress * 1.45;
-        for row_text in SPLASH_LOGO {
+        // Materialize the sculpted wordmark via a 4x4 Bayer pixel wipe and isometric drop-shadow.
+        const BAYER_4X4: [[u8; 4]; 4] =
+            [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        let p = progress.clamp(0.0, 1.0);
+        let ease = p * p * (3.0 - 2.0 * p);
+        let sweep = ease * 1.26;
+        let glint = ((frame_idx % 28) as f64) / 20.0 - 0.2;
+        for (row_idx, row_text) in SPLASH_LOGO.iter().enumerate() {
             let char_count = row_text.chars().count().max(1);
             let spans: Vec<Span<'static>> = row_text
                 .chars()
@@ -3807,17 +3837,56 @@ fn draw_splash(
                     if ch == ' ' {
                         return Span::raw(" ");
                     }
-                    let x = col as f64 / char_count as f64;
-                    let style = if progress >= 0.80 || (x - sweep).abs() < 0.09 {
-                        Style::default()
-                            .fg(tone(BUTTER))
-                            .add_modifier(Modifier::BOLD)
-                    } else if x < sweep {
-                        Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD)
+                    let nx = col as f64 / char_count as f64;
+                    let ny = row_idx as f64 / 6.0;
+                    let dither = f64::from(BAYER_4X4[row_idx & 3][col & 3]) / 16.0;
+                    let threshold = 0.66 * (0.82 * nx + 0.18 * ny) + 0.34 * dither;
+
+                    if ch == '░' {
+                        return if progress >= 0.82 || sweep >= threshold {
+                            Span::styled("░", Style::default().fg(tone(FOREST)))
+                        } else {
+                            Span::raw(" ")
+                        };
+                    }
+
+                    if progress >= 0.82 {
+                        let diag = nx * 0.85 + ny * 0.15;
+                        let color = if (diag - glint).abs() < 0.06 {
+                            MINT
+                        } else {
+                            BUTTER
+                        };
+                        return Span::styled(
+                            ch.to_string(),
+                            Style::default()
+                                .fg(tone(color))
+                                .add_modifier(Modifier::BOLD),
+                        );
+                    }
+
+                    if sweep >= threshold {
+                        let edge_glow = sweep - threshold < 0.14;
+                        let color = if edge_glow { BUTTER } else { MINT };
+                        Span::styled(
+                            ch.to_string(),
+                            Style::default()
+                                .fg(tone(color))
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else if sweep >= threshold - 0.18 {
+                        let edge = (sweep - (threshold - 0.18)) / 0.18;
+                        let (sym, color) = if edge > 0.68 {
+                            ("◈", BUTTER)
+                        } else if edge > 0.36 {
+                            ("▓", MINT)
+                        } else {
+                            ("▒", BORDER)
+                        };
+                        Span::styled(sym, Style::default().fg(tone(color)))
                     } else {
-                        Style::default().fg(tone(FOREST))
-                    };
-                    Span::styled(ch.to_string(), style)
+                        Span::styled("·", Style::default().fg(tone(FOREST)))
+                    }
                 })
                 .collect();
             lines.push(Line::from(spans));
@@ -5345,6 +5414,113 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::PauseMenu { selected } => {
+            let mut idx = *selected % 3;
+            match code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Char('q') | KeyCode::Char('3') => return true,
+                KeyCode::Left
+                | KeyCode::Up
+                | KeyCode::Char('h')
+                | KeyCode::Char('k')
+                | KeyCode::BackTab => {
+                    idx = (idx + 2) % 3;
+                    *selected = idx;
+                }
+                KeyCode::Right
+                | KeyCode::Down
+                | KeyCode::Char('l')
+                | KeyCode::Char('j')
+                | KeyCode::Tab => {
+                    idx = (idx + 1) % 3;
+                    *selected = idx;
+                }
+                KeyCode::Char('1') | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    app.overlay = Overlay::Settings { selected_row: 0 };
+                }
+                KeyCode::Char('2') | KeyCode::Char('?') | KeyCode::F(1) => {
+                    app.overlay = Overlay::Help;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => match idx {
+                    0 => app.overlay = Overlay::Settings { selected_row: 0 },
+                    1 => app.overlay = Overlay::Help,
+                    _ => return true,
+                },
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::Settings { selected_row } => {
+            let mut row = (*selected_row).min(6);
+            match code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::PauseMenu { selected: 0 };
+                }
+                KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    row = row.saturating_sub(1);
+                    *selected_row = row;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    row = (row + 1).min(6);
+                    *selected_row = row;
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+                    let backward = code == KeyCode::Left;
+                    match row {
+                        0 => {
+                            let len = SPEED_PRESETS_MS.len();
+                            app.speed_idx = if backward {
+                                (app.speed_idx + len - 1) % len
+                            } else {
+                                (app.speed_idx + 1) % len
+                            };
+                        }
+                        1 => {
+                            app.group_processes = !app.group_processes;
+                            app.clamp_selection();
+                        }
+                        2 => {
+                            app.sort_mode = match (app.sort_mode, backward) {
+                                (SortMode::Memory, false) => SortMode::Cpu,
+                                (SortMode::Cpu, false) => SortMode::Io,
+                                (SortMode::Io, false) => SortMode::Memory,
+                                (SortMode::Memory, true) => SortMode::Io,
+                                (SortMode::Cpu, true) => SortMode::Memory,
+                                (SortMode::Io, true) => SortMode::Cpu,
+                            };
+                            app.clamp_selection();
+                        }
+                        3 => {
+                            app.chat_effort = match (app.chat_effort, backward) {
+                                (AiEffort::Low, false) => AiEffort::Medium,
+                                (AiEffort::Medium, false) => AiEffort::High,
+                                (AiEffort::High, false) => AiEffort::Low,
+                                (AiEffort::Low, true) => AiEffort::High,
+                                (AiEffort::Medium, true) => AiEffort::Low,
+                                (AiEffort::High, true) => AiEffort::Medium,
+                            };
+                        }
+                        4 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                            app.open_model_picker();
+                        }
+                        5 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                            app.open_alerts_overlay();
+                        }
+                        6 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                            app.open_workspace_picker();
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
     }
 
@@ -5449,7 +5625,7 @@ fn handle_key(
                 app.clamp_project_selection();
                 app.clamp_history_selection();
             } else {
-                return true;
+                app.overlay = Overlay::PauseMenu { selected: 0 };
             }
         }
         KeyCode::Char('1') | KeyCode::Char('p') => {
@@ -5751,210 +5927,226 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
     let overlay_bg = (capture_overlay || (has_overlay && overlay_progress.is_some()))
         .then(|| frame.buffer_mut().clone());
     let has_selected_project = app.selected_project().is_some();
-    match &mut app.overlay {
-        Overlay::None => {}
-        Overlay::Inspect(detail) => {
-            let detail = detail.clone();
-            draw_inspect_overlay(frame, area, &detail, app);
-        }
-        Overlay::InspectProject(project) => {
-            let project = project.clone();
-            draw_inspect_project_overlay(frame, area, &project);
-        }
-        Overlay::ManageWorkspaces(picker) => {
-            let mut picker = picker.clone();
-            draw_workspace_picker_overlay(frame, area, &mut picker, &app.workspace_roots);
-            app.overlay = Overlay::ManageWorkspaces(picker);
-        }
-        Overlay::SyncDiff {
-            remote,
-            report,
-            selected,
-            state,
-            ..
-        } => {
-            let remote = remote.clone();
-            let report = report.clone();
-            let selected = selected.clone();
-            draw_sync_diff_overlay(frame, area, &remote, &report, &selected, state);
-        }
-        Overlay::ConfirmUpload { remote, report, .. } => {
-            let remote = remote.clone();
-            let report = report.clone();
-            draw_confirm_upload_overlay(frame, area, &remote, &report);
-        }
-        Overlay::ConfirmPull { remote, report, .. } => {
-            let remote = remote.clone();
-            let report = report.clone();
-            draw_confirm_pull_overlay(frame, area, &remote, &report);
-        }
-        Overlay::GitSyncDiff {
-            report,
-            selected,
-            state,
-            ..
-        } => {
-            let report = report.clone();
-            let selected = selected.clone();
-            draw_git_sync_diff_overlay(frame, area, &report, &selected, state);
-        }
-        Overlay::ConfirmGitPull { report, .. } => {
-            let report = report.clone();
-            draw_confirm_git_pull_overlay(frame, area, &report);
-        }
-        Overlay::ConfirmGitPush { report, .. } => {
-            let report = report.clone();
-            draw_confirm_git_push_overlay(frame, area, &report);
-        }
-        Overlay::GitCommitInput {
-            report,
-            selected_paths,
-            input,
-            ..
-        } => {
-            let report = report.clone();
-            let selected_paths = selected_paths.clone();
-            let input = input.clone();
-            draw_git_commit_input_overlay(frame, area, &report, &selected_paths, &input);
-        }
-        Overlay::FileDiff {
-            title,
-            subtitle,
-            lines,
-            scroll,
-            ..
-        } => {
-            let title = title.clone();
-            let subtitle = subtitle.clone();
-            let lines = lines.clone();
-            let scroll = *scroll;
-            draw_file_diff_overlay(frame, area, &title, &subtitle, &lines, scroll);
-        }
-        Overlay::Help => {
-            draw_help_overlay(frame, area);
-        }
-        Overlay::RemotePassword { remote, input, .. } => {
-            let remote = remote.clone();
-            let input = input.clone();
-            draw_remote_password_overlay(frame, area, &remote, &input);
-        }
-        Overlay::LinkRemote {
-            project_name,
-            candidates,
-            state,
-            custom_uri,
-            ..
-        } => {
-            let project_name = project_name.clone();
-            let candidates = candidates.clone();
-            let custom_uri = custom_uri.clone();
-            draw_link_remote_overlay(
-                frame,
-                area,
-                &project_name,
-                &candidates,
-                state,
-                custom_uri.as_deref(),
-            );
-        }
-        Overlay::ConfirmKill { pid, name } => {
-            let (pid, name) = (*pid, name.clone());
-            draw_confirm_kill_overlay(frame, area, pid, &name);
-        }
-        Overlay::ApproveTool(pending) => {
-            let pending = pending.clone();
-            draw_approve_tool_overlay(frame, area, &pending);
-        }
-        Overlay::ChatHistory { sessions, state } => {
-            draw_chat_history_overlay(frame, area, sessions, state);
-        }
-        Overlay::ModelPicker {
-            presets,
-            state,
-            custom_input,
-        } => {
-            draw_model_picker_overlay(
-                frame,
-                area,
-                presets,
-                &app.chat_model,
-                custom_input.as_deref(),
-                state,
-            );
-        }
-        Overlay::EffortPicker { state } => {
-            draw_effort_picker_overlay(frame, area, app.chat_effort, state);
-        }
-        Overlay::BloatCleaner {
-            scope_label,
-            scan,
-            selected,
-            state,
-            pending_confirm,
-            ..
-        } => {
-            draw_bloat_cleaner_overlay(
-                frame,
-                area,
-                scope_label,
-                scan.as_ref(),
+    if let Overlay::Settings { selected_row } = app.overlay {
+        draw_settings_overlay(frame, area, app, selected_row);
+    } else if let Overlay::PauseMenu { selected } = app.overlay {
+        draw_pause_menu_overlay(frame, area, app, selected);
+    } else {
+        match &mut app.overlay {
+            Overlay::None => {}
+            Overlay::Inspect(detail) => {
+                let detail = detail.clone();
+                draw_inspect_overlay(frame, area, &detail, app);
+            }
+            Overlay::InspectProject(project) => {
+                let project = project.clone();
+                draw_inspect_project_overlay(frame, area, &project);
+            }
+            Overlay::ManageWorkspaces(picker) => {
+                let mut picker = picker.clone();
+                draw_workspace_picker_overlay(frame, area, &mut picker, &app.workspace_roots);
+                app.overlay = Overlay::ManageWorkspaces(picker);
+            }
+            Overlay::SyncDiff {
+                remote,
+                report,
                 selected,
                 state,
-                *pending_confirm,
-                app.anim_frame,
-            );
-        }
-        Overlay::Maintenance {
-            options,
-            plan,
-            selected_row,
-            pending_confirm,
-        } => {
-            draw_maintenance_overlay(frame, area, *options, plan, *selected_row, *pending_confirm);
-        }
-        Overlay::DevOps {
-            items,
-            state,
-            pending_confirm,
-        } => {
-            draw_dev_ops_overlay(frame, area, items, state, pending_confirm.as_ref());
-        }
-        Overlay::LogView {
-            title,
-            subtitle,
-            lines,
-            scroll,
-            ..
-        } => {
-            draw_text_viewer_overlay(frame, area, "LOGS", title, subtitle, lines, *scroll, false);
-        }
-        Overlay::AlertsConfig {
-            config,
-            selected_row,
-            dirty,
-        } => {
-            let active = evaluate_alerts(&app.status, &app.gpus, config);
-            draw_alerts_config_overlay(frame, area, config, &active, *selected_row, *dirty);
-        }
-        Overlay::CommandPalette { query, state } => {
-            let items = build_filtered_palette_items(
-                &app.projects,
-                &app.project_remotes,
-                has_selected_project,
-                query,
-            );
-            draw_command_palette_overlay(frame, area, query, &items, state);
-        }
-        Overlay::FlightRecorder { cursor, show_peak } => {
-            draw_flight_recorder_overlay(
-                frame,
-                area,
-                &app.flight_ring,
-                app.peak_flight.as_ref(),
-                &app.projects,
-                *cursor,
-                *show_peak,
-            );
+                ..
+            } => {
+                let remote = remote.clone();
+                let report = report.clone();
+                let selected = selected.clone();
+                draw_sync_diff_overlay(frame, area, &remote, &report, &selected, state);
+            }
+            Overlay::ConfirmUpload { remote, report, .. } => {
+                let remote = remote.clone();
+                let report = report.clone();
+                draw_confirm_upload_overlay(frame, area, &remote, &report);
+            }
+            Overlay::ConfirmPull { remote, report, .. } => {
+                let remote = remote.clone();
+                let report = report.clone();
+                draw_confirm_pull_overlay(frame, area, &remote, &report);
+            }
+            Overlay::GitSyncDiff {
+                report,
+                selected,
+                state,
+                ..
+            } => {
+                let report = report.clone();
+                let selected = selected.clone();
+                draw_git_sync_diff_overlay(frame, area, &report, &selected, state);
+            }
+            Overlay::ConfirmGitPull { report, .. } => {
+                let report = report.clone();
+                draw_confirm_git_pull_overlay(frame, area, &report);
+            }
+            Overlay::ConfirmGitPush { report, .. } => {
+                let report = report.clone();
+                draw_confirm_git_push_overlay(frame, area, &report);
+            }
+            Overlay::GitCommitInput {
+                report,
+                selected_paths,
+                input,
+                ..
+            } => {
+                let report = report.clone();
+                let selected_paths = selected_paths.clone();
+                let input = input.clone();
+                draw_git_commit_input_overlay(frame, area, &report, &selected_paths, &input);
+            }
+            Overlay::FileDiff {
+                title,
+                subtitle,
+                lines,
+                scroll,
+                ..
+            } => {
+                let title = title.clone();
+                let subtitle = subtitle.clone();
+                let lines = lines.clone();
+                let scroll = *scroll;
+                draw_file_diff_overlay(frame, area, &title, &subtitle, &lines, scroll);
+            }
+            Overlay::Help => {
+                draw_help_overlay(frame, area);
+            }
+            Overlay::RemotePassword { remote, input, .. } => {
+                let remote = remote.clone();
+                let input = input.clone();
+                draw_remote_password_overlay(frame, area, &remote, &input);
+            }
+            Overlay::LinkRemote {
+                project_name,
+                candidates,
+                state,
+                custom_uri,
+                ..
+            } => {
+                let project_name = project_name.clone();
+                let candidates = candidates.clone();
+                let custom_uri = custom_uri.clone();
+                draw_link_remote_overlay(
+                    frame,
+                    area,
+                    &project_name,
+                    &candidates,
+                    state,
+                    custom_uri.as_deref(),
+                );
+            }
+            Overlay::ConfirmKill { pid, name } => {
+                let (pid, name) = (*pid, name.clone());
+                draw_confirm_kill_overlay(frame, area, pid, &name);
+            }
+            Overlay::ApproveTool(pending) => {
+                let pending = pending.clone();
+                draw_approve_tool_overlay(frame, area, &pending);
+            }
+            Overlay::ChatHistory { sessions, state } => {
+                draw_chat_history_overlay(frame, area, sessions, state);
+            }
+            Overlay::ModelPicker {
+                presets,
+                state,
+                custom_input,
+            } => {
+                draw_model_picker_overlay(
+                    frame,
+                    area,
+                    presets,
+                    &app.chat_model,
+                    custom_input.as_deref(),
+                    state,
+                );
+            }
+            Overlay::EffortPicker { state } => {
+                draw_effort_picker_overlay(frame, area, app.chat_effort, state);
+            }
+            Overlay::BloatCleaner {
+                scope_label,
+                scan,
+                selected,
+                state,
+                pending_confirm,
+                ..
+            } => {
+                draw_bloat_cleaner_overlay(
+                    frame,
+                    area,
+                    scope_label,
+                    scan.as_ref(),
+                    selected,
+                    state,
+                    *pending_confirm,
+                    app.anim_frame,
+                );
+            }
+            Overlay::Maintenance {
+                options,
+                plan,
+                selected_row,
+                pending_confirm,
+            } => {
+                draw_maintenance_overlay(
+                    frame,
+                    area,
+                    *options,
+                    plan,
+                    *selected_row,
+                    *pending_confirm,
+                );
+            }
+            Overlay::DevOps {
+                items,
+                state,
+                pending_confirm,
+            } => {
+                draw_dev_ops_overlay(frame, area, items, state, pending_confirm.as_ref());
+            }
+            Overlay::LogView {
+                title,
+                subtitle,
+                lines,
+                scroll,
+                ..
+            } => {
+                draw_text_viewer_overlay(
+                    frame, area, "LOGS", title, subtitle, lines, *scroll, false,
+                );
+            }
+            Overlay::AlertsConfig {
+                config,
+                selected_row,
+                dirty,
+            } => {
+                let active = evaluate_alerts(&app.status, &app.gpus, config);
+                draw_alerts_config_overlay(frame, area, config, &active, *selected_row, *dirty);
+            }
+            Overlay::CommandPalette { query, state } => {
+                let items = build_filtered_palette_items(
+                    &app.projects,
+                    &app.project_remotes,
+                    has_selected_project,
+                    query,
+                );
+                draw_command_palette_overlay(frame, area, query, &items, state);
+            }
+            Overlay::FlightRecorder { cursor, show_peak } => {
+                draw_flight_recorder_overlay(
+                    frame,
+                    area,
+                    &app.flight_ring,
+                    app.peak_flight.as_ref(),
+                    &app.projects,
+                    *cursor,
+                    *show_peak,
+                );
+            }
+            Overlay::PauseMenu { .. } | Overlay::Settings { .. } => {}
         }
     }
 
@@ -5997,15 +6189,19 @@ fn overlay_pixel_state(area: Rect, x: u16, y: u16, sweep: f64) -> RadialPixelSta
     let dy = ((f64::from(y) - cy).abs() / half_h).min(1.0);
     let radial = (dx * 0.55 + dy * 0.45).clamp(0.0, 1.0);
     let dither = f64::from(BAYER_4X4[(y as usize) & 3][(x as usize) & 3]) / 16.0;
-    let threshold = 0.62 * radial + 0.38 * dither;
+    let threshold = 0.60 * radial + 0.40 * dither;
     if sweep >= threshold {
         RadialPixelState::ShowOverlay
-    } else if sweep >= threshold - 0.16 {
-        let edge = (sweep - (threshold - 0.16)) / 0.16;
-        if edge > 0.62 {
+    } else if sweep >= threshold - 0.24 {
+        let edge = (sweep - (threshold - 0.24)) / 0.24;
+        if edge > 0.72 {
             RadialPixelState::Shimmer("◈", BUTTER)
+        } else if edge > 0.46 {
+            RadialPixelState::Shimmer("▓", MINT)
+        } else if edge > 0.22 {
+            RadialPixelState::Shimmer("▒", BORDER)
         } else {
-            RadialPixelState::Shimmer("░", MINT)
+            RadialPixelState::Shimmer("░", FOREST)
         }
     } else {
         RadialPixelState::ShowBg
@@ -6039,7 +6235,7 @@ fn apply_overlay_pixel_reveal(
     if area.width == 0 || area.height == 0 || progress >= 1.0 {
         return;
     }
-    let sweep = progress.clamp(0.0, 1.0) * 1.18;
+    let sweep = progress.clamp(0.0, 1.0) * 1.24;
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let (Some(cell), Some(prev)) = (buf.cell_mut((x, y)), bg.cell((x, y))) else {
@@ -6070,7 +6266,7 @@ fn apply_overlay_pixel_dissolve(
     if area.width == 0 || area.height == 0 || close_progress >= 1.0 {
         return;
     }
-    let sweep = (1.0 - close_progress.clamp(0.0, 1.0)) * 1.18;
+    let sweep = (1.0 - close_progress.clamp(0.0, 1.0)) * 1.24;
     for (x, y, saved) in cells {
         let Some(cell) = buf.cell_mut((*x, *y)) else {
             continue;
@@ -6095,26 +6291,26 @@ fn apply_pixel_reveal(buf: &mut ratatui::buffer::Buffer, area: Rect, progress: f
 
     let w = f64::from(area.width.max(1));
     let h = f64::from(area.height.max(1));
-    let sweep = progress.clamp(0.0, 1.0) * 1.16;
+    let sweep = progress.clamp(0.0, 1.0) * 1.24;
 
     for y in area.top()..area.bottom() {
         let ny = f64::from(y - area.top()) / h;
         for x in area.left()..area.right() {
             let nx = f64::from(x - area.left()) / w;
             let dither = f64::from(BAYER_4X4[(y as usize) & 3][(x as usize) & 3]) / 16.0;
-            let threshold = 0.56 * (0.65 * nx + 0.35 * ny) + 0.44 * dither;
+            let threshold = 0.54 * (0.65 * nx + 0.35 * ny) + 0.46 * dither;
             if sweep >= threshold {
                 continue;
             }
             let Some(cell) = buf.cell_mut((x, y)) else {
                 continue;
             };
-            if sweep < threshold - 0.14 {
+            if sweep < threshold - 0.22 {
                 cell.set_symbol(" ");
                 cell.set_fg(CANVAS);
                 cell.set_bg(CANVAS);
             } else {
-                let edge = (sweep - (threshold - 0.14)) / 0.14;
+                let edge = (sweep - (threshold - 0.22)) / 0.22;
                 let (glyph, color) = if edge > 0.68 {
                     let sym = if ((x as usize) ^ (y as usize)).is_multiple_of(3) {
                         "◈"
@@ -8473,6 +8669,8 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let line = Line::from(vec![
         Span::styled(" ", Style::default().bg(FOREST)),
+        key("Esc"),
+        desc("menu"),
         key("?"),
         desc("feature hints & commands"),
         key("Ctrl+K / :"),
@@ -10580,6 +10778,464 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             );
         }
     }
+}
+
+fn dim_buffer(buf: &mut ratatui::buffer::Buffer, area: Rect, amount: f64) {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            cell.set_fg(lerp_color(cell.fg, CANVAS, amount));
+            cell.set_bg(lerp_color(cell.bg, CANVAS, amount));
+        }
+    }
+}
+
+fn pixel_button_rows(word: &str) -> [String; 2] {
+    let glyph = |ch: char| -> [&'static str; 2] {
+        match ch {
+            'S' => ["▄▀▀", "▄▄▀"],
+            'E' => ["██▀", "█▄▄"],
+            'T' => ["▀█▀", " █ "],
+            'I' => ["█", "█"],
+            'N' => ["█▄█", "█▀█"],
+            'G' => ["▄▀▀", "▀▄█"],
+            'H' => ["█▄█", "█ █"],
+            'L' => ["█  ", "█▄▄"],
+            'P' => ["█▀▄", "█▀ "],
+            'Q' => ["▄▀▄", "▀▄█"],
+            'U' => ["█ █", "█▄█"],
+            _ => [" ", " "],
+        }
+    };
+    let mut rows = [String::new(), String::new()];
+    for (idx, ch) in word.chars().enumerate() {
+        let g = glyph(ch);
+        for r in 0..2 {
+            if idx > 0 {
+                rows[r].push(' ');
+            }
+            rows[r].push_str(g[r]);
+        }
+    }
+    rows
+}
+
+fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected: usize) {
+    dim_buffer(frame.buffer_mut(), area, 0.72);
+
+    let compact_logo = area.width < 64 || area.height < 16;
+    let pixel_buttons = area.height >= 20 && area.width >= 42;
+    let logo_h: u16 = if compact_logo {
+        1
+    } else {
+        SPLASH_LOGO.len() as u16
+    };
+    let buttons_h: u16 = if pixel_buttons { 11 } else { 3 };
+    // logo + telemetry strip(1) + spacer(1) + buttons + spacer(1) + hint(1)
+    let total_h = (logo_h + 2 + buttons_h + 2).min(area.height.max(1));
+    let start_y = area.y + area.height.saturating_sub(total_h) / 2;
+
+    if compact_logo {
+        let header_area = Rect::new(area.x, start_y, area.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "◈  C R E M L Y N  ◈",
+                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Center),
+            header_area,
+        );
+    } else {
+        let logo_w = (SPLASH_LOGO[0].chars().count() as u16).min(area.width);
+        let logo_x = area.x + area.width.saturating_sub(logo_w) / 2;
+        let glint_col = (app.ui_phase * 3) % (usize::from(logo_w).max(1) + 12);
+        let buf = frame.buffer_mut();
+
+        for (row_idx, row) in SPLASH_LOGO.iter().enumerate() {
+            let y = start_y + row_idx as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let row_fg = match row_idx {
+                0 | 1 => BUTTER,
+                2 => lerp_color(BUTTER, AMBER, 0.25),
+                3 => lerp_color(BUTTER, MINT, 0.22),
+                _ => lerp_color(BUTTER, MINT, 0.42),
+            };
+            for (col_idx, ch) in row.chars().take(usize::from(logo_w)).enumerate() {
+                if ch == ' ' {
+                    continue;
+                }
+                let x = logo_x + col_idx as u16;
+                let Some(cell) = buf.cell_mut((x, y)) else {
+                    continue;
+                };
+                if ch == '░' {
+                    cell.set_symbol("░");
+                    cell.set_fg(BORDER);
+                } else {
+                    let is_glint = col_idx.abs_diff(glint_col) <= 2;
+                    let fg = if is_glint {
+                        lerp_color(row_fg, Color::Rgb(255, 252, 232), 0.75)
+                    } else {
+                        row_fg
+                    };
+                    let mut s = [0u8; 4];
+                    cell.set_symbol(ch.encode_utf8(&mut s));
+                    cell.set_fg(fg);
+                }
+            }
+        }
+    }
+
+    // Telemetry crest line anchored directly beneath the wordmark.
+    let crest_y = start_y + logo_h;
+    if crest_y < area.bottom() {
+        let pulse = DIAMOND_PULSE[app.ui_phase % DIAMOND_PULSE.len()];
+        let crest = Line::from(vec![
+            Span::styled("░░ ", Style::default().fg(FOREST)),
+            Span::styled(format!("{pulse} "), Style::default().fg(MINT)),
+            Span::styled(
+                format!(
+                    "CPU {:>4.1}% · RAM {:>4.1}% · {}ms",
+                    app.disp_cpu, app.disp_ram, SPEED_PRESETS_MS[app.speed_idx]
+                ),
+                Style::default().fg(SAGE),
+            ),
+            Span::styled(" ░░", Style::default().fg(FOREST)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(crest).alignment(Alignment::Center),
+            Rect::new(area.x, crest_y, area.width, 1),
+        );
+    }
+
+    let btns_y = crest_y + 2;
+    let pulse = DIAMOND_PULSE[app.ui_phase % DIAMOND_PULSE.len()];
+    let entries = ["SETTINGS", "HELP", "QUIT"];
+
+    if pixel_buttons {
+        let plaque_w = 38u16.min(area.width.saturating_sub(4).max(34));
+        let plaque_x = area.x + area.width.saturating_sub(plaque_w) / 2;
+
+        for (btn_idx, word) in entries.iter().enumerate() {
+            let slot_y = btns_y + (btn_idx as u16) * 4;
+            if slot_y + 2 > area.bottom() {
+                break;
+            }
+            let is_active = selected % 3 == btn_idx;
+            let is_quit = btn_idx == 2;
+            let accent = if is_quit { CORAL } else { BUTTER };
+            let px_rows = pixel_button_rows(word);
+            let word_w = px_rows[0].chars().count() as u16;
+            let word_x = plaque_x + plaque_w.saturating_sub(word_w) / 2;
+
+            if is_active {
+                let rim_y = slot_y.saturating_sub(1);
+                let fill_bg = if is_quit {
+                    Color::Rgb(42, 16, 18)
+                } else {
+                    FOREST
+                };
+                let glint_col = (app.ui_phase * 2) % (usize::from(word_w).max(1) + 8);
+                let shadow_fg = if is_quit { CORAL } else { BORDER };
+                let buf = frame.buffer_mut();
+
+                // Top pixel-bevel rim + chamfered corners (`▄▀▀...▀▀▄`)
+                if rim_y >= area.top() {
+                    for dx in 0..plaque_w {
+                        let Some(cell) = buf.cell_mut((plaque_x + dx, rim_y)) else {
+                            continue;
+                        };
+                        if dx == 0 || dx + 1 == plaque_w {
+                            cell.set_symbol("▄");
+                            cell.set_fg(accent);
+                        } else {
+                            cell.set_symbol("▀");
+                            cell.set_fg(accent);
+                            cell.set_bg(fill_bg);
+                        }
+                    }
+                }
+
+                // 2-row compact sculpted pixel word inside chamfered Forest/Coral pixel plaque
+                for (r_idx, px_row) in px_rows.iter().enumerate() {
+                    let py = slot_y + r_idx as u16;
+                    let row_fg = match (is_quit, r_idx) {
+                        (true, 0) => CORAL,
+                        (true, _) => BUTTER,
+                        (false, 0) => BUTTER,
+                        (false, _) => MINT,
+                    };
+                    for dx in 0..plaque_w {
+                        let Some(cell) = buf.cell_mut((plaque_x + dx, py)) else {
+                            continue;
+                        };
+                        if dx == 0 || dx + 1 == plaque_w {
+                            cell.set_symbol("█");
+                            cell.set_fg(accent);
+                            cell.set_bg(fill_bg);
+                        } else {
+                            cell.set_symbol(" ");
+                            cell.set_bg(fill_bg);
+                        }
+                    }
+                    if r_idx == 0 && plaque_w >= word_w + 6 {
+                        if let Some(c) = buf.cell_mut((plaque_x + 2, py)) {
+                            c.set_symbol(pulse);
+                            c.set_fg(accent);
+                            c.set_bg(fill_bg);
+                        }
+                        if let Some(c) = buf.cell_mut((plaque_x + plaque_w - 3, py)) {
+                            c.set_symbol(pulse);
+                            c.set_fg(accent);
+                            c.set_bg(fill_bg);
+                        }
+                    }
+                    for (cx, ch) in px_row.chars().enumerate() {
+                        if ch == ' ' {
+                            continue;
+                        }
+                        let is_glint = cx.abs_diff(glint_col) <= 1;
+                        let fg = if is_glint {
+                            lerp_color(row_fg, Color::Rgb(255, 252, 232), 0.72)
+                        } else {
+                            row_fg
+                        };
+                        if let Some(cell) = buf.cell_mut((word_x + cx as u16, py)) {
+                            let mut s = [0u8; 4];
+                            cell.set_symbol(ch.encode_utf8(&mut s));
+                            cell.set_fg(fg);
+                            cell.set_bg(fill_bg);
+                        }
+                    }
+                    if plaque_x + plaque_w < area.right()
+                        && let Some(cell) = buf.cell_mut((plaque_x + plaque_w, py))
+                    {
+                        cell.set_symbol("░");
+                        cell.set_fg(shadow_fg);
+                    }
+                }
+
+                // Bottom chamfered rim (`▀▄▄...▄▄▀░`)
+                let bot_y = slot_y + 2;
+                if bot_y < area.bottom() {
+                    for dx in 0..plaque_w {
+                        let Some(cell) = buf.cell_mut((plaque_x + dx, bot_y)) else {
+                            continue;
+                        };
+                        if dx == 0 || dx + 1 == plaque_w {
+                            cell.set_symbol("▀");
+                            cell.set_fg(accent);
+                        } else {
+                            cell.set_symbol("▄");
+                            cell.set_fg(accent);
+                            cell.set_bg(fill_bg);
+                        }
+                    }
+                    if plaque_x + plaque_w < area.right()
+                        && let Some(cell) = buf.cell_mut((plaque_x + plaque_w, bot_y))
+                    {
+                        cell.set_symbol("░");
+                        cell.set_fg(shadow_fg);
+                    }
+                    if bot_y + 1 < area.bottom() {
+                        for dx in 1..=plaque_w {
+                            let sx = plaque_x + dx;
+                            if sx < area.right()
+                                && let Some(cell) = buf.cell_mut((sx, bot_y + 1))
+                            {
+                                cell.set_symbol("░");
+                                cell.set_fg(shadow_fg);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Inactive: compact 2-row sculpted pixel letters floating cleanly over dimmed canvas
+                let buf = frame.buffer_mut();
+                for (r_idx, px_row) in px_rows.iter().enumerate() {
+                    let py = slot_y + r_idx as u16;
+                    let fg = if is_quit {
+                        if r_idx == 0 {
+                            lerp_color(CORAL, SAGE, 0.40)
+                        } else {
+                            lerp_color(CORAL, FOREST, 0.45)
+                        }
+                    } else if r_idx == 0 {
+                        MINT
+                    } else {
+                        BORDER
+                    };
+                    for (cx, ch) in px_row.chars().enumerate() {
+                        if ch == ' ' {
+                            continue;
+                        }
+                        if let Some(cell) = buf.cell_mut((word_x + cx as u16, py)) {
+                            let mut s = [0u8; 4];
+                            cell.set_symbol(ch.encode_utf8(&mut s));
+                            cell.set_fg(fg);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let btn_w = 24u16.min(area.width.saturating_sub(4).max(16));
+        let btn_x = area.x + area.width.saturating_sub(btn_w) / 2;
+        for (btn_idx, word) in entries.iter().enumerate() {
+            let y = btns_y + btn_idx as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let is_active = selected % 3 == btn_idx;
+            let is_quit = btn_idx == 2;
+            let accent = if is_quit { CORAL } else { BUTTER };
+            let fill_bg = if is_active {
+                if is_quit {
+                    Color::Rgb(42, 16, 18)
+                } else {
+                    FOREST
+                }
+            } else {
+                CANVAS
+            };
+            let prefix = if is_active {
+                format!("▸ {pulse}")
+            } else {
+                String::from("  ◇")
+            };
+            let style = if is_active {
+                Style::default()
+                    .fg(accent)
+                    .bg(fill_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(if is_quit { CORAL } else { MINT })
+                    .bg(fill_bg)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(format!("{prefix}  {word}"), style)))
+                    .alignment(Alignment::Center),
+                Rect::new(btn_x, y, btn_w, 1),
+            );
+        }
+    }
+
+    let hint_y = btns_y + buttons_h + 1;
+    if hint_y < area.bottom() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "░  ↑/↓ navigate · Enter open · Esc resume  ░",
+                Style::default().fg(SAGE),
+            )))
+            .alignment(Alignment::Center),
+            Rect::new(area.x, hint_y, area.width, 1),
+        );
+    }
+}
+
+fn draw_settings_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected_row: usize) {
+    let w = area.width.saturating_sub(4).clamp(52, 70);
+    let h = area.height.saturating_sub(4).clamp(13, 16);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![
+        Span::styled(
+            " ◈ SETTINGS ",
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Observatory Preferences ", Style::default().fg(SAGE)),
+    ]);
+    let footer = Line::from(Span::styled(
+        " [←/→/Space] adjust · [Enter] open · [Esc] menu ",
+        Style::default().fg(SAGE),
+    ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BUTTER))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Center));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let sort_label = match app.sort_mode {
+        SortMode::Memory => "Memory",
+        SortMode::Cpu => "CPU",
+        SortMode::Io => "Disk IO",
+    };
+    let rows: [(&str, String); 7] = [
+        (
+            "Refresh Interval",
+            format!("◀ {}ms ▶", SPEED_PRESETS_MS[app.speed_idx]),
+        ),
+        (
+            "Process Grouping",
+            if app.group_processes {
+                String::from("● Workspace/App")
+            } else {
+                String::from("○ Flat PIDs")
+            },
+        ),
+        ("Process Sort Order", format!("◀ {sort_label} ▶")),
+        (
+            "AI Reasoning Effort",
+            format!("◀ {} ▶", app.chat_effort.label()),
+        ),
+        ("AI Model", format!("{}  [Enter]", app.chat_model)),
+        (
+            "Threshold Alerts",
+            format!(
+                "notify: {}  [Enter]",
+                if app.alert_config.desktop_notify {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+        ),
+        (
+            "Watched Workspaces",
+            format!("{} root(s)  [Enter]", app.workspace_roots.len()),
+        ),
+    ];
+
+    let inner_w = usize::from(inner.width);
+    let mut lines = vec![Line::raw("")];
+    for (idx, (label, value)) in rows.iter().enumerate() {
+        let active = idx == selected_row;
+        let marker = if active { "▸ " } else { "  " };
+        let left = format!("{marker}{label}");
+        let gap = inner_w.saturating_sub(left.chars().count() + value.chars().count() + 2);
+        let style = if active {
+            Style::default()
+                .fg(FOREST)
+                .bg(BUTTER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(SAGE)
+        };
+        let val_style = if active {
+            style
+        } else {
+            Style::default().fg(MINT).add_modifier(Modifier::BOLD)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {left}"), style),
+            Span::styled(" ".repeat(gap.max(1)), style),
+            Span::styled(format!("{value} "), val_style),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
@@ -14631,6 +15287,7 @@ mod tests {
         assert!(early.contains("CREMLYN OBSERVATORY"));
         assert!(early.contains("Linux System & Dev Workspace Observatory"));
         assert!(early.contains("Sampling live CPU & process deltas"));
+        assert!(early.contains('░') || early.contains('▒') || early.contains('▓'));
 
         terminal.draw(|frame| draw_splash(frame, 1.0, 0.0, 48, true, Some("fedora-dev")))?;
         let settled: String = terminal
@@ -15101,7 +15758,12 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mid_overlay.contains('◈') || mid_overlay.contains('░'));
+        assert!(
+            mid_overlay.contains('◈')
+                || mid_overlay.contains('▓')
+                || mid_overlay.contains('▒')
+                || mid_overlay.contains('░')
+        );
         assert!(mid_overlay.contains("CREMLYN"));
 
         terminal.draw(|frame| {
@@ -15143,7 +15805,12 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mid_close.contains('◈') || mid_close.contains('░'));
+        assert!(
+            mid_close.contains('◈')
+                || mid_close.contains('▓')
+                || mid_close.contains('▒')
+                || mid_close.contains('░')
+        );
         assert!(mid_close.contains("CREMLYN"));
 
         terminal.draw(|frame| {
@@ -15160,6 +15827,66 @@ mod tests {
             .collect();
         assert!(!done_close.contains("COMMANDS & SHORTCUTS"));
         assert!(done_close.contains("C15"));
+
+        // 6. Pressing Esc on main dashboard opens the Horizontal Row Pause Menu -> Settings / Help / Quit.
+        let mut req_refresh = false;
+        assert!(matches!(hi_app.overlay, Overlay::None));
+        assert!(!handle_key(
+            &mut hi_app,
+            None,
+            KeyCode::Esc,
+            &mut req_refresh
+        ));
+        assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 0 }));
+
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        let menu_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(menu_buf.contains("▄▀▀"));
+        assert!(menu_buf.contains("█▄█"));
+        assert!(menu_buf.contains("▄▀▄"));
+        assert!(!menu_buf.contains("preferences · refresh"));
+        assert!(menu_buf.contains("Esc resume"));
+
+        // Vertical Down moves to HELP & SHORTCUTS, Up back to Settings.
+        handle_key(&mut hi_app, None, KeyCode::Down, &mut req_refresh);
+        assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 1 }));
+        handle_key(&mut hi_app, None, KeyCode::Up, &mut req_refresh);
+        assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 0 }));
+        handle_key(&mut hi_app, None, KeyCode::Enter, &mut req_refresh);
+        assert!(matches!(
+            hi_app.overlay,
+            Overlay::Settings { selected_row: 0 }
+        ));
+        let prev_speed = hi_app.speed_idx;
+        handle_key(&mut hi_app, None, KeyCode::Right, &mut req_refresh);
+        assert_ne!(hi_app.speed_idx, prev_speed);
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        let settings_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(settings_buf.contains("Observatory Preferences"));
+        handle_key(&mut hi_app, None, KeyCode::Esc, &mut req_refresh);
+        assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 0 }));
+
+        // Pressing Up wraps cleanly to QUIT and Enter signals exit.
+        handle_key(&mut hi_app, None, KeyCode::Up, &mut req_refresh);
+        assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 2 }));
+        assert!(handle_key(
+            &mut hi_app,
+            None,
+            KeyCode::Enter,
+            &mut req_refresh
+        ));
 
         Ok(())
     }
