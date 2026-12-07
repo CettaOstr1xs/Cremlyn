@@ -9,23 +9,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use cremlyn_core::{
     AgentTurn, AiEffort, AiModelPreset, AlertConfig, AlertFinding, AutoSnapshotOutcome,
-    BloatCleanReport, BloatScan, ChatSessionSummary, ContainerInfo, DEFAULT_GEMINI_MODEL,
-    DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport, GitSyncItem, GitSyncItemKind,
-    GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport, HistoryStore, ListeningPort,
-    LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport,
-    RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource,
-    RemoteTarget, ResolvedRemote, SyncActivityKind, SyncActivityRecord, SyncDiffReport, SyncItem,
-    SyncItemKind, SystemStatus, UploadReport, add_remote_ignore_pattern, build_diagnostic_context,
-    clean_bloat, curated_ai_models, default_api_key_path, default_db_path,
-    default_systemd_user_dir, default_workspace_root, default_workspaces_config_path,
-    diff_git_repo, diff_remote, discover_all_remotes, discover_project_remote, evaluate_alerts,
-    execute_refresh, expand_tilde, git_commit_paths, git_pull_repo, git_push_repo, inspect_process,
-    list_subdirectories, load_alert_config, load_workspace_roots, matches_remote_ignore,
-    new_chat_session_id, normalize_model, plan_refresh, preview_git_file_diff,
-    preview_remote_file_diff, pull_remote_changes, read_podman_logs, read_unit_journal_logs,
-    reset_failed_user_unit, resolve_api_key, restart_user_unit, save_alert_config,
-    save_remote_link, save_workspace_roots, scan_bloat, scan_workspaces, send_desktop_notification,
-    stop_podman_container, terminate_process, timer_status, upload_pending,
+    BloatCleanReport, BloatScan, BottleneckKind, BottleneckReport, ChatSessionSummary,
+    ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport,
+    GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport,
+    HistoryStore, ListeningPort, LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo,
+    ProjectInfo, PullReport, RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth,
+    RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote, SyncActivityKind,
+    SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus, UploadReport,
+    add_remote_ignore_pattern, build_diagnostic_context, clean_bloat, curated_ai_models,
+    default_api_key_path, default_db_path, default_systemd_user_dir, default_workspace_root,
+    default_workspaces_config_path, diagnose_bottleneck, diff_git_repo, diff_remote,
+    discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh, expand_tilde,
+    git_commit_paths, git_pull_repo, git_push_repo, inspect_process, list_subdirectories,
+    load_alert_config, load_workspace_roots, matches_remote_ignore, new_chat_session_id,
+    normalize_model, plan_refresh, preview_git_file_diff, preview_remote_file_diff,
+    pull_remote_changes, read_podman_logs, read_unit_journal_logs, reset_failed_user_unit,
+    resolve_api_key, restart_user_unit, save_alert_config, save_remote_link, save_workspace_roots,
+    scan_bloat, scan_workspaces, send_desktop_notification, stop_podman_container,
+    terminate_process, throttle_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -51,6 +52,7 @@ const AMBER: Color = Color::Rgb(242, 193, 102);
 const CORAL: Color = Color::Rgb(232, 116, 97);
 
 const HISTORY_CAP: usize = 90;
+const FLIGHT_CAP: usize = 60;
 const TUI_PROCESS_LIMIT: usize = 80;
 const SLOW_REFRESH_EVERY_TICKS: u64 = 4;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
@@ -63,7 +65,10 @@ const SPLASH_FADE_DURATION: Duration = Duration::from_millis(520);
 const SPLASH_FRAME_MS: u64 = 40;
 const DASHBOARD_ENTRANCE_DURATION: Duration = Duration::from_millis(720);
 const TAB_REVEAL_DURATION: Duration = Duration::from_millis(360);
+const OVERLAY_REVEAL_DURATION: Duration = Duration::from_millis(200);
+const EXIT_FADE_DURATION: Duration = Duration::from_millis(260);
 const DASHBOARD_ENTRANCE_FRAME_MS: u64 = 35;
+const VISUAL_TICK_MS: u64 = 50;
 const SPLASH_LOGO: &[&str] = &[
     " ▄█████ █████▄  ██████ ██▄  ▄██ ██     ██  ██ ███  ██",
     "██      ██  ██  ██     ████████ ██     ▀████▀ ████ ██",
@@ -97,6 +102,7 @@ impl RightTab {
 enum SortMode {
     Memory,
     Cpu,
+    Io,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +363,36 @@ enum Overlay {
         query: String,
         state: TableState,
     },
+    FlightRecorder {
+        cursor: usize,
+        show_peak: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FlightFrame {
+    captured_at: i64,
+    cpu_pct: f32,
+    ram_pct: f64,
+    cpu_psi: f32,
+    io_psi: f32,
+    mem_psi: f32,
+    disk_bps: u64,
+    d_state: usize,
+    bottleneck: BottleneckReport,
+    culprits: Vec<ProcessInfo>,
+}
+
+struct ProcessGroupRow {
+    label: String,
+    is_project: bool,
+    lead_pid: u32,
+    count: usize,
+    memory_bytes: u64,
+    cpu_usage_percent: f32,
+    io_bytes_per_sec: u64,
+    ports: Vec<u16>,
+    has_d_state: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +435,7 @@ enum PaletteTarget {
     OpenMaintenance,
     OpenDevOps,
     OpenAlerts,
+    OpenFlightRecorder,
     OpenHelp,
     OpenWorkspaces,
     AiSlash(&'static str),
@@ -407,6 +444,8 @@ enum PaletteTarget {
     BloatScanProject(usize),
     SortRam,
     SortCpu,
+    SortIo,
+    ToggleProcessGroup,
     ToggleFilter,
     ForceRefresh,
 }
@@ -511,12 +550,14 @@ struct App {
     cpu_history: VecDeque<f64>,
     ram_history: VecDeque<f64>,
     net_history: VecDeque<u64>,
+    net_tx_history: VecDeque<u64>,
     gpus: Vec<GpuSnapshot>,
     gpu_idx: usize,
     gpu_history: VecDeque<f64>,
     known_ports: HashSet<u16>,
     observatory_summary: String,
     sort_mode: SortMode,
+    group_processes: bool,
     filter_query: String,
     filter_active: bool,
     overlay: Overlay,
@@ -561,10 +602,26 @@ struct App {
     alert_config: AlertConfig,
     active_alerts: Vec<AlertFinding>,
     last_notified_alerts: HashMap<&'static str, Instant>,
+    flight_ring: VecDeque<FlightFrame>,
+    peak_flight: Option<FlightFrame>,
+    bottleneck: BottleneckReport,
     maint_rx: Option<Receiver<MaintWorkerMsg>>,
     entrance_start: Option<Instant>,
     tab_reveal_start: Option<Instant>,
     anim_frame: usize,
+    disp_cpu: f64,
+    disp_cores: Vec<f64>,
+    core_peaks: Vec<f64>,
+    disp_ram: f64,
+    disp_swap: f64,
+    disp_gpu: f64,
+    last_visual_step: Instant,
+    ui_phase: usize,
+    animations_enabled: bool,
+    overlay_reveal_start: Option<Instant>,
+    overlay_close_start: Option<Instant>,
+    last_overlay_cells: Vec<(u16, u16, ratatui::buffer::Cell)>,
+    last_overlay_kind: Option<std::mem::Discriminant<Overlay>>,
 }
 
 impl App {
@@ -583,18 +640,39 @@ impl App {
         let chat_has_key = gateway.is_some() || resolve_api_key().is_some();
 
         let known_ports: HashSet<u16> = initial.listening_ports.iter().map(|p| p.port).collect();
+        let initial_bottleneck = diagnose_bottleneck(&initial, &[]);
+
+        let init_cpu = f64::from(initial.cpu_usage_percent).clamp(0.0, 100.0);
+        let init_cores: Vec<f64> = initial
+            .per_core_usage
+            .iter()
+            .map(|&v| f64::from(v).clamp(0.0, 100.0))
+            .collect();
+        let init_ram =
+            ratio_percent(initial.memory.used_bytes, initial.memory.total_bytes).clamp(0.0, 100.0);
+        let init_swap = if initial.memory.swap_total_bytes > 0 {
+            ratio_percent(
+                initial.memory.swap_used_bytes,
+                initial.memory.swap_total_bytes,
+            )
+            .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
 
         let mut app = Self {
             status: initial,
             cpu_history: VecDeque::with_capacity(HISTORY_CAP),
             ram_history: VecDeque::with_capacity(HISTORY_CAP),
             net_history: VecDeque::with_capacity(32),
+            net_tx_history: VecDeque::with_capacity(32),
             gpus: Vec::new(),
             gpu_idx: 0,
             gpu_history: VecDeque::with_capacity(HISTORY_CAP),
             known_ports,
             observatory_summary: String::from("local sqlite · ready"),
             sort_mode: SortMode::Memory,
+            group_processes: false,
             filter_query: String::new(),
             filter_active: false,
             overlay: Overlay::None,
@@ -639,10 +717,26 @@ impl App {
             alert_config: load_alert_config(),
             active_alerts: Vec::new(),
             last_notified_alerts: HashMap::new(),
+            flight_ring: VecDeque::with_capacity(FLIGHT_CAP),
+            peak_flight: None,
+            bottleneck: initial_bottleneck,
             maint_rx: None,
             entrance_start: None,
             tab_reveal_start: None,
             anim_frame: 0,
+            disp_cpu: init_cpu,
+            disp_cores: init_cores.clone(),
+            core_peaks: init_cores,
+            disp_ram: init_ram,
+            disp_swap: init_swap,
+            disp_gpu: 0.0,
+            last_visual_step: Instant::now(),
+            ui_phase: 0,
+            animations_enabled: false,
+            overlay_reveal_start: None,
+            overlay_close_start: None,
+            last_overlay_cells: Vec::new(),
+            last_overlay_kind: None,
         };
         app.refresh_alerts(false);
         app.record_history();
@@ -1258,6 +1352,7 @@ impl App {
     }
 
     fn refresh_alerts(&mut self, notify: bool) {
+        self.bottleneck = diagnose_bottleneck(&self.status, &self.gpus);
         self.active_alerts = evaluate_alerts(&self.status, &self.gpus, &self.alert_config);
         if !notify || !self.alert_config.desktop_notify || self.active_alerts.is_empty() {
             return;
@@ -1535,6 +1630,7 @@ impl App {
             PaletteTarget::OpenMaintenance => self.open_maintenance_overlay(),
             PaletteTarget::OpenDevOps => self.open_dev_ops_overlay(),
             PaletteTarget::OpenAlerts => self.open_alerts_overlay(),
+            PaletteTarget::OpenFlightRecorder => self.open_flight_recorder(),
             PaletteTarget::OpenHelp => self.overlay = Overlay::Help,
             PaletteTarget::OpenWorkspaces => self.open_workspace_picker(),
             PaletteTarget::AiSlash(cmd) => {
@@ -1566,6 +1662,15 @@ impl App {
             }
             PaletteTarget::SortCpu => {
                 self.sort_mode = SortMode::Cpu;
+                self.switch_right_tab(RightTab::Processes, store);
+            }
+            PaletteTarget::SortIo => {
+                self.sort_mode = SortMode::Io;
+                self.switch_right_tab(RightTab::Processes, store);
+            }
+            PaletteTarget::ToggleProcessGroup => {
+                self.group_processes = !self.group_processes;
+                self.clamp_selection();
                 self.switch_right_tab(RightTab::Processes, store);
             }
             PaletteTarget::ToggleFilter => {
@@ -2340,6 +2445,7 @@ impl App {
     }
 
     fn start_entrance_animation(&mut self) {
+        self.animations_enabled = true;
         self.entrance_start = Some(Instant::now());
     }
 
@@ -2351,6 +2457,8 @@ impl App {
     fn is_animating(&self) -> bool {
         Self::anim_progress(self.entrance_start, DASHBOARD_ENTRANCE_DURATION).is_some()
             || Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION).is_some()
+            || Self::anim_progress(self.overlay_reveal_start, OVERLAY_REVEAL_DURATION).is_some()
+            || Self::anim_progress(self.overlay_close_start, OVERLAY_REVEAL_DURATION).is_some()
     }
 
     fn refresh_animations(&mut self) {
@@ -2360,6 +2468,36 @@ impl App {
         if Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION).is_none() {
             self.tab_reveal_start = None;
         }
+        if Self::anim_progress(self.overlay_reveal_start, OVERLAY_REVEAL_DURATION).is_none() {
+            self.overlay_reveal_start = None;
+        }
+        if self.overlay_close_start.is_some()
+            && Self::anim_progress(self.overlay_close_start, OVERLAY_REVEAL_DURATION).is_none()
+        {
+            self.overlay_close_start = None;
+            if matches!(self.overlay, Overlay::None) {
+                self.last_overlay_cells.clear();
+            }
+        }
+        let next_kind =
+            (!matches!(self.overlay, Overlay::None)).then(|| std::mem::discriminant(&self.overlay));
+        if next_kind != self.last_overlay_kind {
+            if next_kind.is_some() {
+                self.overlay_close_start = None;
+                self.last_overlay_cells.clear();
+                if self.animations_enabled {
+                    self.overlay_reveal_start = Some(Instant::now());
+                }
+            } else {
+                self.overlay_reveal_start = None;
+                if self.animations_enabled && !self.last_overlay_cells.is_empty() {
+                    self.overlay_close_start = Some(Instant::now());
+                } else {
+                    self.last_overlay_cells.clear();
+                }
+            }
+            self.last_overlay_kind = next_kind;
+        }
     }
 
     fn entrance_progress(&self) -> Option<f64> {
@@ -2368,6 +2506,136 @@ impl App {
 
     fn tab_reveal_progress(&self) -> Option<f64> {
         Self::anim_progress(self.tab_reveal_start, TAB_REVEAL_DURATION)
+    }
+
+    fn overlay_reveal_progress(&self) -> Option<f64> {
+        Self::anim_progress(self.overlay_reveal_start, OVERLAY_REVEAL_DURATION)
+    }
+
+    fn overlay_close_progress(&self) -> Option<f64> {
+        Self::anim_progress(self.overlay_close_start, OVERLAY_REVEAL_DURATION)
+    }
+
+    fn target_ram_pct(&self) -> f64 {
+        ratio_percent(
+            self.status.memory.used_bytes,
+            self.status.memory.total_bytes,
+        )
+        .clamp(0.0, 100.0)
+    }
+
+    fn target_swap_pct(&self) -> f64 {
+        if self.status.memory.swap_total_bytes == 0 {
+            0.0
+        } else {
+            ratio_percent(
+                self.status.memory.swap_used_bytes,
+                self.status.memory.swap_total_bytes,
+            )
+            .clamp(0.0, 100.0)
+        }
+    }
+
+    fn target_gpu_pct(&self) -> f64 {
+        self.gpus.get(self.gpu_idx).map_or(0.0, |g| {
+            if let Some(busy) = g.busy_percent {
+                f64::from(busy).clamp(0.0, 100.0)
+            } else if let (Some(cur), Some(max)) = (g.cur_freq_mhz, g.max_freq_mhz)
+                && max > 0
+            {
+                ((f64::from(cur) / f64::from(max)) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    fn ease_metric(current: &mut f64, target: f64) {
+        let diff = target - *current;
+        if diff.abs() < 0.25 {
+            *current = target;
+        } else {
+            *current += diff * 0.36;
+        }
+    }
+
+    /// Advance smoothed dashboard gauges, decaying core peaks, and heartbeat/glow phase by one step.
+    fn step_visuals(&mut self) {
+        self.ui_phase = self.ui_phase.wrapping_add(1);
+
+        let target_cpu = f64::from(self.status.cpu_usage_percent).clamp(0.0, 100.0);
+        let target_ram = self.target_ram_pct();
+        let target_swap = self.target_swap_pct();
+        let target_gpu = self.target_gpu_pct();
+        Self::ease_metric(&mut self.disp_cpu, target_cpu);
+        Self::ease_metric(&mut self.disp_ram, target_ram);
+        Self::ease_metric(&mut self.disp_swap, target_swap);
+        Self::ease_metric(&mut self.disp_gpu, target_gpu);
+
+        let core_len = self.status.per_core_usage.len();
+        if self.disp_cores.len() != core_len {
+            self.disp_cores = self
+                .status
+                .per_core_usage
+                .iter()
+                .map(|&v| f64::from(v).clamp(0.0, 100.0))
+                .collect();
+            self.core_peaks = self.disp_cores.clone();
+        } else {
+            for (i, &raw) in self.status.per_core_usage.iter().enumerate() {
+                let target = f64::from(raw).clamp(0.0, 100.0);
+                Self::ease_metric(&mut self.disp_cores[i], target);
+                let peak = &mut self.core_peaks[i];
+                if self.disp_cores[i] >= *peak {
+                    *peak = self.disp_cores[i];
+                } else {
+                    *peak = (*peak - 1.4).max(self.disp_cores[i]);
+                }
+            }
+        }
+    }
+
+    fn metrics_settling(&self) -> bool {
+        let cpu_target = f64::from(self.status.cpu_usage_percent).clamp(0.0, 100.0);
+        if (self.disp_cpu - cpu_target).abs() >= 0.25
+            || (self.disp_ram - self.target_ram_pct()).abs() >= 0.25
+            || (self.disp_swap - self.target_swap_pct()).abs() >= 0.25
+            || (self.disp_gpu - self.target_gpu_pct()).abs() >= 0.25
+        {
+            return true;
+        }
+        self.status
+            .per_core_usage
+            .iter()
+            .enumerate()
+            .any(|(i, &raw)| {
+                let target = f64::from(raw).clamp(0.0, 100.0);
+                let cur = self.disp_cores.get(i).copied().unwrap_or(target);
+                let peak = self.core_peaks.get(i).copied().unwrap_or(cur);
+                (cur - target).abs() >= 0.25 || (peak - cur) >= 1.5
+            })
+    }
+
+    fn visual_cadence(&self) -> Duration {
+        if self.is_animating() || self.metrics_settling() {
+            Duration::from_millis(VISUAL_TICK_MS)
+        } else if self.disp_cpu >= 65.0 || self.bottleneck.kind != BottleneckKind::Healthy {
+            Duration::from_millis(120)
+        } else if self.disp_cpu >= 25.0 {
+            Duration::from_millis(220)
+        } else {
+            Duration::from_millis(380)
+        }
+    }
+
+    fn tick_visuals(&mut self) -> bool {
+        let cadence = self.visual_cadence();
+        if self.last_visual_step.elapsed() < cadence {
+            return false;
+        }
+        self.last_visual_step = Instant::now();
+        self.step_visuals();
+        true
     }
 
     fn load_chat_session(&mut self, store: &HistoryStore, session_id: &str) {
@@ -2824,6 +3092,9 @@ impl App {
             self.gpu_history.pop_front();
         }
         self.gpu_history.push_back(sample);
+        if self.gpu_history.len() == 1 {
+            self.disp_gpu = sample;
+        }
         self.refresh_alerts(true);
     }
 
@@ -2890,15 +3161,72 @@ impl App {
         }
         self.ram_history.push_back(ram);
 
-        let net_bps = self
+        let rx_bps = self
             .status
             .net_traffic
             .as_ref()
-            .map_or(0, |n| n.rx_bytes_per_sec.saturating_add(n.tx_bytes_per_sec));
+            .map_or(0, |n| n.rx_bytes_per_sec);
+        let tx_bps = self
+            .status
+            .net_traffic
+            .as_ref()
+            .map_or(0, |n| n.tx_bytes_per_sec);
         if self.net_history.len() == 32 {
             self.net_history.pop_front();
         }
-        self.net_history.push_back(net_bps);
+        self.net_history.push_back(rx_bps);
+        if self.net_tx_history.len() == 32 {
+            self.net_tx_history.pop_front();
+        }
+        self.net_tx_history.push_back(tx_bps);
+
+        self.bottleneck = diagnose_bottleneck(&self.status, &self.gpus);
+        let mut culprits = self.status.top_memory_processes.clone();
+        culprits.sort_by(|a, b| {
+            let score_b = (b.io_bytes_per_sec / (1024 * 64))
+                .saturating_add(u64::from(b.cpu_usage_percent.max(0.0) as u32) * 16)
+                .saturating_add(b.memory_bytes / (64 * 1024 * 1024));
+            let score_a = (a.io_bytes_per_sec / (1024 * 64))
+                .saturating_add(u64::from(a.cpu_usage_percent.max(0.0) as u32) * 16)
+                .saturating_add(a.memory_bytes / (64 * 1024 * 1024));
+            score_b.cmp(&score_a).then_with(|| a.pid.cmp(&b.pid))
+        });
+        culprits.truncate(6);
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let frame = FlightFrame {
+            captured_at: now_unix,
+            cpu_pct: self.status.cpu_usage_percent,
+            ram_pct: ram,
+            cpu_psi: self.status.cpu_pressure.map_or(0.0, |p| p.some_avg10),
+            io_psi: self.status.io_pressure.map_or(0.0, |p| p.some_avg10),
+            mem_psi: self.status.memory_pressure.map_or(0.0, |p| p.some_avg10),
+            disk_bps: self.status.disk_io.as_ref().map_or(0, |d| {
+                d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec)
+            }),
+            d_state: self.status.uninterruptible_count,
+            bottleneck: self.bottleneck.clone(),
+            culprits,
+        };
+        if frame.bottleneck.severity_score >= 45
+            && self
+                .peak_flight
+                .as_ref()
+                .is_none_or(|p| frame.bottleneck.severity_score >= p.bottleneck.severity_score)
+        {
+            self.peak_flight = Some(frame.clone());
+        }
+        if self.flight_ring.len() == FLIGHT_CAP {
+            self.flight_ring.pop_front();
+        }
+        self.flight_ring.push_back(frame);
+    }
+
+    fn match_project_for_cwd(&self, cwd: Option<&str>) -> Option<&str> {
+        match_project_name(&self.projects, cwd)
     }
 
     fn visible_processes(&self) -> Vec<&ProcessInfo> {
@@ -2911,8 +3239,10 @@ impl App {
                 if needle.is_empty() {
                     true
                 } else {
+                    let proj = self.match_project_for_cwd(p.cwd.as_deref()).unwrap_or("");
                     p.name.to_ascii_lowercase().contains(&needle)
                         || p.pid.to_string().contains(&needle)
+                        || proj.to_ascii_lowercase().contains(&needle)
                 }
             })
             .collect();
@@ -2928,47 +3258,212 @@ impl App {
                     .total_cmp(&a.cpu_usage_percent)
                     .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
             }),
+            SortMode::Io => list.sort_by(|a, b| {
+                b.io_bytes_per_sec
+                    .cmp(&a.io_bytes_per_sec)
+                    .then_with(|| b.cpu_usage_percent.total_cmp(&a.cpu_usage_percent))
+                    .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            }),
         }
         list
     }
 
+    fn grouped_processes(&self) -> Vec<ProcessGroupRow> {
+        let needle = self.filter_query.trim().to_ascii_lowercase();
+        let mut port_by_pid: HashMap<u32, Vec<u16>> = HashMap::new();
+        for port in &self.status.listening_ports {
+            if let Some(pid) = port.pid {
+                port_by_pid.entry(pid).or_default().push(port.port);
+            }
+        }
+
+        struct GroupAcc {
+            row: ProcessGroupRow,
+            lead_score: u64,
+        }
+        let mut buckets: HashMap<String, GroupAcc> = HashMap::new();
+
+        for p in &self.status.top_memory_processes {
+            let proj_name = self.match_project_for_cwd(p.cwd.as_deref());
+            let (key, label, is_project) = if let Some(pn) = proj_name {
+                (format!("proj:{pn}"), pn.to_string(), true)
+            } else {
+                let norm = p.name.trim().to_string();
+                (format!("app:{}", norm.to_ascii_lowercase()), norm, false)
+            };
+
+            let score = match self.sort_mode {
+                SortMode::Memory => p.memory_bytes,
+                SortMode::Cpu => (p.cpu_usage_percent.max(0.0) * 100.0) as u64,
+                SortMode::Io => p.io_bytes_per_sec,
+            };
+            let entry = buckets.entry(key).or_insert_with(|| GroupAcc {
+                row: ProcessGroupRow {
+                    label,
+                    is_project,
+                    lead_pid: p.pid,
+                    count: 0,
+                    memory_bytes: 0,
+                    cpu_usage_percent: 0.0,
+                    io_bytes_per_sec: 0,
+                    ports: Vec::new(),
+                    has_d_state: false,
+                },
+                lead_score: 0,
+            });
+            entry.row.count += 1;
+            entry.row.memory_bytes = entry.row.memory_bytes.saturating_add(p.memory_bytes);
+            entry.row.cpu_usage_percent += p.cpu_usage_percent.max(0.0);
+            entry.row.io_bytes_per_sec = entry
+                .row
+                .io_bytes_per_sec
+                .saturating_add(p.io_bytes_per_sec);
+            entry.row.has_d_state |= p.is_d_state;
+            if score >= entry.lead_score {
+                entry.lead_score = score;
+                entry.row.lead_pid = p.pid;
+            }
+            if let Some(ports) = port_by_pid.get(&p.pid) {
+                for &pt in ports {
+                    if !entry.row.ports.contains(&pt) {
+                        entry.row.ports.push(pt);
+                    }
+                }
+            }
+        }
+
+        let mut rows: Vec<ProcessGroupRow> = buckets
+            .into_values()
+            .map(|a| a.row)
+            .filter(|row| {
+                needle.is_empty()
+                    || row.label.to_ascii_lowercase().contains(&needle)
+                    || row.lead_pid.to_string().contains(&needle)
+            })
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Memory => rows.sort_by(|a, b| {
+                b.memory_bytes
+                    .cmp(&a.memory_bytes)
+                    .then_with(|| a.label.cmp(&b.label))
+            }),
+            SortMode::Cpu => rows.sort_by(|a, b| {
+                b.cpu_usage_percent
+                    .total_cmp(&a.cpu_usage_percent)
+                    .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            }),
+            SortMode::Io => rows.sort_by(|a, b| {
+                b.io_bytes_per_sec
+                    .cmp(&a.io_bytes_per_sec)
+                    .then_with(|| b.cpu_usage_percent.total_cmp(&a.cpu_usage_percent))
+            }),
+        }
+        rows
+    }
+
+    fn process_row_count(&self) -> usize {
+        if self.group_processes {
+            self.grouped_processes().len()
+        } else {
+            self.visible_processes().len()
+        }
+    }
+
     fn selected_process(&self) -> Option<ProcessInfo> {
         let idx = self.table_state.selected()?;
+        if self.group_processes {
+            let grp = self.grouped_processes().into_iter().nth(idx)?;
+            return self
+                .status
+                .top_memory_processes
+                .iter()
+                .find(|p| p.pid == grp.lead_pid)
+                .cloned();
+        }
         self.visible_processes().get(idx).copied().cloned()
     }
 
     fn clamp_selection(&mut self) {
-        let len = self.visible_processes().len();
-        if len == 0 {
-            self.table_state.select(None);
-        } else {
-            let current = self.table_state.selected().unwrap_or(0);
-            self.table_state.select(Some(current.min(len - 1)));
-        }
+        let len = self.process_row_count();
+        clamp_table_selection(&mut self.table_state, len);
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let len = self.visible_processes().len();
-        if len == 0 {
-            self.table_state.select(None);
-            return;
-        }
-        let current = self.table_state.selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
-        self.table_state.select(Some(next));
+        let len = self.process_row_count();
+        step_table_selection(&mut self.table_state, len, delta);
     }
 
     fn select_first(&mut self) {
-        if !self.visible_processes().is_empty() {
+        if self.process_row_count() > 0 {
             self.table_state.select(Some(0));
         }
     }
 
     fn select_last(&mut self) {
-        let len = self.visible_processes().len();
+        let len = self.process_row_count();
         if len > 0 {
             self.table_state.select(Some(len - 1));
         }
+    }
+
+    fn throttle_selected_process(&mut self, throttle: bool) {
+        let Some(proc_) = self.selected_process() else {
+            self.set_toast("▲ No process selected", true);
+            return;
+        };
+        match throttle_process(proc_.pid, throttle) {
+            Ok(msg) => self.set_toast(format!("✓ {} — {msg}", proc_.name), false),
+            Err(err) => self.set_toast(format!("▲ {err}"), true),
+        }
+    }
+
+    fn open_flight_recorder(&mut self) {
+        let show_peak = self.peak_flight.is_some();
+        let cursor = self.flight_ring.len().saturating_sub(1);
+        self.overlay = Overlay::FlightRecorder { cursor, show_peak };
+    }
+
+    fn ask_ai_about_flight_frame(&mut self, frame: &FlightFrame, store: Option<&HistoryStore>) {
+        let culprits: Vec<String> = frame
+            .culprits
+            .iter()
+            .take(5)
+            .map(|p| {
+                let mib = p.memory_bytes as f64 / (1024.0 * 1024.0);
+                let io = format_rate(p.io_bytes_per_sec);
+                format!(
+                    "{} (PID {}, {:.1}% CPU, {mib:.0} MiB RAM, IO {io}{})",
+                    p.name,
+                    p.pid,
+                    p.cpu_usage_percent,
+                    if p.is_d_state { ", D-STATE" } else { "" }
+                )
+            })
+            .collect();
+        let prompt = format!(
+            "Diagnose this captured Linux Flight Recorder hitch ({} ago): Verdict: {} (score {}/100) — {}. Metrics: CPU {:.1}%, RAM {:.1}%, Disk I/O {}, D-state tasks: {}, PSI cpu {:.1}% / io {:.1}% / mem {:.1}%. Top processes at that second: {}. Recommend safe fixes without killing essential desktop processes.",
+            format_relative_age(frame.captured_at),
+            frame.bottleneck.headline,
+            frame.bottleneck.severity_score,
+            frame.bottleneck.cause,
+            frame.cpu_pct,
+            frame.ram_pct,
+            format_rate(frame.disk_bps),
+            frame.d_state,
+            frame.cpu_psi,
+            frame.io_psi,
+            frame.mem_psi,
+            if culprits.is_empty() {
+                String::from("none recorded")
+            } else {
+                culprits.join("; ")
+            }
+        );
+        self.switch_right_tab(RightTab::AiChat, store);
+        self.chat_input = prompt;
+        self.chat_cursor = self.chat_input.chars().count();
+        self.submit_chat_input(store);
     }
 
     fn faster(&mut self) {
@@ -3124,10 +3619,36 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
 
     let run_result = event_loop(&mut terminal, &cmd_tx, &upd_rx, store.as_ref(), &mut app);
     let _ = cmd_tx.send(TelemetryCmd::Shutdown);
-    // Restore terminal immediately so quitting never freezes waiting for a slow telemetry sample.
+    if run_result.is_ok() {
+        let _ = play_exit_dissolve(&mut terminal, &mut app);
+    }
+    // Restore terminal cleanly after exit dissolve (or immediately on error) without blocking on worker shutdown.
     ratatui::restore();
     drop(worker_handle);
     run_result
+}
+
+fn play_exit_dissolve(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= EXIT_FADE_DURATION {
+            break;
+        }
+        let fade = (elapsed.as_secs_f64() / EXIT_FADE_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_dashboard(frame, app);
+            apply_pixel_reveal(frame.buffer_mut(), area, 1.0 - fade);
+        })?;
+        if event::poll(Duration::from_millis(DASHBOARD_ENTRANCE_FRAME_MS))? {
+            while event::poll(Duration::ZERO)? {
+                let _ = event::read()?;
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn play_splash_screen(
@@ -3462,6 +3983,9 @@ fn event_loop(
         }
         app.tick_typing();
         app.refresh_animations();
+        if app.tick_visuals() {
+            needs_redraw = true;
+        }
         let is_busy = app.chat_thinking
             || app.sync_rx.is_some()
             || app.project_scan_rx.is_some()
@@ -3478,7 +4002,7 @@ fn event_loop(
         }
 
         let tick_remaining = app.interval().saturating_sub(last_tick.elapsed());
-        let timeout = if app.is_animating() {
+        let timeout = if app.is_animating() || app.metrics_settling() {
             tick_remaining.min(Duration::from_millis(DASHBOARD_ENTRANCE_FRAME_MS))
         } else if app.chat_typing.is_some() {
             tick_remaining.min(Duration::from_millis(TYPING_TICK_MS))
@@ -3491,7 +4015,7 @@ fn event_loop(
         {
             tick_remaining.min(Duration::from_millis(100))
         } else {
-            tick_remaining.min(Duration::from_millis(250))
+            tick_remaining.min(app.visual_cadence())
         };
 
         if event::poll(timeout)? {
@@ -3612,6 +4136,14 @@ fn handle_key(
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     app.overlay = Overlay::None;
                 }
+                KeyCode::Char('n') => match throttle_process(pid, true) {
+                    Ok(msg) => app.set_toast(format!("✓ {name} — {msg}"), false),
+                    Err(err) => app.set_toast(format!("▲ {err}"), true),
+                },
+                KeyCode::Char('N') => match throttle_process(pid, false) {
+                    Ok(msg) => app.set_toast(format!("✓ {name} — {msg}"), false),
+                    Err(err) => app.set_toast(format!("▲ {err}"), true),
+                },
                 KeyCode::Char('x') => {
                     app.overlay = Overlay::ConfirmKill { pid, name };
                 }
@@ -4769,6 +5301,50 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::FlightRecorder { cursor, show_peak } => {
+            let ring_len = app.flight_ring.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Char('p') => {
+                    if app.peak_flight.is_some() {
+                        *show_peak = !*show_peak;
+                    } else {
+                        app.set_toast("◇ No severe hitch frame captured yet", false);
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    *show_peak = false;
+                    *cursor = cursor.saturating_sub(1);
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    *show_peak = false;
+                    if ring_len > 0 {
+                        *cursor = (*cursor + 1).min(ring_len - 1);
+                    }
+                }
+                KeyCode::Char('c') => {
+                    app.peak_flight = None;
+                    *show_peak = false;
+                    app.set_toast("✓ Cleared recorded peak hitch", false);
+                }
+                KeyCode::Enter => {
+                    let chosen = if *show_peak {
+                        app.peak_flight.clone()
+                    } else {
+                        app.flight_ring.get(*cursor).cloned()
+                    };
+                    if let Some(frame_snap) = chosen {
+                        app.ask_ai_about_flight_frame(&frame_snap, store);
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
     }
 
@@ -4936,6 +5512,9 @@ fn handle_key(
         KeyCode::Char('M') => {
             app.open_maintenance_overlay();
         }
+        KeyCode::Char('F') => {
+            app.open_flight_recorder();
+        }
         KeyCode::Char('/') => {
             app.filter_active = true;
         }
@@ -5068,9 +5647,25 @@ fn handle_key(
         },
         KeyCode::Char('m') if app.right_tab == RightTab::Processes => {
             app.sort_mode = SortMode::Memory;
+            app.clamp_selection();
         }
         KeyCode::Char('c') if app.right_tab == RightTab::Processes => {
             app.sort_mode = SortMode::Cpu;
+            app.clamp_selection();
+        }
+        KeyCode::Char('i') if app.right_tab == RightTab::Processes => {
+            app.sort_mode = SortMode::Io;
+            app.clamp_selection();
+        }
+        KeyCode::Char('t') if app.right_tab == RightTab::Processes => {
+            app.group_processes = !app.group_processes;
+            app.clamp_selection();
+        }
+        KeyCode::Char('n') if app.right_tab == RightTab::Processes => {
+            app.throttle_selected_process(true);
+        }
+        KeyCode::Char('N') if app.right_tab == RightTab::Processes => {
+            app.throttle_selected_process(false);
         }
         KeyCode::Char('+') | KeyCode::Char('=') => app.faster(),
         KeyCode::Char('-') | KeyCode::Char('_') => app.slower(),
@@ -5149,6 +5744,12 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_footer_bar(frame, root[3], app);
 
+    let overlay_progress = app.overlay_reveal_progress();
+    let overlay_close_progress = app.overlay_close_progress();
+    let has_overlay = !matches!(app.overlay, Overlay::None);
+    let capture_overlay = app.animations_enabled && has_overlay;
+    let overlay_bg = (capture_overlay || (has_overlay && overlay_progress.is_some()))
+        .then(|| frame.buffer_mut().clone());
     let has_selected_project = app.selected_project().is_some();
     match &mut app.overlay {
         Overlay::None => {}
@@ -5344,10 +5945,145 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             );
             draw_command_palette_overlay(frame, area, query, &items, state);
         }
+        Overlay::FlightRecorder { cursor, show_peak } => {
+            draw_flight_recorder_overlay(
+                frame,
+                area,
+                &app.flight_ring,
+                app.peak_flight.as_ref(),
+                &app.projects,
+                *cursor,
+                *show_peak,
+            );
+        }
+    }
+
+    if capture_overlay && let Some(bg) = overlay_bg.as_ref() {
+        app.last_overlay_cells = capture_overlay_cells(frame.buffer_mut(), bg, area);
+    }
+
+    if let (Some(progress), Some(bg)) = (overlay_progress, overlay_bg.as_ref()) {
+        apply_overlay_pixel_reveal(frame.buffer_mut(), bg, area, progress);
+    } else if matches!(app.overlay, Overlay::None)
+        && let Some(close_progress) = overlay_close_progress
+        && !app.last_overlay_cells.is_empty()
+    {
+        apply_overlay_pixel_dissolve(
+            frame.buffer_mut(),
+            &app.last_overlay_cells,
+            area,
+            close_progress,
+        );
     }
 
     if let Some(progress) = entrance_progress {
         apply_pixel_reveal(frame.buffer_mut(), area, progress);
+    }
+}
+
+enum RadialPixelState {
+    ShowOverlay,
+    Shimmer(&'static str, Color),
+    ShowBg,
+}
+
+fn overlay_pixel_state(area: Rect, x: u16, y: u16, sweep: f64) -> RadialPixelState {
+    const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let half_w = f64::from(area.width.max(1)) / 2.0;
+    let half_h = f64::from(area.height.max(1)) / 2.0;
+    let cx = f64::from(area.left()) + half_w;
+    let cy = f64::from(area.top()) + half_h;
+    let dx = ((f64::from(x) - cx).abs() / half_w).min(1.0);
+    let dy = ((f64::from(y) - cy).abs() / half_h).min(1.0);
+    let radial = (dx * 0.55 + dy * 0.45).clamp(0.0, 1.0);
+    let dither = f64::from(BAYER_4X4[(y as usize) & 3][(x as usize) & 3]) / 16.0;
+    let threshold = 0.62 * radial + 0.38 * dither;
+    if sweep >= threshold {
+        RadialPixelState::ShowOverlay
+    } else if sweep >= threshold - 0.16 {
+        let edge = (sweep - (threshold - 0.16)) / 0.16;
+        if edge > 0.62 {
+            RadialPixelState::Shimmer("◈", BUTTER)
+        } else {
+            RadialPixelState::Shimmer("░", MINT)
+        }
+    } else {
+        RadialPixelState::ShowBg
+    }
+}
+
+fn capture_overlay_cells(
+    buf: &ratatui::buffer::Buffer,
+    bg: &ratatui::buffer::Buffer,
+    area: Rect,
+) -> Vec<(u16, u16, ratatui::buffer::Cell)> {
+    let mut cells = Vec::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let (Some(cell), Some(prev)) = (buf.cell((x, y)), bg.cell((x, y)))
+                && cell != prev
+            {
+                cells.push((x, y, cell.clone()));
+            }
+        }
+    }
+    cells
+}
+
+fn apply_overlay_pixel_reveal(
+    buf: &mut ratatui::buffer::Buffer,
+    bg: &ratatui::buffer::Buffer,
+    area: Rect,
+    progress: f64,
+) {
+    if area.width == 0 || area.height == 0 || progress >= 1.0 {
+        return;
+    }
+    let sweep = progress.clamp(0.0, 1.0) * 1.18;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let (Some(cell), Some(prev)) = (buf.cell_mut((x, y)), bg.cell((x, y))) else {
+                continue;
+            };
+            if cell == prev {
+                continue;
+            }
+            match overlay_pixel_state(area, x, y, sweep) {
+                RadialPixelState::ShowOverlay => {}
+                RadialPixelState::Shimmer(glyph, color) => {
+                    cell.set_symbol(glyph);
+                    cell.set_fg(color);
+                    cell.set_bg(CANVAS);
+                }
+                RadialPixelState::ShowBg => *cell = prev.clone(),
+            }
+        }
+    }
+}
+
+fn apply_overlay_pixel_dissolve(
+    buf: &mut ratatui::buffer::Buffer,
+    cells: &[(u16, u16, ratatui::buffer::Cell)],
+    area: Rect,
+    close_progress: f64,
+) {
+    if area.width == 0 || area.height == 0 || close_progress >= 1.0 {
+        return;
+    }
+    let sweep = (1.0 - close_progress.clamp(0.0, 1.0)) * 1.18;
+    for (x, y, saved) in cells {
+        let Some(cell) = buf.cell_mut((*x, *y)) else {
+            continue;
+        };
+        match overlay_pixel_state(area, *x, *y, sweep) {
+            RadialPixelState::ShowOverlay => *cell = saved.clone(),
+            RadialPixelState::Shimmer(glyph, color) => {
+                cell.set_symbol(glyph);
+                cell.set_fg(color);
+                cell.set_bg(CANVAS);
+            }
+            RadialPixelState::ShowBg => {}
+        }
     }
 }
 
@@ -5436,6 +6172,14 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )
     };
 
+    let pulse_glyph = DIAMOND_PULSE[app.ui_phase % DIAMOND_PULSE.len()];
+    let pulse_color = if app.disp_cpu >= 85.0 {
+        CORAL
+    } else if app.disp_cpu >= 65.0 {
+        AMBER
+    } else {
+        MINT
+    };
     let left = Line::from(vec![
         Span::styled(
             " ◆ CREMLYN ",
@@ -5445,7 +6189,14 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {} ", app.status.hostname),
+            format!(" {pulse_glyph}"),
+            Style::default()
+                .fg(pulse_color)
+                .bg(FOREST)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", app.status.hostname),
             Style::default()
                 .fg(BUTTER)
                 .bg(FOREST)
@@ -5481,7 +6232,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let cpu = f64::from(app.status.cpu_usage_percent).clamp(0.0, 100.0);
+    let cpu = app.disp_cpu.clamp(0.0, 100.0);
     let temp_span = match app.status.cpu_temp_celsius {
         Some(t) => Span::styled(
             format!(" · {t:.0}°C "),
@@ -5516,7 +6267,57 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Style::default().fg(SAGE),
     )]);
 
-    let block = card_block(title_left).title_top(title_right.alignment(Alignment::Right));
+    let radar_color = match app.bottleneck.kind {
+        BottleneckKind::Healthy => MINT,
+        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => AMBER,
+        BottleneckKind::DiskIoStall
+        | BottleneckKind::MemoryThrash
+        | BottleneckKind::DStateFreeze => CORAL,
+    };
+    let max_radar = usize::from(area.width).saturating_sub(18).max(16);
+    let radar_msg = match &app.bottleneck.culprit {
+        Some(culprit) => format!("{} · {culprit}", app.bottleneck.headline),
+        None => app.bottleneck.headline.clone(),
+    };
+    let mut bottom_spans = vec![
+        Span::styled(
+            " ◆ RADAR: ",
+            Style::default()
+                .fg(radar_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} ", truncate(&radar_msg, max_radar)),
+            Style::default().fg(if app.bottleneck.kind == BottleneckKind::Healthy {
+                SAGE
+            } else {
+                BUTTER
+            }),
+        ),
+    ];
+    if app.peak_flight.is_some() {
+        bottom_spans.push(Span::styled(
+            " · [F] hitch ",
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let cpu_accent = if matches!(app.bottleneck.kind, BottleneckKind::DStateFreeze) || cpu >= 92.0 {
+        Some(CORAL)
+    } else if matches!(
+        app.bottleneck.kind,
+        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle
+    ) || cpu >= 82.0
+        || app.status.cpu_temp_celsius.is_some_and(|t| t >= 85.0)
+    {
+        Some(AMBER)
+    } else {
+        None
+    };
+
+    let block = reactive_card_block(title_left, cpu_accent, app.ui_phase)
+        .title_top(title_right.alignment(Alignment::Right))
+        .title_bottom(Line::from(bottom_spans).alignment(Alignment::Left));
 
     let samples: Vec<f64> = app.cpu_history.iter().copied().collect();
     let max_x = (HISTORY_CAP.saturating_sub(1)) as f64;
@@ -5610,7 +6411,15 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
         right_spans.push(Span::raw(" "));
     }
 
-    let mut block = card_block(title_left);
+    let core_hot = app.status.cpu_temp_celsius.is_some_and(|t| t >= 85.0)
+        || app
+            .status
+            .per_core_usage
+            .iter()
+            .any(|&v| f64::from(v) >= 90.0);
+    let core_accent = core_hot.then_some(AMBER);
+
+    let mut block = reactive_card_block(title_left, core_accent, app.ui_phase);
     if !right_spans.is_empty() {
         block = block.title_top(Line::from(right_spans).alignment(Alignment::Right));
     }
@@ -5621,56 +6430,100 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let inner_h = usize::from(inner.height);
     let mut lines = Vec::new();
     let cores = &app.status.per_core_usage;
-    let two_cols = inner_w >= 34 && cores.len() >= 4;
-    let bar_len = if two_cols {
-        // Stretch across the full container width: 2 * ("C0  " [4] + bar + " 100%" [5]) + gap [2] = 20
-        (inner_w.saturating_sub(20) / 2).clamp(4, 40)
-    } else {
-        inner_w.saturating_sub(11).clamp(6, 56)
+    let smoothed_core = |idx: usize, raw: f32| -> (f64, f64) {
+        let fallback = f64::from(raw).clamp(0.0, 100.0);
+        let val = app.disp_cores.get(idx).copied().unwrap_or(fallback);
+        let peak = app.core_peaks.get(idx).copied().unwrap_or(val);
+        (val, peak)
     };
+    let two_cols = inner_w >= 34 && cores.len() >= 4;
+    let bar_rows_needed = if two_cols {
+        cores.len().div_ceil(2)
+    } else {
+        cores.len()
+    };
+    let reserve_power = usize::from(app.status.battery.is_some()) * 2;
+    let use_heatmap =
+        cores.len() > 12 || (cores.len() >= 4 && inner_h < bar_rows_needed + reserve_power);
 
-    if two_cols {
-        let half = cores.len().div_ceil(2);
-        for row_idx in 0..half {
+    if use_heatmap && !cores.is_empty() {
+        let grid_cols = if inner_w >= 48 {
+            4
+        } else if inner_w >= 36 {
+            3
+        } else {
+            2
+        };
+        let cell_w = (inner_w / grid_cols).max(8);
+        for row_idx in 0..cores.len().div_ceil(grid_cols) {
             let mut spans = Vec::new();
-            let left_val = f64::from(cores[row_idx]).clamp(0.0, 100.0);
-            spans.push(Span::styled(
-                format!("C{row_idx:<2} "),
-                Style::default().fg(SAGE),
-            ));
-            spans.extend(mini_bar_spans(left_val, bar_len));
-            spans.push(Span::styled(
-                format!("{left_val:>4.0}%  "),
-                Style::default().fg(level_color(left_val)),
-            ));
-
-            if let Some(&right_raw) = cores.get(row_idx + half) {
-                let right_val = f64::from(right_raw).clamp(0.0, 100.0);
-                spans.push(Span::styled(
-                    format!("C{:<2} ", row_idx + half),
-                    Style::default().fg(SAGE),
-                ));
-                spans.extend(mini_bar_spans(right_val, bar_len));
-                spans.push(Span::styled(
-                    format!("{right_val:>4.0}%"),
-                    Style::default().fg(level_color(right_val)),
-                ));
+            for col_idx in 0..grid_cols {
+                let core_idx = row_idx * grid_cols + col_idx;
+                if let Some(&raw) = cores.get(core_idx) {
+                    let (val, peak) = smoothed_core(core_idx, raw);
+                    spans.extend(heatmap_cell_spans(
+                        core_idx,
+                        val,
+                        peak,
+                        cell_w,
+                        col_idx + 1 < grid_cols,
+                    ));
+                }
             }
             lines.push(Line::from(spans));
         }
     } else {
-        for (idx, &raw) in cores.iter().enumerate() {
-            let val = f64::from(raw).clamp(0.0, 100.0);
-            let mut spans = vec![Span::styled(
-                format!("C{idx:<2} "),
-                Style::default().fg(SAGE),
-            )];
-            spans.extend(mini_bar_spans(val, bar_len));
-            spans.push(Span::styled(
-                format!(" {val:>4.0}%"),
-                Style::default().fg(level_color(val)),
-            ));
-            lines.push(Line::from(spans));
+        let bar_len = if two_cols {
+            // Stretch across the full container width: 2 * ("C0  " [4] + bar + " 100%" [5]) + gap [2] = 20
+            (inner_w.saturating_sub(20) / 2).clamp(4, 40)
+        } else {
+            inner_w.saturating_sub(11).clamp(6, 56)
+        };
+
+        if two_cols {
+            let half = cores.len().div_ceil(2);
+            for row_idx in 0..half {
+                let mut spans = Vec::new();
+                let (left_val, left_peak) = smoothed_core(row_idx, cores[row_idx]);
+                spans.push(Span::styled(
+                    format!("C{row_idx:<2} "),
+                    Style::default().fg(SAGE),
+                ));
+                spans.extend(core_bar_spans(left_val, left_peak, bar_len));
+                spans.push(Span::styled(
+                    format!("{left_val:>4.0}%  "),
+                    Style::default().fg(level_color(left_val)),
+                ));
+
+                if let Some(&right_raw) = cores.get(row_idx + half) {
+                    let right_idx = row_idx + half;
+                    let (right_val, right_peak) = smoothed_core(right_idx, right_raw);
+                    spans.push(Span::styled(
+                        format!("C{right_idx:<2} "),
+                        Style::default().fg(SAGE),
+                    ));
+                    spans.extend(core_bar_spans(right_val, right_peak, bar_len));
+                    spans.push(Span::styled(
+                        format!("{right_val:>4.0}%"),
+                        Style::default().fg(level_color(right_val)),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+        } else {
+            for (idx, &raw) in cores.iter().enumerate() {
+                let (val, peak) = smoothed_core(idx, raw);
+                let mut spans = vec![Span::styled(
+                    format!("C{idx:<2} "),
+                    Style::default().fg(SAGE),
+                )];
+                spans.extend(core_bar_spans(val, peak, bar_len));
+                spans.push(Span::styled(
+                    format!(" {val:>4.0}%"),
+                    Style::default().fg(level_color(val)),
+                ));
+                lines.push(Line::from(spans));
+            }
         }
     }
 
@@ -5790,7 +6643,8 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mem = &app.status.memory;
-    let used_pct = ratio_percent(mem.used_bytes, mem.total_bytes);
+    let raw_used_pct = ratio_percent(mem.used_bytes, mem.total_bytes);
+    let used_pct = app.disp_ram.clamp(0.0, 100.0);
     let cache_pct = ratio_percent(mem.cached_bytes, mem.total_bytes);
     let avail_pct = ratio_percent(mem.available_bytes, mem.total_bytes);
 
@@ -5805,20 +6659,63 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
     ]);
 
-    let mut block = card_block(title_left);
-    if let Some(psi) = app.status.memory_pressure {
-        block = block.title_top(
-            Line::from(vec![
-                Span::styled(" PSI ", Style::default().fg(SAGE)),
-                Span::styled(
-                    format!("{:.1}% ", psi.some_avg10),
-                    Style::default()
-                        .fg(pressure_color(psi.some_avg10))
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])
-            .alignment(Alignment::Right),
-        );
+    let mem_accent = if matches!(
+        app.bottleneck.kind,
+        BottleneckKind::DiskIoStall | BottleneckKind::MemoryThrash | BottleneckKind::DStateFreeze
+    ) || raw_used_pct >= 92.0
+    {
+        Some(CORAL)
+    } else if raw_used_pct >= 84.0 {
+        Some(AMBER)
+    } else {
+        None
+    };
+
+    let mut block = reactive_card_block(title_left, mem_accent, app.ui_phase);
+    let mut psi_spans = Vec::new();
+    if let Some(p) = app.status.cpu_pressure {
+        psi_spans.push(Span::styled("C ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled(
+            format!("{:.0}%", p.some_avg10),
+            Style::default()
+                .fg(pressure_color(p.some_avg10))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(p) = app.status.io_pressure {
+        if !psi_spans.is_empty() {
+            psi_spans.push(Span::styled("·", Style::default().fg(BORDER)));
+        }
+        psi_spans.push(Span::styled("IO ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled(
+            format!("{:.0}%", p.some_avg10),
+            Style::default()
+                .fg(pressure_color(p.some_avg10))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(p) = app.status.memory_pressure {
+        if !psi_spans.is_empty() {
+            psi_spans.push(Span::styled("·", Style::default().fg(BORDER)));
+        }
+        psi_spans.push(Span::styled("M ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled(
+            format!("{:.0}%", p.some_avg10),
+            Style::default()
+                .fg(pressure_color(p.some_avg10))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.status.uninterruptible_count > 0 {
+        psi_spans.push(Span::styled(
+            format!(" D:{}", app.status.uninterruptible_count),
+            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !psi_spans.is_empty() {
+        psi_spans.insert(0, Span::styled(" PSI ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::raw(" "));
+        block = block.title_top(Line::from(psi_spans).alignment(Alignment::Right));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -5895,7 +6792,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if mem.swap_total_bytes > 0 {
-        let swap_pct = ratio_percent(mem.swap_used_bytes, mem.swap_total_bytes);
+        let swap_pct = app.disp_swap.clamp(0.0, 100.0);
         let mut s = vec![Span::styled(
             format!("{:<label_w$}", "SWAP"),
             Style::default().fg(SAGE),
@@ -6087,7 +6984,8 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
         " ▸ DEV ENVIRONMENT ",
         Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
     )]);
-    let mut block = card_block(title_left);
+    let dev_accent = (!app.status.failed_user_units.is_empty()).then_some(AMBER);
+    let mut block = reactive_card_block(title_left, dev_accent, app.ui_phase);
     if let Some(ref net) = app.status.net_traffic {
         block = block.title_top(
             Line::from(vec![
@@ -6141,19 +7039,21 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if let Some(ref traffic) = app.status.net_traffic
         && lines.len() + 4 < inner_h
     {
-        let spark_w = inner_w.saturating_sub(36).clamp(8, 28);
-        let spark = sparkline_string(&app.net_history, spark_w);
+        let spark_w = (inner_w.saturating_sub(34) / 2).clamp(5, 16);
+        let rx_spark = sparkline_string(&app.net_history, spark_w);
+        let tx_spark = sparkline_string(&app.net_tx_history, spark_w);
         lines.push(Line::from(vec![
             Span::styled("TRAFFIC   ", Style::default().fg(SAGE)),
             Span::styled(
-                format!("↓{:<10}", format_rate(traffic.rx_bytes_per_sec)),
+                format!("↓{:<9}", format_rate(traffic.rx_bytes_per_sec)),
                 Style::default().fg(MINT),
             ),
+            Span::styled(rx_spark, Style::default().fg(MINT)),
             Span::styled(
-                format!("↑{:<10}", format_rate(traffic.tx_bytes_per_sec)),
+                format!(" ↑{:<9}", format_rate(traffic.tx_bytes_per_sec)),
                 Style::default().fg(BUTTER),
             ),
-            Span::styled(spark, Style::default().fg(MINT)),
+            Span::styled(tx_spark, Style::default().fg(BUTTER)),
         ]));
     }
 
@@ -6332,15 +7232,20 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let sort_label = match app.sort_mode {
         SortMode::Memory => "sort: RAM ▼",
         SortMode::Cpu => "sort: CPU ▼",
+        SortMode::Io => "sort: IO ▼",
+    };
+    let mode_label = if app.group_processes {
+        "grouped [t]"
+    } else {
+        "flat [t]"
     };
 
-    let visible = app.visible_processes();
-    let visible_len = visible.len();
     let selected_pos = app.table_state.selected().map(|i| i + 1).unwrap_or(0);
     let total_procs = app
         .status
         .total_process_count
         .max(app.status.top_memory_processes.len());
+    let wide = area.width >= 66;
 
     let mut left_spans = vec![
         Span::styled(
@@ -6348,6 +7253,7 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("[{sort_label}] "), Style::default().fg(MINT)),
+        Span::styled(format!("[{mode_label}] "), Style::default().fg(SAGE)),
     ];
     if app.filter_active || !app.filter_query.is_empty() {
         let cursor = if app.filter_active { "█" } else { "" };
@@ -6361,61 +7267,196 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
     let title_left = Line::from(left_spans);
 
-    let count_label = if !app.filter_query.is_empty() {
+    let total_ram = app.status.memory.total_bytes;
+    let (visible_len, rows, header, constraints) =
+        if app.group_processes {
+            let groups = app.grouped_processes();
+            let g_len = groups.len();
+            let rows: Vec<Row<'_>> =
+                groups
+                    .into_iter()
+                    .map(|g| {
+                        let name_lbl = if g.is_project {
+                            format!("◇ {}", truncate(&g.label, 20))
+                        } else {
+                            truncate(&g.label, 22)
+                        };
+                        let io_str = if g.io_bytes_per_sec > 0 {
+                            format_rate(g.io_bytes_per_sec)
+                        } else {
+                            String::from("—")
+                        };
+                        let ports_str = if g.ports.is_empty() {
+                            String::from("—")
+                        } else {
+                            g.ports
+                                .iter()
+                                .take(2)
+                                .map(|pt| format!(":{pt}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        let mut cells = vec![
+                            Cell::from(format!("{:>4}x", g.count))
+                                .style(Style::default().fg(if g.is_project { MINT } else { SAGE })),
+                            Cell::from(if g.has_d_state {
+                                format!("[D] {name_lbl}")
+                            } else {
+                                name_lbl
+                            })
+                            .style(Style::default().fg(
+                                if g.has_d_state {
+                                    CORAL
+                                } else if g.is_project {
+                                    MINT
+                                } else {
+                                    BUTTER
+                                },
+                            )),
+                        ];
+                        if wide {
+                            cells.push(Cell::from(ports_str).style(Style::default().fg(BUTTER)));
+                        }
+                        cells.push(Cell::from(format!("{:>9}", io_str)).style(
+                            Style::default().fg(if g.io_bytes_per_sec >= 1024 * 1024 {
+                                AMBER
+                            } else {
+                                SAGE
+                            }),
+                        ));
+                        cells.push(
+                            Cell::from(format!("{:>9}", format_bytes(g.memory_bytes)))
+                                .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                        );
+                        cells.push(Cell::from(format!("{:>5.1}%", g.cpu_usage_percent)).style(
+                            Style::default().fg(level_color(f64::from(g.cpu_usage_percent))),
+                        ));
+                        Row::new(cells)
+                    })
+                    .collect();
+
+            let mut hdr = vec![Cell::from("  CNT"), Cell::from("PROJECT / APP")];
+            let mut cons = vec![Constraint::Length(6), Constraint::Min(14)];
+            if wide {
+                hdr.push(Cell::from("PORTS"));
+                cons.push(Constraint::Length(10));
+            }
+            hdr.extend([
+                Cell::from("  DISK IO"),
+                Cell::from("      RAM"),
+                Cell::from("  CPU%"),
+            ]);
+            cons.extend([
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(7),
+            ]);
+            (
+                g_len,
+                rows,
+                Row::new(hdr).style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD)),
+                cons,
+            )
+        } else {
+            let visible = app.visible_processes();
+            let v_len = visible.len();
+            let rows: Vec<Row<'_>> =
+                visible
+                    .into_iter()
+                    .map(|p| {
+                        let share = ratio_percent(p.memory_bytes, total_ram);
+                        let proj_tag = app.match_project_for_cwd(p.cwd.as_deref());
+                        let proc_lbl = match (p.is_d_state, proj_tag) {
+                            (true, Some(pn)) => format!("[D] {} [{pn}]", p.name),
+                            (true, None) => format!("[D] {}", p.name),
+                            (false, Some(pn)) => format!("{} [{pn}]", p.name),
+                            (false, None) => p.name.clone(),
+                        };
+                        let io_str = if p.io_bytes_per_sec > 0 {
+                            format_rate(p.io_bytes_per_sec)
+                        } else {
+                            String::from("—")
+                        };
+                        let mut cells = vec![
+                            Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
+                            Cell::from(truncate(&proc_lbl, 24)).style(Style::default().fg(
+                                if p.is_d_state {
+                                    CORAL
+                                } else if proj_tag.is_some() {
+                                    MINT
+                                } else {
+                                    BUTTER
+                                },
+                            )),
+                        ];
+                        if wide {
+                            cells.push(
+                                Cell::from(share_bar_string(share))
+                                    .style(Style::default().fg(level_color(share * 2.5))),
+                            );
+                        }
+                        cells.push(Cell::from(format!("{:>9}", io_str)).style(
+                            Style::default().fg(if p.io_bytes_per_sec >= 1024 * 1024 {
+                                AMBER
+                            } else {
+                                SAGE
+                            }),
+                        ));
+                        cells.push(
+                            Cell::from(format!("{:>9}", format_bytes(p.memory_bytes)))
+                                .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                        );
+                        cells.push(Cell::from(format!("{:>5.1}%", p.cpu_usage_percent)).style(
+                            Style::default().fg(level_color(f64::from(p.cpu_usage_percent))),
+                        ));
+                        Row::new(cells)
+                    })
+                    .collect();
+
+            let mut hdr = vec![Cell::from("   PID"), Cell::from("PROCESS")];
+            let mut cons = vec![Constraint::Length(7), Constraint::Min(14)];
+            if wide {
+                hdr.push(Cell::from("SHARE"));
+                cons.push(Constraint::Length(9));
+            }
+            hdr.extend([
+                Cell::from("  DISK IO"),
+                Cell::from("      RAM"),
+                Cell::from("  CPU%"),
+            ]);
+            cons.extend([
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(7),
+            ]);
+            (
+                v_len,
+                rows,
+                Row::new(hdr).style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD)),
+                cons,
+            )
+        };
+
+    let count_label = if app.group_processes {
+        format!(" {selected_pos}/{visible_len} groups ({total_procs} procs) ")
+    } else if !app.filter_query.is_empty() {
         format!(" {selected_pos}/{visible_len} filtered ({total_procs} total) ")
     } else {
         format!(" {selected_pos}/{total_procs} ")
     };
     let title_right = Line::from(vec![Span::styled(count_label, Style::default().fg(SAGE))]);
-
     let block = card_block(title_left).title_bottom(title_right.alignment(Alignment::Right));
 
-    let total_ram = app.status.memory.total_bytes;
-    let rows: Vec<Row<'_>> = visible
-        .into_iter()
-        .map(|p| {
-            let share = ratio_percent(p.memory_bytes, total_ram);
-            Row::new(vec![
-                Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
-                Cell::from(truncate(&p.name, 22)).style(Style::default().fg(BUTTER)),
-                Cell::from(share_bar_string(share))
-                    .style(Style::default().fg(level_color(share * 2.5))),
-                Cell::from(format!("{:>9}", format_bytes(p.memory_bytes)))
-                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                Cell::from(format!("{:>5.1}%", p.cpu_usage_percent))
-                    .style(Style::default().fg(level_color(f64::from(p.cpu_usage_percent)))),
-            ])
-        })
-        .collect();
-
-    let header = Row::new(vec![
-        Cell::from("   PID"),
-        Cell::from("PROCESS"),
-        Cell::from("SHARE"),
-        Cell::from("      RAM"),
-        Cell::from("  CPU%"),
-    ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
-
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(7),
-            Constraint::Min(14),
-            Constraint::Length(9),
-            Constraint::Length(10),
-            Constraint::Length(7),
-        ],
-    )
-    .header(header)
-    .block(block)
-    .row_highlight_style(
-        Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
-            .add_modifier(Modifier::BOLD),
-    )
-    .highlight_symbol("▸");
+    let table = Table::new(rows, constraints)
+        .header(header)
+        .block(block)
+        .row_highlight_style(
+            Style::default()
+                .bg(FOREST)
+                .fg(BUTTER)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸");
 
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
@@ -6515,15 +7556,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     // 1. Live GPU Activity Braille Waveform
-    let busy_val = gpu
-        .busy_percent
-        .map(f64::from)
-        .or_else(|| {
-            let (cur, max) = (gpu.cur_freq_mhz?, gpu.max_freq_mhz?);
-            (max > 0).then(|| (f64::from(cur) / f64::from(max)) * 100.0)
-        })
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
+    let busy_val = app.disp_gpu.clamp(0.0, 100.0);
 
     let clock_str = match (gpu.cur_freq_mhz, gpu.max_freq_mhz) {
         (Some(cur), Some(max)) => format!(" · {cur}/{max} MHz"),
@@ -6558,7 +7591,17 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Style::default().fg(SAGE),
     ));
 
-    let wave_block = card_block(wave_left).title_top(wave_right.alignment(Alignment::Right));
+    let gpu_accent =
+        if !gpu.throttle_reasons.is_empty() || gpu.temp_celsius.is_some_and(|t| t >= 88.0) {
+            Some(CORAL)
+        } else if gpu.temp_celsius.is_some_and(|t| t >= 78.0) {
+            Some(AMBER)
+        } else {
+            None
+        };
+
+    let wave_block = reactive_card_block(wave_left, gpu_accent, app.ui_phase)
+        .title_top(wave_right.alignment(Alignment::Right));
     let samples: Vec<f64> = app.gpu_history.iter().copied().collect();
     let max_x = (HISTORY_CAP.saturating_sub(1)) as f64;
     let offset = HISTORY_CAP.saturating_sub(samples.len()) as f64;
@@ -7456,7 +8499,7 @@ fn draw_inspect_overlay(frame: &mut Frame<'_>, area: Rect, detail: &ProcessDetai
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
-        " [Esc/Enter] close · [x] SIGTERM ",
+        " [Esc/Enter] close · [n/N] throttle/restore · [x] SIGTERM ",
         Style::default().fg(SAGE),
     )]);
 
@@ -9593,6 +10636,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         row("o", "Dev Services (ports, containers, failed units)"),
         row("!", "Alerts & thresholds / top offenders"),
         row("B / M", "Workspace bloat cleaner / Maintenance refresh"),
+        row("F", "Flight Recorder (replay last 60s / hitch peak)"),
         row("/", "Filter Processes, Projects, or History"),
         row("+ / - / r", "Refresh speed / reload metrics"),
         row("? / F1", "Open this shortcuts overlay"),
@@ -9601,7 +10645,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         section("PROCESSES (1) & GPU (2)"),
         row("↑↓ / j k", "Move selection"),
         row("Enter / x", "Inspect details / kill process"),
-        row("m / c", "Sort by RAM / CPU"),
+        row("m / c / i", "Sort by RAM / CPU / Disk I/O"),
+        row("t / n / N", "Group by Project / Throttle / Restore PID"),
         row("← / →", "Switch GPU adapter"),
     ];
 
@@ -10282,6 +11327,12 @@ fn build_filtered_palette_items(
             target: PaletteTarget::OpenAlerts,
         },
         PaletteItem {
+            category: "OPS",
+            label: String::from("Flight Recorder: Hitch & Bottleneck Replay"),
+            hint: "F",
+            target: PaletteTarget::OpenFlightRecorder,
+        },
+        PaletteItem {
             category: "PROJECT",
             label: String::from("Manage Watched Project Folders"),
             hint: "f",
@@ -10328,6 +11379,18 @@ fn build_filtered_palette_items(
             label: String::from("Sort Processes by CPU"),
             hint: "c",
             target: PaletteTarget::SortCpu,
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Sort Processes by Disk I/O"),
+            hint: "i",
+            target: PaletteTarget::SortIo,
+        },
+        PaletteItem {
+            category: "VIEW",
+            label: String::from("Toggle Project / App Process Grouping"),
+            hint: "t",
+            target: PaletteTarget::ToggleProcessGroup,
         },
         PaletteItem {
             category: "VIEW",
@@ -10504,6 +11567,239 @@ fn draw_command_palette_overlay(
     )
     .highlight_symbol("▸");
     frame.render_stateful_widget(table, chunks[1], state);
+}
+
+fn match_project_name<'a>(projects: &'a [ProjectInfo], cwd: Option<&str>) -> Option<&'a str> {
+    let cwd_path = Path::new(cwd?);
+    projects
+        .iter()
+        .filter(|proj| cwd_path.starts_with(&proj.path))
+        .max_by_key(|proj| proj.path.as_os_str().len())
+        .map(|proj| proj.name.as_str())
+}
+
+fn draw_flight_recorder_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    flight_ring: &VecDeque<FlightFrame>,
+    peak_flight: Option<&FlightFrame>,
+    projects: &[ProjectInfo],
+    cursor: usize,
+    show_peak: bool,
+) {
+    let w = area.width.saturating_sub(4).clamp(68, 102);
+    let h = area.height.saturating_sub(4).clamp(18, 26);
+    let popup = centered_fixed_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let ring_len = flight_ring.len();
+    let idx = cursor.min(ring_len.saturating_sub(1));
+    let selected_frame = if show_peak {
+        peak_flight.or_else(|| flight_ring.get(idx))
+    } else {
+        flight_ring.get(idx)
+    };
+    let is_showing_peak = show_peak && peak_flight.is_some();
+
+    let mode_pill = if is_showing_peak {
+        Span::styled(
+            " PEAK HITCH ",
+            Style::default()
+                .fg(CANVAS)
+                .bg(CORAL)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!(
+                " FRAME {}/{} ",
+                if ring_len == 0 { 0 } else { idx + 1 },
+                ring_len
+            ),
+            Style::default()
+                .fg(FOREST)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if is_showing_peak { CORAL } else { BUTTER }))
+        .style(Style::default().bg(CANVAS))
+        .title(Line::from(vec![
+            Span::styled(
+                " ◆ FLIGHT RECORDER · HITCH REPLAY ",
+                Style::default()
+                    .fg(FOREST)
+                    .bg(BUTTER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            mode_pill,
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(
+                " [←→] scrub · [p] peak hitch · [Enter] ask AI · [c] clear peak · [Esc] close ",
+                Style::default().fg(SAGE),
+            ))
+            .alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let Some(snap) = selected_frame else {
+        frame.render_widget(Paragraph::new("  No flight samples captured yet."), inner);
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(6), Constraint::Min(6)])
+        .split(inner);
+
+    // Compact 60-sample severity strip so hitches jump right off the timeline.
+    let mut timeline_spans = vec![Span::styled("  TIMELINE ", Style::default().fg(SAGE))];
+    for (i, f) in flight_ring.iter().enumerate() {
+        let ch = if f.bottleneck.severity_score >= 70 {
+            "█"
+        } else if f.bottleneck.severity_score >= 45 {
+            "▆"
+        } else if f.bottleneck.severity_score >= 25 {
+            "▄"
+        } else {
+            "▂"
+        };
+        let mut color = if f.bottleneck.severity_score >= 70 {
+            CORAL
+        } else if f.bottleneck.severity_score >= 45 {
+            AMBER
+        } else {
+            MINT
+        };
+        if !is_showing_peak && i == idx {
+            color = BUTTER;
+        }
+        timeline_spans.push(Span::styled(
+            ch,
+            Style::default()
+                .fg(color)
+                .add_modifier(if !is_showing_peak && i == idx {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+    }
+
+    let verdict_color = match snap.bottleneck.kind {
+        BottleneckKind::Healthy => MINT,
+        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => AMBER,
+        BottleneckKind::DiskIoStall
+        | BottleneckKind::MemoryThrash
+        | BottleneckKind::DStateFreeze => CORAL,
+    };
+    let summary_lines = vec![
+        Line::from(timeline_spans),
+        Line::from(vec![
+            Span::styled("  VERDICT  ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "{} (score {}/100 · {} ago)",
+                    snap.bottleneck.headline,
+                    snap.bottleneck.severity_score,
+                    format_relative_age(snap.captured_at)
+                ),
+                Style::default()
+                    .fg(verdict_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  CAUSE    ", Style::default().fg(SAGE)),
+            Span::styled(snap.bottleneck.cause.clone(), Style::default().fg(BUTTER)),
+        ]),
+        Line::from(vec![
+            Span::styled("  PRESSURE ", Style::default().fg(SAGE)),
+            Span::styled(
+                format!(
+                    "CPU {:.1}% · RAM {:.1}% · Disk {} · D-state {} · PSI C {:.1}% / IO {:.1}% / M {:.1}%",
+                    snap.cpu_pct,
+                    snap.ram_pct,
+                    format_rate(snap.disk_bps),
+                    snap.d_state,
+                    snap.cpu_psi,
+                    snap.io_psi,
+                    snap.mem_psi
+                ),
+                Style::default().fg(MINT),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "  TOP CULPRITS AT THIS SECOND",
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
+
+    let rows: Vec<Row<'_>> = snap
+        .culprits
+        .iter()
+        .map(|p| {
+            let io = if p.io_bytes_per_sec > 0 {
+                format_rate(p.io_bytes_per_sec)
+            } else {
+                String::from("—")
+            };
+            let proj = match_project_name(projects, p.cwd.as_deref()).unwrap_or("—");
+            Row::new(vec![
+                Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
+                Cell::from(if p.is_d_state {
+                    format!("[D] {}", truncate(&p.name, 18))
+                } else {
+                    truncate(&p.name, 22)
+                })
+                .style(Style::default().fg(if p.is_d_state {
+                    CORAL
+                } else {
+                    BUTTER
+                })),
+                Cell::from(truncate(proj, 16)).style(Style::default().fg(MINT)),
+                Cell::from(format!("{:>10}", io)).style(Style::default().fg(AMBER)),
+                Cell::from(format!("{:>9}", format_bytes(p.memory_bytes)))
+                    .style(Style::default().fg(BUTTER)),
+                Cell::from(format!("{:>5.1}%", p.cpu_usage_percent))
+                    .style(Style::default().fg(level_color(f64::from(p.cpu_usage_percent)))),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec![
+        Cell::from("   PID"),
+        Cell::from("PROCESS"),
+        Cell::from("PROJECT"),
+        Cell::from("  DISK IO"),
+        Cell::from("      RAM"),
+        Cell::from("  CPU%"),
+    ])
+    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(7),
+            Constraint::Min(18),
+            Constraint::Length(17),
+            Constraint::Length(11),
+            Constraint::Length(10),
+            Constraint::Length(7),
+        ],
+    )
+    .header(header);
+    frame.render_widget(table, chunks[1]);
 }
 
 fn draw_history_vitals_tab(
@@ -11526,7 +12822,7 @@ fn push_tool_line(lines: &mut Vec<Line<'static>>, text: &str, view_width: usize)
     let max_w = view_width.saturating_sub(6).max(14);
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("⚙ ", Style::default().fg(MINT)),
+        Span::styled("◈ ", Style::default().fg(MINT)),
         Span::styled(truncate(text, max_w), Style::default().fg(SAGE)),
     ]));
 }
@@ -11716,6 +13012,122 @@ fn card_block(title: Line<'_>) -> Block<'_> {
         .border_style(Style::default().fg(BORDER))
         .style(Style::default().bg(CANVAS))
         .title(title)
+}
+
+fn reactive_card_block(title: Line<'_>, accent: Option<Color>, phase: usize) -> Block<'_> {
+    let Some(target) = accent else {
+        return card_block(title);
+    };
+    const PULSE: [f64; 6] = [0.24, 0.38, 0.56, 0.72, 0.56, 0.38];
+    let border_color = lerp_color(BORDER, target, PULSE[phase % PULSE.len()]);
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(CANVAS))
+        .title(title)
+}
+
+/// Core utilization gauge (`mini_bar_spans`) with a decaying Butter peak-hold tick (`│`) in trailing headroom.
+fn core_bar_spans(percent: f64, peak_percent: f64, width: usize) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let clamped = percent.clamp(0.0, 100.0);
+    let peak = peak_percent.clamp(clamped, 100.0);
+    if peak - clamped <= 3.0 {
+        return mini_bar_spans(clamped, width);
+    }
+
+    let lit = ((clamped / 100.0) * width as f64).round() as usize;
+    let lit = if clamped > 0.5 { lit.max(1) } else { 0 }.min(width);
+    let peak_idx = (((peak / 100.0) * width as f64).round() as usize)
+        .saturating_sub(1)
+        .min(width.saturating_sub(1));
+
+    if peak_idx < lit || width.saturating_sub(lit) == 0 {
+        return mini_bar_spans(clamped, width);
+    }
+
+    let mut spans = Vec::with_capacity(6);
+    if lit > 0 {
+        // Reuse the filled portion + needle from `mini_bar_spans`, stripping its trailing empty run.
+        let mut base = mini_bar_spans(clamped, width);
+        if width > lit {
+            base.pop();
+        }
+        spans.extend(base);
+    }
+
+    let before_peak = peak_idx.saturating_sub(lit);
+    let after_peak = width.saturating_sub(peak_idx + 1);
+    if before_peak > 0 {
+        spans.push(Span::styled(
+            "┄".repeat(before_peak),
+            Style::default().fg(FOREST),
+        ));
+    }
+    spans.push(Span::styled(
+        "│",
+        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+    ));
+    if after_peak > 0 {
+        spans.push(Span::styled(
+            "┄".repeat(after_peak),
+            Style::default().fg(FOREST),
+        ));
+    }
+    spans
+}
+
+fn heatmap_cell_spans(
+    core_idx: usize,
+    percent: f64,
+    peak_percent: f64,
+    cell_width: usize,
+    pad_right: bool,
+) -> Vec<Span<'static>> {
+    let val = percent.clamp(0.0, 100.0);
+    let glyph = if peak_percent - val >= 14.0 && val < 70.0 {
+        "◈"
+    } else if val >= 85.0 {
+        "█"
+    } else if val >= 60.0 {
+        "▓"
+    } else if val >= 30.0 {
+        "▒"
+    } else if val >= 5.0 {
+        "░"
+    } else {
+        "·"
+    };
+    let glyph_color = if glyph == "◈" {
+        BUTTER
+    } else {
+        level_color(val)
+    };
+    let label = format!("C{core_idx:<2}");
+    let pct = format!("{val:>3.0}%");
+    let used = label.len() + 1 + pct.len();
+    let tail = if pad_right {
+        cell_width.saturating_sub(used).max(1)
+    } else {
+        0
+    };
+    let mut spans = vec![
+        Span::styled(label, Style::default().fg(SAGE)),
+        Span::styled(
+            glyph,
+            Style::default()
+                .fg(glyph_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(pct, Style::default().fg(level_color(val))),
+    ];
+    if tail > 0 {
+        spans.push(Span::raw(" ".repeat(tail)));
+    }
+    spans
 }
 
 /// Signature Cremlyn gradient telemetry meter (`▰▰▰▰◆┄┄┄┄`) with Mint -> Butter -> Amber -> Coral ramp.
@@ -12051,6 +13463,17 @@ mod tests {
                 some_avg60: 0.2,
                 full_avg10: 0.0,
             }),
+            cpu_pressure: Some(MemoryPressure {
+                some_avg10: 1.2,
+                some_avg60: 0.8,
+                full_avg10: 0.0,
+            }),
+            io_pressure: Some(MemoryPressure {
+                some_avg10: 0.6,
+                some_avg60: 0.3,
+                full_avg10: 0.0,
+            }),
+            uninterruptible_count: 0,
             disk_io: Some(DiskIoRate {
                 device: String::from("nvme0n1"),
                 read_bytes_per_sec: 12 * 1024 * 1024,
@@ -12117,12 +13540,18 @@ mod tests {
                     name: String::from("brave"),
                     memory_bytes: 1_200 * 1024 * 1024,
                     cpu_usage_percent: 4.5,
+                    io_bytes_per_sec: 128 * 1024,
+                    cwd: None,
+                    is_d_state: false,
                 },
                 ProcessInfo {
                     pid: 200,
                     name: String::from("cargo"),
                     memory_bytes: 400 * 1024 * 1024,
                     cpu_usage_percent: 62.0,
+                    io_bytes_per_sec: 18 * 1024 * 1024,
+                    cwd: None,
+                    is_d_state: false,
                 },
             ],
         }
@@ -13461,6 +14890,277 @@ mod tests {
                 .iter()
                 .any(|m| m.text.contains("clloo_files") || m.text.contains("API key"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bottleneck_radar_project_process_grouping_and_flight_recorder_work() -> Result<()> {
+        let mut st = sample_status();
+        st.top_memory_processes = vec![
+            ProcessInfo {
+                pid: 301,
+                name: String::from("cargo"),
+                memory_bytes: 256 * 1024 * 1024,
+                cpu_usage_percent: 90.0,
+                io_bytes_per_sec: 140 * 1024 * 1024,
+                cwd: Some(String::from("/home/cee/Personal.Projects/Cremlyn")),
+                is_d_state: false,
+            },
+            ProcessInfo {
+                pid: 302,
+                name: String::from("rustc"),
+                memory_bytes: 512 * 1024 * 1024,
+                cpu_usage_percent: 160.0,
+                io_bytes_per_sec: 12 * 1024 * 1024,
+                cwd: Some(String::from(
+                    "/home/cee/Personal.Projects/Cremlyn/crates/cremlyn-cli",
+                )),
+                is_d_state: false,
+            },
+            ProcessInfo {
+                pid: 401,
+                name: String::from("firefox"),
+                memory_bytes: 900 * 1024 * 1024,
+                cpu_usage_percent: 5.0,
+                io_bytes_per_sec: 0,
+                cwd: Some(String::from("/home/cee")),
+                is_d_state: false,
+            },
+        ];
+
+        let mut app = App::new(st.clone(), 1);
+        app.projects = vec![ProjectInfo {
+            name: String::from("Cremlyn"),
+            path: PathBuf::from("/home/cee/Personal.Projects/Cremlyn"),
+            stacks: vec![String::from("Rust")],
+            git_branch: Some(String::from("main")),
+            git_dirty_count: 1,
+            active_ports: vec![],
+            artifact_dirs: vec![String::from("target")],
+        }];
+
+        // Toggle project grouping `[t]` & Disk I/O sorting `[i]`
+        let mut req_refresh = false;
+        handle_key(&mut app, None, KeyCode::Char('t'), &mut req_refresh);
+        handle_key(&mut app, None, KeyCode::Char('i'), &mut req_refresh);
+        assert!(app.group_processes);
+        assert_eq!(app.sort_mode, SortMode::Io);
+
+        let groups = app.grouped_processes();
+        assert_eq!(groups[0].label, "Cremlyn");
+        assert_eq!(groups[0].count, 2);
+        assert!(groups[0].is_project);
+        assert_eq!(groups[0].io_bytes_per_sec, 152 * 1024 * 1024);
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let grouped_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(grouped_buf.contains("sort: IO"));
+        assert!(grouped_buf.contains("grouped [t]"));
+        assert!(grouped_buf.contains("RADAR:"));
+        assert!(grouped_buf.contains("Cremlyn"));
+
+        // Inject an I/O stall tick -> captures Peak Flight Hitch, even after host calms down later!
+        let mut spike = st.clone();
+        spike.io_pressure = Some(MemoryPressure {
+            some_avg10: 38.0,
+            some_avg60: 15.0,
+            full_avg10: 6.0,
+        });
+        spike.top_memory_processes = app.status.top_memory_processes.clone();
+        app.update(spike);
+        assert!(app.peak_flight.is_some());
+
+        // Host recovers afterwards, yet Flight Recorder `[F]` preserves the captured peak hitch!
+        app.update(st);
+        handle_key(&mut app, None, KeyCode::Char('F'), &mut req_refresh);
+        assert!(matches!(
+            app.overlay,
+            Overlay::FlightRecorder {
+                show_peak: true,
+                ..
+            }
+        ));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let flight_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(flight_buf.contains("FLIGHT RECORDER"));
+        assert!(flight_buf.contains("PEAK HITCH"));
+        assert!(flight_buf.contains("DISK I/O STALL"));
+        assert!(flight_buf.contains("Cremlyn"));
+
+        // `Enter` in Flight Recorder hands the captured hitch frame straight to AI Chat!
+        handle_key(&mut app, None, KeyCode::Enter, &mut req_refresh);
+        assert_eq!(app.right_tab, RightTab::AiChat);
+        assert!(!app.chat_messages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn visual_smoothing_heatmap_dual_spark_overlay_unfold_and_reactive_glow() -> Result<()> {
+        let mut st = sample_status();
+        st.cpu_usage_percent = 18.0;
+        st.per_core_usage = vec![15.0, 20.0, 12.0, 18.0];
+        st.net_traffic = Some(NetTrafficRate {
+            interface: String::from("enp0s3"),
+            rx_bytes_per_sec: 120_000,
+            tx_bytes_per_sec: 48_000,
+            total_rx_bytes: 5_000_000,
+            total_tx_bytes: 2_000_000,
+        });
+
+        let mut app = App::new(st.clone(), 1);
+        app.workspace_roots.clear();
+        app.projects_loaded = true;
+
+        // 1. Metric jump triggers eased interpolation + peak-hold trail when core drops back down.
+        let mut jump = st.clone();
+        jump.cpu_usage_percent = 94.0;
+        jump.per_core_usage = vec![92.0, 25.0, 15.0, 20.0];
+        jump.failed_user_units = vec![String::from("broken.service")];
+        app.update(jump);
+        app.step_visuals();
+        assert!(app.disp_cpu > 25.0 && app.disp_cpu < 94.0);
+        assert!(app.disp_cores[0] > 20.0 && app.disp_cores[0] < 92.0);
+        assert_eq!(app.net_history.back().copied(), Some(120_000));
+        assert_eq!(app.net_tx_history.back().copied(), Some(48_000));
+
+        // Let disp_cores[0] climb near peak, then drop target -> core_peaks[0] leaves peak-hold marker.
+        for _ in 0..8 {
+            app.step_visuals();
+        }
+        let peak_before_drop = app.core_peaks[0];
+        let mut cooldown = st.clone();
+        cooldown.cpu_usage_percent = 24.0;
+        cooldown.per_core_usage = vec![18.0, 20.0, 12.0, 18.0];
+        app.update(cooldown);
+        for _ in 0..6 {
+            app.step_visuals();
+        }
+        assert!(app.core_peaks[0] > app.disp_cores[0] + 4.0);
+        assert!(peak_before_drop >= app.core_peaks[0]);
+        let peak_spans = core_bar_spans(app.disp_cores[0], app.core_peaks[0], 12);
+        assert!(peak_spans.iter().any(|s| s.content == "│"));
+
+        // 2. Reactive border accent pulses away from default calm BORDER under failure/load.
+        let reactive_line: String = peak_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(reactive_line.contains('│'));
+        let mut anomaly = st.clone();
+        anomaly.cpu_usage_percent = 95.0;
+        anomaly.failed_user_units = vec![String::from("broken.service")];
+        anomaly.per_core_usage = (0..16).map(|i| ((i * 6 + 10) % 98) as f32).collect();
+        let mut hi_app = App::new(anomaly, 1);
+        hi_app.workspace_roots.clear();
+        hi_app.projects_loaded = true;
+        hi_app.ui_phase = 2;
+
+        // 3. 16-core workstation renders full 16 cores in compact heatmap + dual RX/TX sparklines.
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        let buf_str: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_str.contains("C15"));
+        assert!(buf_str.contains("TRAFFIC"));
+        // Calm outer top-right clock text still present alongside reactive CORAL/AMBER borders.
+        let has_reactive_border = terminal.backend().buffer().content().iter().any(|c| {
+            matches!(c.fg, Color::Rgb(r, _, _) if r > 80)
+                && (c.symbol() == "╭" || c.symbol() == "─")
+        });
+        assert!(has_reactive_border);
+
+        // 4. Overlay pixel-unfold animates modal region cleanly while keeping outer canvas/dashboard intact.
+        let bg = terminal.backend().buffer().clone();
+        hi_app.overlay = Overlay::Help;
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_dashboard(frame, &mut hi_app);
+            apply_overlay_pixel_reveal(frame.buffer_mut(), &bg, area, 0.35);
+        })?;
+        let mid_overlay: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(mid_overlay.contains('◈') || mid_overlay.contains('░'));
+        assert!(mid_overlay.contains("CREMLYN"));
+
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_dashboard(frame, &mut hi_app);
+            apply_overlay_pixel_reveal(frame.buffer_mut(), &bg, area, 1.0);
+        })?;
+        let final_overlay: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(final_overlay.contains("COMMANDS & SHORTCUTS"));
+
+        // 5. Closing an overlay captures modal cells and dissolves inward cleanly.
+        hi_app.animations_enabled = true;
+        hi_app.refresh_animations();
+        hi_app.overlay_reveal_start = None;
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        assert!(!hi_app.last_overlay_cells.is_empty());
+
+        hi_app.overlay = Overlay::None;
+        hi_app.refresh_animations();
+        assert!(hi_app.overlay_close_progress().is_some());
+        let captured = hi_app.last_overlay_cells.clone();
+        hi_app.overlay_close_start = None;
+
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_dashboard(frame, &mut hi_app);
+            apply_overlay_pixel_dissolve(frame.buffer_mut(), &captured, area, 0.45);
+        })?;
+        let mid_close: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(mid_close.contains('◈') || mid_close.contains('░'));
+        assert!(mid_close.contains("CREMLYN"));
+
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_dashboard(frame, &mut hi_app);
+            apply_overlay_pixel_dissolve(frame.buffer_mut(), &captured, area, 1.0);
+        })?;
+        let done_close: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!done_close.contains("COMMANDS & SHORTCUTS"));
+        assert!(done_close.contains("C15"));
+
         Ok(())
     }
 }

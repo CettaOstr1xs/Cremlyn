@@ -45,12 +45,12 @@ pub use remote::{
     pull_remote_changes, save_remote_link, upload_pending,
 };
 pub use status::{
-    BatteryStats, ContainerInfo, CpuPowerInfo, DEFAULT_TOP_PROCESSES, DiskIoRate, DiskStats,
-    ListeningPort, LiveCollector, LoadAverage, MemoryPressure, MemoryStats, NetTrafficRate,
-    NetworkInfo, ProcessDetail, ProcessInfo, SystemStatus, ThermalReading, ToolchainInfo,
-    ZramStats, collect_memory_stats, collect_status, collect_status_with_top,
-    collect_top_memory_processes, inspect_process, read_podman_logs, stop_podman_container,
-    terminate_process,
+    BatteryStats, BottleneckKind, BottleneckReport, ContainerInfo, CpuPowerInfo,
+    DEFAULT_TOP_PROCESSES, DiskIoRate, DiskStats, ListeningPort, LiveCollector, LoadAverage,
+    MemoryPressure, MemoryStats, NetTrafficRate, NetworkInfo, ProcessDetail, ProcessInfo,
+    SystemStatus, ThermalReading, ToolchainInfo, ZramStats, collect_memory_stats, collect_status,
+    collect_status_with_top, collect_top_memory_processes, diagnose_bottleneck, inspect_process,
+    read_podman_logs, stop_podman_container, terminate_process, throttle_process,
 };
 pub use store::{
     AUTO_BASELINE_COOLDOWN_SECS, AUTO_EVENT_COOLDOWN_SECS, AlertConfig, AlertFinding,

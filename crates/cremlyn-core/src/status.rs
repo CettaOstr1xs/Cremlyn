@@ -9,11 +9,12 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sysinfo::{
-    CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate,
-    RefreshKind, Signal, System, UpdateKind,
+    CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessStatus,
+    ProcessesToUpdate, RefreshKind, Signal, System, UpdateKind,
 };
 
 use crate::error::CremlynError;
+use crate::gpu::GpuSnapshot;
 use crate::refresh::query_failed_user_units;
 
 /// Default number of top processes included in a status snapshot.
@@ -50,6 +51,12 @@ pub struct SystemStatus {
     pub zram: Option<ZramStats>,
     /// Linux PSI memory pressure averages from `/proc/pressure/memory`, if exposed.
     pub memory_pressure: Option<MemoryPressure>,
+    /// Linux PSI CPU pressure averages from `/proc/pressure/cpu`, if exposed.
+    pub cpu_pressure: Option<MemoryPressure>,
+    /// Linux PSI I/O pressure averages from `/proc/pressure/io`, if exposed.
+    pub io_pressure: Option<MemoryPressure>,
+    /// Count of processes currently blocked in Linux `D` (uninterruptible I/O sleep) state.
+    pub uninterruptible_count: usize,
     /// Live primary block-device read/write throughput from `/proc/diskstats`.
     pub disk_io: Option<DiskIoRate>,
     /// Laptop battery charge and power state, if a battery is present.
@@ -263,6 +270,45 @@ pub struct ProcessInfo {
     pub memory_bytes: u64,
     /// CPU utilization percentage (may exceed 100% on multi-core workloads).
     pub cpu_usage_percent: f32,
+    /// Live disk read + write throughput for this PID in bytes/sec (from `/proc/<pid>/io`).
+    pub io_bytes_per_sec: u64,
+    /// Current working directory resolved cleanly on demand for top processes.
+    pub cwd: Option<String>,
+    /// True when the process is blocked in uninterruptible disk sleep (`D`-state).
+    pub is_d_state: bool,
+}
+
+/// High-level root cause classification computed by [`diagnose_bottleneck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BottleneckKind {
+    /// Kernel pressures, I/O wait, memory, and thermals are balanced.
+    Healthy,
+    /// Uninterruptible `D`-state tasks blocked on storage/kernel I/O.
+    DStateFreeze,
+    /// Block I/O saturation or high PSI I/O stall latency.
+    DiskIoStall,
+    /// Heavy RAM / ZRAM paging and memory stall pressure.
+    MemoryThrash,
+    /// CPU or GPU thermal/power frequency clamp.
+    ThermalThrottle,
+    /// High runnable queue / CPU PSI contention.
+    CpuSaturation,
+}
+
+/// Plain-English live system bottleneck diagnosis synthesized from PSI, I/O, ZRAM, and thermals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BottleneckReport {
+    /// Primary bottleneck category.
+    pub kind: BottleneckKind,
+    /// Normalized severity score (`0..=100`).
+    pub severity_score: u8,
+    /// Short dashboard headline (e.g. `DISK I/O STALL`).
+    pub headline: String,
+    /// Concise root-cause metric breakdown.
+    pub cause: String,
+    /// Highest-impact culprit process or subsystem, if known.
+    pub culprit: Option<String>,
 }
 
 /// Collect a live snapshot of the local host with default top-process count.
@@ -282,7 +328,10 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage(),
         );
     }
 
@@ -293,7 +342,10 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage(),
         );
     }
 
@@ -343,6 +395,9 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
         memory: collect_memory_stats_with_fallback(&sys),
         zram: collect_zram_stats(),
         memory_pressure: collect_memory_pressure(),
+        cpu_pressure: read_pressure_file("/proc/pressure/cpu"),
+        io_pressure: read_pressure_file("/proc/pressure/io"),
+        uninterruptible_count: count_d_state_processes(&sys),
         disk_io,
         battery: collect_battery(),
         network,
@@ -354,7 +409,11 @@ pub fn collect_status_with_top(top_n: usize) -> SystemStatus {
         containers: collect_running_containers(),
         failed_user_units: query_failed_user_units(),
         total_process_count: sys.processes().len(),
-        top_memory_processes: collect_top_processes(&sys, top_n),
+        top_memory_processes: collect_top_processes(
+            &sys,
+            top_n,
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.as_secs_f64(),
+        ),
     }
 }
 
@@ -378,6 +437,7 @@ pub struct LiveCollector {
     toolchains: Vec<ToolchainInfo>,
     prev_disk: Option<(String, u64, u64, Instant)>,
     prev_net: Option<(String, u64, u64, Instant)>,
+    prev_proc_at: Option<Instant>,
     has_slow_sample: bool,
 }
 
@@ -393,7 +453,10 @@ impl LiveCollector {
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage(),
             );
         }
 
@@ -415,6 +478,7 @@ impl LiveCollector {
             toolchains: Vec::new(),
             prev_disk,
             prev_net,
+            prev_proc_at: Some(now),
             has_slow_sample: false,
         }
     }
@@ -426,11 +490,19 @@ impl LiveCollector {
     pub fn sample(&mut self, refresh_slow: bool) -> SystemStatus {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
+        let now = Instant::now();
+        let proc_elapsed = self
+            .prev_proc_at
+            .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64());
+        self.prev_proc_at = Some(now);
         if self.max_processes > 0 {
             self.sys.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage(),
             );
         }
 
@@ -447,7 +519,6 @@ impl LiveCollector {
         // `ss -tlnpH` is fast (~2ms); sample every tick so newly launched dev servers appear immediately.
         self.listening_ports = collect_listening_ports();
 
-        let now = Instant::now();
         let disk_io = read_primary_disk_totals().map(|(device, total_r, total_w)| {
             let (read_bps, write_bps) = match &self.prev_disk {
                 Some((prev_dev, prev_r, prev_w, prev_at)) if prev_dev == &device => {
@@ -533,6 +604,9 @@ impl LiveCollector {
             memory: collect_memory_stats_with_fallback(&self.sys),
             zram: collect_zram_stats(),
             memory_pressure: collect_memory_pressure(),
+            cpu_pressure: read_pressure_file("/proc/pressure/cpu"),
+            io_pressure: read_pressure_file("/proc/pressure/io"),
+            uninterruptible_count: count_d_state_processes(&self.sys),
             disk_io,
             battery: collect_battery(),
             network: self.network.clone(),
@@ -544,7 +618,11 @@ impl LiveCollector {
             containers: self.containers.clone(),
             failed_user_units: self.failed_user_units.clone(),
             total_process_count: self.sys.processes().len(),
-            top_memory_processes: collect_top_processes(&self.sys, self.max_processes),
+            top_memory_processes: collect_top_processes(
+                &self.sys,
+                self.max_processes,
+                proc_elapsed,
+            ),
         }
     }
 }
@@ -614,17 +692,22 @@ pub fn inspect_process(pid: u32) -> Option<ProcessDetail> {
 ///
 /// Returns [`CremlynError::System`] if the PID is protected, does not exist, or the OS
 /// rejects the signal (for example, permission denied on another user's process).
-pub fn terminate_process(pid: u32) -> Result<(), CremlynError> {
+fn ensure_mutable_pid(pid: u32) -> Result<(), CremlynError> {
     if pid <= 1 {
         return Err(CremlynError::System(String::from(
-            "refusing to terminate init/kernel PID <= 1",
+            "refusing to modify init/kernel PID <= 1",
         )));
     }
     if pid == std::process::id() {
         return Err(CremlynError::System(String::from(
-            "refusing to terminate cremlyn itself",
+            "refusing to modify cremlyn itself",
         )));
     }
+    Ok(())
+}
+
+pub fn terminate_process(pid: u32) -> Result<(), CremlynError> {
+    ensure_mutable_pid(pid)?;
 
     let target = Pid::from_u32(pid);
     let mut sys = System::new();
@@ -726,6 +809,213 @@ pub fn stop_podman_container(container: &str) -> Result<String, CremlynError> {
     })
 }
 
+/// Deprioritize (`renice +15` + `ionice idle`) or restore normal CPU/I/O priority for a PID.
+///
+/// Useful for keeping noisy builds or file indexers from starving interactive responsiveness
+/// without killing them.
+pub fn throttle_process(pid: u32, throttle: bool) -> Result<String, CremlynError> {
+    ensure_mutable_pid(pid)?;
+    let pid_str = pid.to_string();
+    let nice_val = if throttle { "15" } else { "0" };
+    let nice_out = Command::new("renice")
+        .args(["-n", nice_val, "-p", &pid_str])
+        .output()?;
+    if !nice_out.status.success() {
+        let stderr = String::from_utf8_lossy(&nice_out.stderr).trim().to_string();
+        return Err(CremlynError::CommandFailed {
+            command: format!("renice -n {nice_val} -p {pid}"),
+            detail: if stderr.is_empty() {
+                format!("exit status {}", nice_out.status)
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let io_args: &[&str] = if throttle {
+        &["-c", "3", "-p", &pid_str]
+    } else {
+        &["-c", "2", "-n", "4", "-p", &pid_str]
+    };
+    let io_note = match Command::new("ionice").args(io_args).output() {
+        Ok(out) if out.status.success() => {
+            if throttle {
+                "CPU nice +15 · IO idle"
+            } else {
+                "CPU nice 0 · IO best-effort"
+            }
+        }
+        _ => {
+            if throttle {
+                "CPU nice +15"
+            } else {
+                "CPU nice 0"
+            }
+        }
+    };
+    Ok(format!("Updated PID {pid}: {io_note}"))
+}
+
+/// Synthesize a plain-English live bottleneck verdict from PSI stalls, disk I/O, ZRAM, and thermals.
+pub fn diagnose_bottleneck(status: &SystemStatus, gpus: &[GpuSnapshot]) -> BottleneckReport {
+    let io_some = status.io_pressure.map_or(0.0, |p| p.some_avg10);
+    let mem_some = status.memory_pressure.map_or(0.0, |p| p.some_avg10);
+    let cpu_some = status.cpu_pressure.map_or(0.0, |p| p.some_avg10);
+    let disk_bps = status.disk_io.as_ref().map_or(0, |d| {
+        d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec)
+    });
+    let ram_pct = if status.memory.total_bytes > 0 {
+        (status.memory.used_bytes as f64 / status.memory.total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let zram_gib = status
+        .zram
+        .map_or(0.0, |z| z.orig_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+
+    let top_io = status
+        .top_memory_processes
+        .iter()
+        .max_by_key(|p| p.io_bytes_per_sec);
+    let top_cpu = status
+        .top_memory_processes
+        .iter()
+        .max_by(|a, b| a.cpu_usage_percent.total_cmp(&b.cpu_usage_percent));
+    let top_ram = status
+        .top_memory_processes
+        .iter()
+        .max_by_key(|p| p.memory_bytes);
+
+    if status.uninterruptible_count >= 2 || (status.uninterruptible_count >= 1 && io_some >= 15.0) {
+        let culprit = status
+            .top_memory_processes
+            .iter()
+            .find(|p| p.is_d_state)
+            .or(top_io)
+            .map(|p| format!("{} (PID {})", p.name, p.pid));
+        let score = (55 + (status.uninterruptible_count as u8).saturating_mul(12)).min(99);
+        return BottleneckReport {
+            kind: BottleneckKind::DStateFreeze,
+            severity_score: score,
+            headline: format!(
+                "D-STATE I/O FREEZE ({} blocked)",
+                status.uninterruptible_count
+            ),
+            cause: format!(
+                "{} task(s) stuck in uninterruptible sleep · PSI io {io_some:.0}%",
+                status.uninterruptible_count
+            ),
+            culprit,
+        };
+    }
+
+    if io_some >= 18.0 || (disk_bps >= 80 * 1024 * 1024 && io_some >= 8.0) {
+        let culprit = top_io.filter(|p| p.io_bytes_per_sec > 0).map(|p| {
+            let mib = p.io_bytes_per_sec as f64 / (1024.0 * 1024.0);
+            format!("{} (PID {}, {mib:.1} MiB/s)", p.name, p.pid)
+        });
+        let score = (45.0 + io_some as f64 * 0.9).round().clamp(45.0, 99.0) as u8;
+        let total_mib = disk_bps as f64 / (1024.0 * 1024.0);
+        return BottleneckReport {
+            kind: BottleneckKind::DiskIoStall,
+            severity_score: score,
+            headline: format!("DISK I/O STALL (PSI {io_some:.0}%)"),
+            cause: format!("Storage queue saturating tasks · {total_mib:.1} MiB/s active"),
+            culprit,
+        };
+    }
+
+    if mem_some >= 14.0 || (ram_pct >= 88.0 && zram_gib >= 1.0) {
+        let culprit = top_ram.map(|p| {
+            let mib = p.memory_bytes as f64 / (1024.0 * 1024.0);
+            format!("{} (PID {}, {mib:.0} MiB)", p.name, p.pid)
+        });
+        let score = (50.0 + mem_some as f64 * 1.1).round().clamp(50.0, 99.0) as u8;
+        return BottleneckReport {
+            kind: BottleneckKind::MemoryThrash,
+            severity_score: score,
+            headline: format!("MEMORY THRASH (RAM {ram_pct:.0}% · PSI {mem_some:.0}%)"),
+            cause: format!("Heavy paging / ZRAM {zram_gib:.1} GiB pressure stalling tasks"),
+            culprit,
+        };
+    }
+
+    let cpu_throttled = status.cpu_temp_celsius.is_some_and(|t| t >= 86.0)
+        && matches!(
+            (status.cpu_power.cur_freq_mhz, status.cpu_power.max_freq_mhz),
+            (Some(cur), Some(max)) if max > 0 && cur.saturating_mul(100) < max.saturating_mul(75)
+        );
+    let hot_gpu = gpus
+        .iter()
+        .find(|g| !g.throttle_reasons.is_empty() || g.temp_celsius.is_some_and(|t| t >= 88.0));
+    if cpu_throttled || hot_gpu.is_some() {
+        let cause = if cpu_throttled {
+            let temp = status.cpu_temp_celsius.unwrap_or(0.0);
+            let cur = status.cpu_power.cur_freq_mhz.unwrap_or(0);
+            let max = status.cpu_power.max_freq_mhz.unwrap_or(0);
+            format!("CPU @ {temp:.0} C clamping frequency ({cur}/{max} MHz)")
+        } else if let Some(gpu) = hot_gpu {
+            let reasons = if gpu.throttle_reasons.is_empty() {
+                format!("{:.0} C", gpu.temp_celsius.unwrap_or(0.0))
+            } else {
+                gpu.throttle_reasons.join(", ")
+            };
+            format!("GPU `{}` throttling ({reasons})", gpu.name)
+        } else {
+            String::from("Thermal or power limit active")
+        };
+        return BottleneckReport {
+            kind: BottleneckKind::ThermalThrottle,
+            severity_score: 76,
+            headline: String::from("THERMAL / POWER THROTTLE"),
+            cause,
+            culprit: top_cpu
+                .map(|p| format!("{} (PID {}, {:.0}%)", p.name, p.pid, p.cpu_usage_percent)),
+        };
+    }
+
+    if cpu_some >= 22.0
+        || (status.cpu_usage_percent >= 88.0
+            && usize::try_from(status.cpu_power.running_tasks).unwrap_or(0) > status.cpu_count * 2)
+    {
+        let culprit = top_cpu.map(|p| {
+            format!(
+                "{} (PID {}, {:.0}% CPU)",
+                p.name, p.pid, p.cpu_usage_percent
+            )
+        });
+        let score = (45.0 + cpu_some as f64 * 0.8 + f64::from(status.cpu_usage_percent) * 0.2)
+            .round()
+            .clamp(45.0, 99.0) as u8;
+        return BottleneckReport {
+            kind: BottleneckKind::CpuSaturation,
+            severity_score: score,
+            headline: format!(
+                "CPU SATURATION ({:.0}% · PSI {cpu_some:.0}%)",
+                status.cpu_usage_percent
+            ),
+            cause: format!(
+                "{} runnable tasks competing for {} threads",
+                status.cpu_power.running_tasks, status.cpu_count
+            ),
+            culprit,
+        };
+    }
+
+    let baseline = ((f64::from(status.cpu_usage_percent) * 0.25)
+        + (ram_pct * 0.15)
+        + f64::from(io_some + mem_some + cpu_some))
+    .round()
+    .clamp(0.0, 42.0) as u8;
+    BottleneckReport {
+        kind: BottleneckKind::Healthy,
+        severity_score: baseline,
+        headline: String::from("BALANCED · NO BOTTLENECK"),
+        cause: format!("PSI cpu {cpu_some:.1}% · io {io_some:.1}% · mem {mem_some:.1}%"),
+        culprit: None,
+    }
+}
+
 /// Collect current memory, Linux cache, and swap statistics quickly without sleeping.
 pub fn collect_memory_stats() -> MemoryStats {
     let sys = System::new_with_specifics(
@@ -743,33 +1033,108 @@ pub fn collect_top_memory_processes(limit: usize) -> Vec<ProcessInfo> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_memory(),
+        ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage(),
     );
-    collect_top_processes(&sys, limit)
+    collect_top_processes(&sys, limit, 0.0)
 }
 
-fn collect_top_processes(sys: &System, limit: usize) -> Vec<ProcessInfo> {
+fn count_d_state_processes(sys: &System) -> usize {
+    sys.processes()
+        .values()
+        .filter(|p| matches!(p.status(), ProcessStatus::UninterruptibleDiskSleep))
+        .count()
+}
+
+fn collect_top_processes(sys: &System, limit: usize, elapsed_secs: f64) -> Vec<ProcessInfo> {
     if limit == 0 {
         return Vec::new();
     }
-    let mut procs: Vec<ProcessInfo> = sys
+    let all: Vec<ProcessInfo> = sys
         .processes()
         .values()
-        .map(|proc_| ProcessInfo {
-            pid: proc_.pid().as_u32(),
-            name: proc_.name().to_string_lossy().into_owned(),
-            memory_bytes: proc_.memory(),
-            cpu_usage_percent: proc_.cpu_usage(),
+        .map(|proc_| {
+            let du = proc_.disk_usage();
+            let io_bytes = du.read_bytes.saturating_add(du.written_bytes);
+            let io_bytes_per_sec = if elapsed_secs >= 0.05 {
+                (io_bytes as f64 / elapsed_secs) as u64
+            } else {
+                0
+            };
+            ProcessInfo {
+                pid: proc_.pid().as_u32(),
+                name: proc_.name().to_string_lossy().into_owned(),
+                memory_bytes: proc_.memory(),
+                cpu_usage_percent: proc_.cpu_usage(),
+                io_bytes_per_sec,
+                cwd: None,
+                is_d_state: matches!(proc_.status(), ProcessStatus::UninterruptibleDiskSleep),
+            }
         })
         .collect();
 
-    procs.sort_by(|a, b| {
+    // Ensure heavy Disk I/O, hot CPU, and D-state processes always survive truncation even if
+    // their resident memory is smaller than browser/IDE workers.
+    let mut selected = Vec::with_capacity(limit);
+    let mut seen = HashSet::with_capacity(limit);
+    let mut push_unique = |p: &ProcessInfo| {
+        if selected.len() < limit && seen.insert(p.pid) {
+            selected.push(p.clone());
+        }
+    };
+
+    for p in all.iter().filter(|p| p.is_d_state) {
+        push_unique(p);
+    }
+
+    let mut by_io = all.clone();
+    by_io.sort_by(|a, b| {
+        b.io_bytes_per_sec
+            .cmp(&a.io_bytes_per_sec)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    for p in by_io
+        .iter()
+        .filter(|p| p.io_bytes_per_sec >= 64 * 1024)
+        .take(limit / 4)
+    {
+        push_unique(p);
+    }
+
+    let mut by_cpu = all.clone();
+    by_cpu.sort_by(|a, b| {
+        b.cpu_usage_percent
+            .total_cmp(&a.cpu_usage_percent)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    for p in by_cpu
+        .iter()
+        .filter(|p| p.cpu_usage_percent >= 5.0)
+        .take(limit / 4)
+    {
+        push_unique(p);
+    }
+
+    let mut by_ram = all;
+    by_ram.sort_by(|a, b| {
         b.memory_bytes
             .cmp(&a.memory_bytes)
             .then_with(|| a.pid.cmp(&b.pid))
     });
-    procs.truncate(limit);
-    procs
+    for p in &by_ram {
+        push_unique(p);
+    }
+
+    // Resolve cwd once only for the bounded visible slice (<0.2ms for ~80 PIDs).
+    for p in &mut selected {
+        p.cwd = fs::read_link(format!("/proc/{}/cwd", p.pid))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned());
+    }
+
+    selected
 }
 
 fn select_preferred_cpu_temp_from_readings(sensors: &[ThermalReading]) -> Option<f32> {
@@ -930,7 +1295,11 @@ fn parse_zram_mm_stat(raw: &str) -> Option<ZramStats> {
 }
 
 fn collect_memory_pressure() -> Option<MemoryPressure> {
-    let raw = fs::read_to_string("/proc/pressure/memory").ok()?;
+    read_pressure_file("/proc/pressure/memory")
+}
+
+fn read_pressure_file(path: &str) -> Option<MemoryPressure> {
+    let raw = fs::read_to_string(path).ok()?;
     parse_memory_pressure(&raw)
 }
 
@@ -1679,5 +2048,59 @@ pg-dev\tUp 45 minutes\tdocker.io/library/postgres:16
         assert!(validate_container_name("bad name").is_err());
         assert!(validate_container_name("box;id").is_err());
         assert!(validate_container_name("").is_err());
+    }
+
+    #[test]
+    fn throttle_process_enforces_pid_guard_and_bottleneck_diagnoses_io_and_ram() {
+        assert!(throttle_process(1, true).is_err());
+        assert!(throttle_process(std::process::id(), true).is_err());
+
+        let mut st = collect_status_with_top(0);
+        st.uninterruptible_count = 0;
+        st.io_pressure = Some(MemoryPressure {
+            some_avg10: 36.0,
+            some_avg60: 20.0,
+            full_avg10: 5.0,
+        });
+        st.cpu_pressure = Some(MemoryPressure {
+            some_avg10: 2.0,
+            some_avg60: 1.0,
+            full_avg10: 0.0,
+        });
+        st.memory_pressure = Some(MemoryPressure {
+            some_avg10: 1.0,
+            some_avg60: 0.5,
+            full_avg10: 0.0,
+        });
+        st.top_memory_processes = vec![ProcessInfo {
+            pid: 9999,
+            name: String::from("btrfs-worker"),
+            memory_bytes: 64 * 1024 * 1024,
+            cpu_usage_percent: 12.0,
+            io_bytes_per_sec: 180 * 1024 * 1024,
+            cwd: None,
+            is_d_state: false,
+        }];
+        let io_report = diagnose_bottleneck(&st, &[]);
+        assert_eq!(io_report.kind, BottleneckKind::DiskIoStall);
+        assert!(
+            io_report
+                .culprit
+                .as_deref()
+                .is_some_and(|c| c.contains("btrfs-worker"))
+        );
+
+        st.io_pressure = Some(MemoryPressure {
+            some_avg10: 1.0,
+            some_avg60: 1.0,
+            full_avg10: 0.0,
+        });
+        st.memory_pressure = Some(MemoryPressure {
+            some_avg10: 28.0,
+            some_avg60: 15.0,
+            full_avg10: 4.0,
+        });
+        let mem_report = diagnose_bottleneck(&st, &[]);
+        assert_eq!(mem_report.kind, BottleneckKind::MemoryThrash);
     }
 }

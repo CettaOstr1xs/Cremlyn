@@ -1338,6 +1338,9 @@ mod tests {
             },
             zram: None,
             memory_pressure: None,
+            cpu_pressure: None,
+            io_pressure: None,
+            uninterruptible_count: 0,
             disk_io: None,
             battery: Some(BatteryStats {
                 percent: 90,
@@ -1365,6 +1368,9 @@ mod tests {
                 name: String::from("brave"),
                 memory_bytes: GIB,
                 cpu_usage_percent: 3.0,
+                io_bytes_per_sec: 0,
+                cwd: None,
+                is_d_state: false,
             }],
         }
     }
@@ -1560,12 +1566,18 @@ mod tests {
                 name: String::from("cargo"),
                 memory_bytes: 2 * 1024 * 1024 * 1024,
                 cpu_usage_percent: 142.0,
+                io_bytes_per_sec: 0,
+                cwd: None,
+                is_d_state: false,
             },
             ProcessInfo {
                 pid: 1001,
                 name: String::from("gnome-shell"),
                 memory_bytes: 512 * 1024 * 1024,
                 cpu_usage_percent: 8.0,
+                io_bytes_per_sec: 0,
+                cwd: None,
+                is_d_state: false,
             },
         ];
 

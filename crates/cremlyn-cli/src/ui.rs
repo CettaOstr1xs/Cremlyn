@@ -1631,7 +1631,7 @@ pub fn render_ai_reply(out: &mut impl Write, reply: &AiReply, palette: Palette) 
         for tool in &reply.tools_used {
             let line = format!(
                 "{} {}",
-                palette.mint("⚙"),
+                palette.mint("◈"),
                 palette.sage(&truncate(
                     &format!("{} · {}", tool.tool, tool.summary),
                     INNER_WIDTH - 3
@@ -2194,6 +2194,9 @@ mod tests {
             },
             zram: None,
             memory_pressure: None,
+            cpu_pressure: None,
+            io_pressure: None,
+            uninterruptible_count: 0,
             disk_io: None,
             battery: Some(BatteryStats {
                 percent: 100,
@@ -2246,6 +2249,9 @@ mod tests {
                 name: String::from("brave"),
                 memory_bytes: 512 * 1024 * 1024,
                 cpu_usage_percent: 3.4,
+                io_bytes_per_sec: 0,
+                cwd: None,
+                is_d_state: false,
             }],
         };
 
