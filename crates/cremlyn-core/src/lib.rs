@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod bloat;
+pub mod database;
 pub mod env;
 pub mod error;
 pub mod git_sync;
@@ -21,6 +22,11 @@ pub use ai::{
 pub use bloat::{
     BloatCleanReport, BloatEntry, BloatKind, BloatScan, DEFAULT_MIN_BLOAT_MIB, clean_bloat,
     default_bloat_root, scan_bloat,
+};
+pub use database::{
+    DbCheckResult, ProjectDbConfig, SavedDbProfile, apply_db_config_to_env,
+    default_databases_config_path, detect_project_db_config, load_db_profiles,
+    load_db_profiles_from, save_db_profile, save_db_profile_to, test_db_connection,
 };
 pub use env::{
     ProjectInfo, WorkspaceScan, default_workspace_root, default_workspaces_config_path,

@@ -10,26 +10,28 @@ use anyhow::Result;
 use cremlyn_core::{
     AgentTurn, AiEffort, AiModelPreset, AlertConfig, AlertFinding, AutoSnapshotOutcome,
     BloatCleanReport, BloatScan, BottleneckKind, BottleneckReport, ChatSessionSummary,
-    ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport,
-    GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport,
-    HistoryStore, ListeningPort, LiveCollector, LocalhostPreset, ManagedDevServer,
-    PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport, RefreshOptions,
-    RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget,
-    ResolvedRemote, SavedLocalhostProfile, SyncActivityKind, SyncActivityRecord, SyncDiffReport,
-    SyncItem, SyncItemKind, SystemStatus, UploadReport, add_remote_ignore_pattern,
-    build_diagnostic_context, clean_bloat, curated_ai_models, default_api_key_path,
-    default_db_path, default_systemd_user_dir, default_workspace_root,
-    default_workspaces_config_path, detect_localhost_presets, diagnose_bottleneck, diff_git_repo,
-    diff_remote, discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh,
-    expand_tilde, git_commit_paths, git_pull_repo, git_push_repo, infer_port_from_args,
-    inspect_process, list_subdirectories, load_alert_config, load_localhost_profiles,
+    ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, DbCheckResult, GeminiGateway,
+    GitActionReport, GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot,
+    HistoryReport, HistoryStore, ListeningPort, LiveCollector, LocalhostPreset, ManagedDevServer,
+    PendingToolApproval, ProcessDetail, ProcessInfo, ProjectDbConfig, ProjectInfo, PullReport,
+    RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource,
+    RemoteTarget, ResolvedRemote, SavedDbProfile, SavedLocalhostProfile, SyncActivityKind,
+    SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus, UploadReport,
+    add_remote_ignore_pattern, apply_db_config_to_env, build_diagnostic_context, clean_bloat,
+    curated_ai_models, default_api_key_path, default_db_path, default_systemd_user_dir,
+    default_workspace_root, default_workspaces_config_path, detect_localhost_presets,
+    detect_project_db_config, diagnose_bottleneck, diff_git_repo, diff_remote,
+    discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh, expand_tilde,
+    git_commit_paths, git_pull_repo, git_push_repo, infer_port_from_args, inspect_process,
+    list_subdirectories, load_alert_config, load_db_profiles, load_localhost_profiles,
     load_theme_name, load_workspace_roots, matches_remote_ignore, new_chat_session_id,
     normalize_model, open_url_in_browser, parse_command_tokens, plan_refresh,
     preview_git_file_diff, preview_remote_file_diff, pull_remote_changes, read_podman_logs,
     read_unit_journal_logs, reset_failed_user_unit, resolve_api_key, restart_user_unit,
-    save_alert_config, save_localhost_profile, save_remote_link, save_theme_name,
+    save_alert_config, save_db_profile, save_localhost_profile, save_remote_link, save_theme_name,
     save_workspace_roots, scan_bloat, scan_workspaces, send_desktop_notification,
-    stop_podman_container, terminate_process, throttle_process, timer_status, upload_pending,
+    stop_podman_container, terminate_process, test_db_connection, throttle_process, timer_status,
+    upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -510,6 +512,7 @@ impl HistoryWindow {
 struct ProjectScanResult {
     projects: Vec<ProjectInfo>,
     remotes: HashMap<PathBuf, ResolvedRemote>,
+    dbs: HashMap<PathBuf, ProjectDbConfig>,
     announce_count: bool,
 }
 
@@ -689,6 +692,14 @@ enum Overlay {
         selected: usize,
         custom_input: Option<String>,
     },
+    DatabaseConfig {
+        project_name: String,
+        project_path: PathBuf,
+        config: ProjectDbConfig,
+        selected_field: usize,
+        editing: bool,
+        pending_env_confirm: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,10 +778,12 @@ enum PaletteTarget {
     OpenHelp,
     OpenWorkspaces,
     OpenLocalhostCurrent,
+    OpenDatabaseCurrent,
     AiSlash(&'static str),
     GitSyncProject(usize),
     RemoteSyncProject(usize),
     LocalhostProject(usize),
+    DatabaseProject(usize),
     BloatScanProject(usize),
     SortRam,
     SortCpu,
@@ -955,6 +968,9 @@ struct App {
     saved_theme: ThemeId,
     localhost_profiles: BTreeMap<PathBuf, SavedLocalhostProfile>,
     dev_servers: HashMap<PathBuf, ManagedDevServer>,
+    project_dbs: HashMap<PathBuf, ProjectDbConfig>,
+    db_profiles: BTreeMap<PathBuf, SavedDbProfile>,
+    db_test_results: HashMap<PathBuf, DbCheckResult>,
 }
 
 impl App {
@@ -1073,6 +1089,9 @@ impl App {
             saved_theme: active_theme(),
             localhost_profiles: BTreeMap::new(),
             dev_servers: HashMap::new(),
+            project_dbs: HashMap::new(),
+            db_profiles: BTreeMap::new(),
+            db_test_results: HashMap::new(),
         };
         app.refresh_alerts(false);
         app.record_history();
@@ -1092,14 +1111,19 @@ impl App {
         thread::spawn(move || {
             let scan = scan_workspaces(&roots, &ports);
             let mut remotes = HashMap::new();
+            let mut dbs = HashMap::new();
             for proj in &scan.projects {
                 if let Some(rem) = discover_project_remote(&proj.path) {
                     remotes.insert(proj.path.clone(), rem);
+                }
+                if let Some(db) = detect_project_db_config(&proj.path) {
+                    dbs.insert(proj.path.clone(), db);
                 }
             }
             let _ = tx.send(ProjectScanResult {
                 projects: scan.projects,
                 remotes,
+                dbs,
                 announce_count,
             });
         });
@@ -1113,6 +1137,7 @@ impl App {
             Ok(result) => {
                 self.project_scan_rx = None;
                 self.project_remotes = result.remotes;
+                self.project_dbs = result.dbs;
                 self.projects = result.projects;
                 self.projects_loaded = true;
                 self.clamp_project_selection();
@@ -1963,6 +1988,14 @@ impl App {
                     self.set_toast("▲ Select a project in tab [3] first", true);
                 }
             }
+            PaletteTarget::OpenDatabaseCurrent => {
+                if let Some(proj) = self.selected_project() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.open_database_config_overlay(&proj);
+                } else {
+                    self.set_toast("▲ Select a project in tab [3] first", true);
+                }
+            }
             PaletteTarget::OpenBloatWorkspace => {
                 let root = self
                     .workspace_roots
@@ -1999,6 +2032,12 @@ impl App {
                 if let Some(proj) = self.projects.get(idx).cloned() {
                     self.switch_right_tab(RightTab::Projects, store);
                     self.open_localhost_overlay(&proj);
+                }
+            }
+            PaletteTarget::DatabaseProject(idx) => {
+                if let Some(proj) = self.projects.get(idx).cloned() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.open_database_config_overlay(&proj);
                 }
             }
             PaletteTarget::BloatScanProject(idx) => {
@@ -2688,6 +2727,114 @@ impl App {
 
     fn load_saved_localhost_profiles(&mut self) {
         self.localhost_profiles = load_localhost_profiles();
+        self.db_profiles = load_db_profiles();
+    }
+
+    fn effective_project_db(&self, project_path: &Path) -> Option<ProjectDbConfig> {
+        let detected = self.project_dbs.get(project_path);
+        if let Some(saved) = self.db_profiles.get(project_path) {
+            let stale_sqlite_placeholder = saved.engine.eq_ignore_ascii_case("SQLite")
+                && !looks_like_sqlite_path(&saved.database)
+                && detected.is_some_and(|d| d.engine.eq_ignore_ascii_case("SQLite"));
+            if !stale_sqlite_placeholder {
+                let mut cfg = saved.to_config(detected.is_some_and(|d| d.has_password));
+                if cfg.engine.eq_ignore_ascii_case("SQLite") {
+                    cfg.username.clear();
+                    cfg.host.clear();
+                }
+                return Some(cfg);
+            }
+        }
+        detected.cloned()
+    }
+
+    fn open_database_config_overlay(&mut self, project: &ProjectInfo) {
+        let detected = self
+            .project_dbs
+            .get(&project.path)
+            .cloned()
+            .or_else(|| detect_project_db_config(&project.path));
+        if let Some(ref d) = detected {
+            self.project_dbs.insert(project.path.clone(), d.clone());
+        }
+        let config = self
+            .effective_project_db(&project.path)
+            .or(detected)
+            .unwrap_or_else(|| ProjectDbConfig {
+                engine: String::from("PostgreSQL"),
+                host: String::from("127.0.0.1"),
+                port: Some(5432),
+                database: project.name.replace([' ', '-'], "_"),
+                username: String::from("postgres"),
+                has_password: false,
+                source: String::from("new profile"),
+            });
+        self.overlay = Overlay::DatabaseConfig {
+            project_name: project.name.clone(),
+            project_path: project.path.clone(),
+            config,
+            selected_field: 0,
+            editing: false,
+            pending_env_confirm: false,
+        };
+    }
+
+    fn save_project_db_profile(&mut self, project_path: &Path, cfg: &ProjectDbConfig) {
+        let profile = SavedDbProfile {
+            engine: ProjectDbConfig::normalize_engine(&cfg.engine),
+            host: cfg.host.trim().to_string(),
+            port: if cfg.engine.eq_ignore_ascii_case("SQLite") {
+                None
+            } else {
+                cfg.port
+            },
+            database: cfg.database.trim().to_string(),
+            username: cfg.username.trim().to_string(),
+        };
+        self.db_profiles
+            .insert(project_path.to_path_buf(), profile.clone());
+        match save_db_profile(project_path, &profile) {
+            Ok(()) => self.set_toast(
+                format!(
+                    "✓ Saved DB config ({} · {})",
+                    profile.engine,
+                    if profile.database.is_empty() {
+                        "default"
+                    } else {
+                        &profile.database
+                    }
+                ),
+                false,
+            ),
+            Err(err) => self.set_toast(format!("▲ Failed to save DB config: {err}"), true),
+        }
+    }
+
+    fn test_project_db(&mut self, project_path: &Path, cfg: &ProjectDbConfig) {
+        let res = test_db_connection(project_path, cfg);
+        self.set_toast(
+            if res.ok {
+                format!("✓ {}", res.message)
+            } else {
+                format!("▲ {}", res.message)
+            },
+            !res.ok,
+        );
+        self.db_test_results.insert(project_path.to_path_buf(), res);
+    }
+
+    fn apply_project_db_env(&mut self, project_path: &Path, cfg: &ProjectDbConfig) {
+        match apply_db_config_to_env(project_path, cfg) {
+            Ok(env_path) => {
+                if let Some(fresh) = detect_project_db_config(project_path) {
+                    self.project_dbs.insert(project_path.to_path_buf(), fresh);
+                }
+                self.set_toast(format!("✓ Updated {}", compact_home_path(&env_path)), false);
+            }
+            Err(err) => {
+                self.set_toast(format!("▲ Failed to update .env: {err}"), true);
+            }
+        }
     }
 
     fn open_localhost_overlay(&mut self, project: &ProjectInfo) {
@@ -4776,6 +4923,10 @@ fn handle_key(
                     let p = project.clone();
                     app.open_localhost_overlay(&p);
                 }
+                KeyCode::Char('d') => {
+                    let p = project.clone();
+                    app.open_database_config_overlay(&p);
+                }
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     app.overlay = Overlay::None;
                 }
@@ -6301,6 +6452,129 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::DatabaseConfig {
+            project_name,
+            project_path,
+            config,
+            selected_field,
+            editing,
+            pending_env_confirm,
+        } => {
+            if *pending_env_confirm {
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        *pending_env_confirm = false;
+                        let path = project_path.clone();
+                        let cfg = config.clone();
+                        app.apply_project_db_env(&path, &cfg);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        *pending_env_confirm = false;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            if *editing {
+                match code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        *editing = false;
+                    }
+                    KeyCode::Backspace => match *selected_field {
+                        1 => {
+                            config.host.pop();
+                        }
+                        2 => {
+                            let mut s = config.port.map_or_else(String::new, |p| p.to_string());
+                            s.pop();
+                            config.port = s.parse::<u16>().ok();
+                        }
+                        3 => {
+                            config.database.pop();
+                        }
+                        4 => {
+                            config.username.pop();
+                        }
+                        _ => {}
+                    },
+                    KeyCode::Char(ch) if !ch.is_control() => match *selected_field {
+                        1 => config.host.push(ch),
+                        2 if ch.is_ascii_digit() => {
+                            let mut s = config.port.map_or_else(String::new, |p| p.to_string());
+                            if s.len() < 5 {
+                                s.push(ch);
+                                if let Ok(p) = s.parse::<u16>() {
+                                    config.port = Some(p);
+                                }
+                            }
+                        }
+                        3 => config.database.push(ch),
+                        4 => config.username.push(ch),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                return false;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    *selected_field = (*selected_field + 1) % 5;
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                    *selected_field = (*selected_field + 4) % 5;
+                }
+                KeyCode::Right | KeyCode::Left if *selected_field == 0 => {
+                    let forward = matches!(code, KeyCode::Right);
+                    cycle_db_config_engine(
+                        project_name,
+                        app.project_dbs.get(project_path.as_path()),
+                        config,
+                        forward,
+                    );
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if *selected_field == 0 {
+                        cycle_db_config_engine(
+                            project_name,
+                            app.project_dbs.get(project_path.as_path()),
+                            config,
+                            true,
+                        );
+                    } else {
+                        *editing = true;
+                    }
+                }
+                KeyCode::Char('s') => {
+                    let path = project_path.clone();
+                    let cfg = config.clone();
+                    app.save_project_db_profile(&path, &cfg);
+                }
+                KeyCode::Char('t') => {
+                    let path = project_path.clone();
+                    let cfg = config.clone();
+                    app.test_project_db(&path, &cfg);
+                }
+                KeyCode::Char('w') => {
+                    *pending_env_confirm = true;
+                }
+                KeyCode::Char('r') => {
+                    let path = project_path.clone();
+                    app.db_profiles.remove(&path);
+                    if let Some(fresh) = detect_project_db_config(&path) {
+                        app.project_dbs.insert(path, fresh.clone());
+                        *config = fresh;
+                        app.set_toast("✓ Reloaded auto-detected project DB config", false);
+                    } else {
+                        app.set_toast("No .env / PHP DB config found to reload", false);
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
     }
 
@@ -6574,6 +6848,20 @@ fn handle_key(
                 app.quick_toggle_localhost(&project);
             }
         }
+        KeyCode::Char('d') if app.right_tab == RightTab::Projects => {
+            if let Some(project) = app.selected_project() {
+                app.open_database_config_overlay(&project);
+            }
+        }
+        KeyCode::Char('t') if app.right_tab == RightTab::Projects => {
+            if let Some(project) = app.selected_project() {
+                if let Some(cfg) = app.effective_project_db(&project.path) {
+                    app.test_project_db(&project.path, &cfg);
+                } else {
+                    app.open_database_config_overlay(&project);
+                }
+            }
+        }
         KeyCode::Down | KeyCode::Char('j') => match app.right_tab {
             RightTab::Processes => app.move_selection(1),
             RightTab::Projects => app.move_project_selection(1),
@@ -6753,6 +7041,29 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             &presets,
             selected,
             custom_input.as_deref(),
+        );
+    } else if let Overlay::DatabaseConfig {
+        ref project_name,
+        ref project_path,
+        ref config,
+        selected_field,
+        editing,
+        pending_env_confirm,
+    } = app.overlay
+    {
+        let project_name = project_name.clone();
+        let project_path = project_path.clone();
+        let config = config.clone();
+        draw_database_config_overlay(
+            frame,
+            area,
+            app,
+            &project_name,
+            &project_path,
+            &config,
+            selected_field,
+            editing,
+            pending_env_confirm,
         );
     } else {
         match &mut app.overlay {
@@ -6969,7 +7280,10 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
                     *show_peak,
                 );
             }
-            Overlay::PauseMenu { .. } | Overlay::Settings { .. } | Overlay::Localhost { .. } => {}
+            Overlay::PauseMenu { .. }
+            | Overlay::Settings { .. }
+            | Overlay::Localhost { .. }
+            | Overlay::DatabaseConfig { .. } => {}
         }
     }
 
@@ -9148,6 +9462,16 @@ enum ProjectListRow<'a> {
 
 fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     app.clamp_project_selection();
+    let (projects_area, db_area) = if area.height >= 16 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(8)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
+
     let display_rows = app.visible_project_rows();
     let visible_len = display_rows
         .iter()
@@ -9224,8 +9548,8 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     );
 
     if display_rows.is_empty() {
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let inner = block.inner(projects_area);
+        frame.render_widget(block, projects_area);
         let msg = if app.project_scan_rx.is_some() {
             let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
             format!("{wave} Scanning watched project folders in background...")
@@ -9247,6 +9571,9 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .wrap(Wrap { trim: true }),
             inner,
         );
+        if let Some(bottom_area) = db_area {
+            draw_projects_db_panel(frame, bottom_area, app);
+        }
         return;
     }
 
@@ -9426,7 +9753,278 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     )
     .highlight_symbol("▸");
 
-    frame.render_stateful_widget(table, area, &mut app.project_table_state);
+    frame.render_stateful_widget(table, projects_area, &mut app.project_table_state);
+    if let Some(bottom_area) = db_area {
+        draw_projects_db_panel(frame, bottom_area, app);
+    }
+}
+
+fn draw_projects_db_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let selected = app.selected_project();
+    let cfg = selected
+        .as_ref()
+        .and_then(|proj| app.effective_project_db(&proj.path));
+
+    let project_tag = selected
+        .as_ref()
+        .map(|p| format!(" · {} ", truncate(&p.name, 22)))
+        .unwrap_or_default();
+
+    let live_port_listening = cfg.as_ref().and_then(|c| c.port).map(|port| {
+        (
+            port,
+            app.status.listening_ports.iter().any(|lp| lp.port == port),
+        )
+    });
+
+    let mut title_spans = vec![
+        Span::styled(
+            " ▸ DATABASE CONFIGURATION ",
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(project_tag, Style::default().fg(palette().sage)),
+    ];
+    if let Some((port, listening)) = live_port_listening {
+        let (badge, color) = if listening {
+            (format!(" ● :{port} LISTENING "), palette().mint)
+        } else {
+            (format!(" ○ :{port} STOPPED "), palette().amber)
+        };
+        title_spans.push(Span::styled(
+            badge,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let block = card_block(Line::from(title_spans)).title_bottom(
+        Line::from(Span::styled(
+            " [d] configure DB · [t] test connection ",
+            Style::default().fg(palette().sage),
+        ))
+        .alignment(Alignment::Right),
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(proj) = selected else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  Select a project above to inspect or configure its local database.",
+                    Style::default().fg(palette().sage),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    };
+
+    let Some(cfg) = cfg else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled("  STATUS   ", Style::default().fg(palette().sage)),
+                    Span::styled(
+                        format!("No database config detected for `{}`", proj.name),
+                        Style::default().fg(palette().amber),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("  SETUP    ", Style::default().fg(palette().sage)),
+                    Span::styled(
+                        "Press [d] to configure PostgreSQL / MySQL / MariaDB / SQLite / Firebase / Supabase.",
+                        Style::default().fg(palette().sage),
+                    ),
+                ]),
+            ]),
+            inner,
+        );
+        return;
+    };
+
+    let target = if cfg.engine.eq_ignore_ascii_case("SQLite") {
+        if cfg.database.is_empty() {
+            String::from("database/database.sqlite")
+        } else {
+            cfg.database.clone()
+        }
+    } else {
+        match cfg.port {
+            Some(port) => format!("{}:{port}", cfg.host),
+            None => cfg.host.clone(),
+        }
+    };
+    let db_name = if cfg.database.is_empty() {
+        String::from("—")
+    } else {
+        cfg.database.clone()
+    };
+    let user_name = if cfg.username.is_empty() {
+        String::from("—")
+    } else {
+        cfg.username.clone()
+    };
+    let pw_text = if cfg.has_password {
+        "set (masked)"
+    } else {
+        "none / empty"
+    };
+
+    let test_line = match app.db_test_results.get(&proj.path) {
+        Some(res) => Line::from(vec![
+            Span::styled("  CHECK    ", Style::default().fg(palette().sage)),
+            Span::styled(
+                if res.ok {
+                    format!("✓ {}", res.message)
+                } else {
+                    format!("▲ {}", res.message)
+                },
+                Style::default()
+                    .fg(if res.ok {
+                        palette().mint
+                    } else {
+                        palette().coral
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        None => Line::from(vec![
+            Span::styled("  SOURCE   ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&cfg.source, inner.width.saturating_sub(14) as usize),
+                Style::default().fg(palette().sage),
+            ),
+        ]),
+    };
+
+    let lines = if cfg.engine.eq_ignore_ascii_case("SQLite") {
+        vec![
+            Line::from(vec![
+                Span::styled("  ENGINE   ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{:<14}", truncate(&cfg.engine, 13)),
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  FILE PATH    ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    truncate(&target, inner.width.saturating_sub(42) as usize),
+                    Style::default().fg(palette().butter),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  MODE     ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{:<14}", "Embedded DB"),
+                    Style::default().fg(palette().butter),
+                ),
+                Span::styled("  ORIGIN       ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    truncate(&cfg.source, inner.width.saturating_sub(42) as usize),
+                    Style::default().fg(palette().mint),
+                ),
+            ]),
+            test_line,
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled("  ENGINE   ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{:<14}", truncate(&cfg.engine, 13)),
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  HOST/TARGET  ", Style::default().fg(palette().sage)),
+                Span::styled(truncate(&target, 30), Style::default().fg(palette().butter)),
+            ]),
+            Line::from(vec![
+                Span::styled("  DB NAME  ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{:<14}", truncate(&db_name, 13)),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  USER / PASS  ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{} · {pw_text}", truncate(&user_name, 16)),
+                    Style::default().fg(palette().mint),
+                ),
+            ]),
+            test_line,
+        ]
+    };
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn looks_like_sqlite_path(raw: &str) -> bool {
+    let t = raw.trim();
+    t.contains('/') || t.ends_with(".db") || t.ends_with(".sqlite") || t.ends_with(".sqlite3")
+}
+
+fn cycle_db_config_engine(
+    project_name: &str,
+    detected: Option<&ProjectDbConfig>,
+    config: &mut ProjectDbConfig,
+    forward: bool,
+) {
+    let next = ProjectDbConfig::cycle_engine(&config.engine, forward);
+    config.engine = next.to_string();
+    config.port = ProjectDbConfig::default_port_for_engine(next);
+    match next {
+        "SQLite" => {
+            config.host.clear();
+            config.username.clear();
+            if !looks_like_sqlite_path(&config.database) {
+                config.database = detected
+                    .filter(|d| d.engine.eq_ignore_ascii_case("SQLite"))
+                    .map(|d| d.database.clone())
+                    .unwrap_or_else(|| String::from("database/database.sqlite"));
+            }
+        }
+        "Firebase" => {
+            config.host = String::from("firestore.googleapis.com");
+            config.port = Some(443);
+            config.username = String::from("Cloud Firestore");
+            if looks_like_sqlite_path(&config.database) || config.database.is_empty() {
+                config.database = project_name.replace(' ', "-").to_ascii_lowercase();
+            }
+        }
+        "Supabase" => {
+            config.host = String::from("127.0.0.1");
+            config.port = Some(54321);
+            config.username = String::from("postgres");
+            if looks_like_sqlite_path(&config.database) || config.database.is_empty() {
+                config.database = project_name.replace([' ', '-'], "_");
+            }
+        }
+        _ => {
+            if config.host.is_empty() || config.host == "firestore.googleapis.com" {
+                config.host = String::from("127.0.0.1");
+            }
+            if config.username.is_empty()
+                || matches!(
+                    config.username.as_str(),
+                    "Cloud Firestore" | "Firebase Emulator"
+                )
+            {
+                config.username = String::from(if next == "PostgreSQL" {
+                    "postgres"
+                } else {
+                    "root"
+                });
+            }
+            if looks_like_sqlite_path(&config.database) || config.database.is_empty() {
+                config.database = project_name.replace([' ', '-'], "_");
+            }
+        }
+    }
 }
 
 fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -9799,13 +10397,15 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
             key("l"),
             desc("localhost"),
             key("L"),
-            desc("quick run/stop"),
+            desc("run/stop"),
+            key("d"),
+            desc("database"),
+            key("t"),
+            desc("test db"),
             key("g"),
             desc("git"),
             key("s"),
             desc("remote"),
-            key("b"),
-            desc("bloat"),
             key("?"),
             desc("help"),
         ]);
@@ -10072,7 +10672,7 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
-        " [l] localhost · [Esc / Enter] close ",
+        " [l] localhost · [d] database · [Esc / Enter] close ",
         Style::default().fg(palette().sage),
     )]);
 
@@ -10438,6 +11038,185 @@ fn draw_localhost_overlay(
         Paragraph::new(tail_lines).wrap(Wrap { trim: true }),
         log_inner,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_database_config_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    project_name: &str,
+    project_path: &Path,
+    config: &ProjectDbConfig,
+    selected_field: usize,
+    editing: bool,
+    pending_env_confirm: bool,
+) {
+    let popup = centered_fixed_rect(86, 20, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" ◆ DATABASE CONFIG · {} ", truncate(project_name, 28)),
+            Style::default()
+                .fg(palette().forest)
+                .bg(palette().butter)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", config.engine),
+            Style::default()
+                .fg(palette().mint)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let footer_text = if pending_env_confirm {
+        " [y] confirm write .env · [n / Esc] cancel "
+    } else if editing {
+        " [Enter] finish field · [Esc] cancel edit "
+    } else {
+        " [Enter] edit/cycle · [s] save profile · [t] test · [w] write .env · [r] reset · [Esc] close "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
+        .title(title)
+        .title_bottom(
+            Line::from(Span::styled(
+                footer_text,
+                Style::default().fg(palette().sage),
+            ))
+            .alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let port_text = config
+        .port
+        .map_or_else(|| String::from("—"), |p| p.to_string());
+    let is_sqlite = config.engine.eq_ignore_ascii_case("SQLite");
+    let rows = [
+        ("ENGINE   ", config.engine.as_str(), "←/→ / Enter to cycle"),
+        (
+            "HOST     ",
+            if is_sqlite {
+                "(local file)"
+            } else {
+                config.host.as_str()
+            },
+            "Enter to edit hostname/IP",
+        ),
+        (
+            "PORT     ",
+            if is_sqlite { "—" } else { port_text.as_str() },
+            "Enter to edit TCP port",
+        ),
+        (
+            "DATABASE ",
+            config.database.as_str(),
+            "Schema name or SQLite path",
+        ),
+        ("USERNAME ", config.username.as_str(), "DB account user"),
+    ];
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("  PATH     ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&project_path.display().to_string(), 68),
+                Style::default().fg(palette().butter),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  SOURCE   ", Style::default().fg(palette().sage)),
+            Span::styled(&config.source, Style::default().fg(palette().sage)),
+            Span::styled("   PASSWORD  ", Style::default().fg(palette().sage)),
+            Span::styled(
+                if config.has_password {
+                    "✓ set in project config (masked)"
+                } else {
+                    "none / empty"
+                },
+                Style::default().fg(palette().mint),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+
+    for (idx, (label, val, hint)) in rows.iter().enumerate() {
+        let is_sel = idx == selected_field;
+        let is_active_edit = is_sel && editing;
+        let marker = if is_sel { "▸" } else { " " };
+        let value_display = if is_active_edit {
+            format!("{val}█")
+        } else if val.is_empty() {
+            String::from("(empty)")
+        } else {
+            (*val).to_string()
+        };
+        let row_style = if is_active_edit {
+            Style::default()
+                .fg(palette().forest)
+                .bg(palette().amber)
+                .add_modifier(Modifier::BOLD)
+        } else if is_sel {
+            Style::default()
+                .fg(palette().butter)
+                .bg(palette().forest)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette().mint)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {marker} {label}"), row_style),
+            Span::styled(format!("{:<26}", truncate(&value_display, 24)), row_style),
+            Span::styled(format!("  {hint}"), Style::default().fg(palette().sage)),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    if pending_env_confirm {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  ▲ CONFIRM: ",
+                Style::default()
+                    .fg(palette().amber)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Update DB_CONNECTION / DB_HOST / DB_PORT / DB_DATABASE / DB_USERNAME in .env? (secrets kept) [y/n]",
+                Style::default().fg(palette().butter),
+            ),
+        ]));
+    } else if let Some(res) = app.db_test_results.get(project_path) {
+        lines.push(Line::from(vec![
+            Span::styled("  TEST     ", Style::default().fg(palette().sage)),
+            Span::styled(
+                if res.ok {
+                    format!("✓ {}", res.message)
+                } else {
+                    format!("▲ {}", res.message)
+                },
+                Style::default()
+                    .fg(if res.ok {
+                        palette().mint
+                    } else {
+                        palette().coral
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Tip: [s] saves profile cleanly in Cremlyn without touching .env; [w] syncs DB_* into .env.",
+            Style::default().fg(palette().sage),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
 fn handle_workspace_picker_key(app: &mut App, picker: &mut WorkspacePicker, code: KeyCode) {
@@ -13386,6 +14165,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         section("DEV PROJECTS (3)"),
         row("Enter", "Inspect / reopen diff"),
         row("l / L", "Localhost runner / quick start-stop"),
+        row("d / t", "Database config / test DB reachability"),
         row("g / s", "Git sync / Remote SFTP-FTP sync"),
         row("b / f", "Project bloat cleaner / watched folders"),
         row("Sync keys", "Space pick · i ignore · d diff"),
@@ -14240,6 +15020,15 @@ fn build_filtered_palette_items(
         items.insert(
             9,
             PaletteItem {
+                category: "DB",
+                label: String::from("Database Config: Selected Project"),
+                hint: "d",
+                target: PaletteTarget::OpenDatabaseCurrent,
+            },
+        );
+        items.insert(
+            10,
+            PaletteItem {
                 category: "OPS",
                 label: String::from("Bloat Cleaner: Selected Project"),
                 hint: "b",
@@ -14254,6 +15043,12 @@ fn build_filtered_palette_items(
             label: format!("Localhost: {}", proj.name),
             hint: "l",
             target: PaletteTarget::LocalhostProject(idx),
+        });
+        items.push(PaletteItem {
+            category: "DB",
+            label: format!("Database Config: {}", proj.name),
+            hint: "d",
+            target: PaletteTarget::DatabaseProject(idx),
         });
         if proj.git_branch.is_some() {
             items.push(PaletteItem {
@@ -18362,6 +19157,92 @@ mod tests {
         handle_key(&mut app, None, KeyCode::Char('L'), &mut req_refresh);
         assert!(!app.dev_servers.contains_key(&yii2_dir));
         app.stop_all_dev_servers();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn projects_tab_separates_database_config_panel_and_editor_modal() -> Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("cremlyn-db-tui-{nanos}"));
+        let proj_dir = root.join("api-app");
+        std::fs::create_dir_all(&proj_dir)?;
+        std::fs::write(
+            proj_dir.join(".env"),
+            "DB_CONNECTION=pgsql\nDB_HOST=127.0.0.1\nDB_PORT=5432\nDB_DATABASE=clloo_db\nDB_USERNAME=postgres\nDB_PASSWORD=hiddenpw\n",
+        )?;
+
+        let mut app = App::new(sample_status(), 2);
+        app.right_tab = RightTab::Projects;
+        app.workspace_roots = vec![root.clone()];
+        app.projects_loaded = true;
+        app.projects = vec![ProjectInfo {
+            name: String::from("api-app"),
+            path: proj_dir.clone(),
+            stacks: vec![String::from("Laravel"), String::from("PHP")],
+            git_branch: Some(String::from("main")),
+            git_dirty_count: 0,
+            active_ports: Vec::new(),
+            artifact_dirs: Vec::new(),
+        }];
+        if let Some(detected) = detect_project_db_config(&proj_dir) {
+            app.project_dbs.insert(proj_dir.clone(), detected);
+        }
+        app.clamp_project_selection();
+
+        let backend = ratatui::backend::TestBackend::new(130, 36);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("DEV PROJECTS"));
+        assert!(rendered.contains("DATABASE CONFIGURATION"));
+        assert!(rendered.contains("PostgreSQL"));
+        assert!(rendered.contains("clloo_db"));
+        assert!(rendered.contains("set (masked)"));
+        assert!(!rendered.contains("hiddenpw"));
+
+        let mut req_refresh = false;
+        handle_key(&mut app, None, KeyCode::Char('d'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::DatabaseConfig { .. }));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let modal_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(modal_rendered.contains("DATABASE CONFIG · api-app"));
+        assert!(modal_rendered.contains("ENGINE"));
+        assert!(modal_rendered.contains("HOST"));
+
+        // Cycling engine on row 0 switches PostgreSQL -> MySQL and updates port 5432 -> 3306.
+        handle_key(&mut app, None, KeyCode::Right, &mut req_refresh);
+        if let Overlay::DatabaseConfig { ref config, .. } = app.overlay {
+            assert_eq!(config.engine, "MySQL");
+            assert_eq!(config.port, Some(3306));
+        } else {
+            return Err(anyhow::anyhow!("expected DatabaseConfig overlay"));
+        }
+
+        // Pressing `w` opens confirmation prompt rather than writing `.env` immediately.
+        handle_key(&mut app, None, KeyCode::Char('w'), &mut req_refresh);
+        assert!(matches!(
+            app.overlay,
+            Overlay::DatabaseConfig {
+                pending_env_confirm: true,
+                ..
+            }
+        ));
+
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
