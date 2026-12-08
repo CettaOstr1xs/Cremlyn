@@ -992,6 +992,58 @@ pub fn save_alert_config_to(path: &Path, config: &AlertConfig) -> Result<(), Cre
     Ok(())
 }
 
+/// Resolve Cremlyn's XDG appearance theme config path (`~/.config/cremlyn/theme.txt`).
+pub fn default_theme_config_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("cremlyn").join("theme.txt");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("cremlyn")
+            .join("theme.txt");
+    }
+    PathBuf::from("theme.txt")
+}
+
+/// Load the persisted theme identifier from `~/.config/cremlyn/theme.txt`, if present.
+pub fn load_theme_name() -> Option<String> {
+    load_theme_name_from(&default_theme_config_path())
+}
+
+/// Load a persisted theme identifier from an explicit path.
+pub fn load_theme_name_from(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_ascii_lowercase();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Persist the chosen theme identifier to `~/.config/cremlyn/theme.txt`.
+pub fn save_theme_name(theme_id: &str) -> Result<(), CremlynError> {
+    save_theme_name_to(&default_theme_config_path(), theme_id)
+}
+
+/// Persist a chosen theme identifier to an explicit path.
+pub fn save_theme_name_to(path: &Path, theme_id: &str) -> Result<(), CremlynError> {
+    let clean = theme_id.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CremlynError::System(format!(
+            "invalid theme identifier: {theme_id}"
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, format!("{clean}\n"))?;
+    Ok(())
+}
+
 /// Evaluate active threshold alerts against live host status & GPUs, attributing top offenders.
 pub fn evaluate_alerts(
     status: &SystemStatus,
@@ -1586,6 +1638,24 @@ mod tests {
             f.kind == "cpu" && f.offender.as_deref().is_some_and(|o| o.contains("cargo"))
         }));
         assert!(findings.iter().any(|f| f.kind == "ram"));
+        Ok(())
+    }
+
+    #[test]
+    fn theme_config_roundtrips_and_rejects_invalid_slugs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let theme_path = env::temp_dir().join(format!("cremlyn-theme-{nanos}.txt"));
+
+        assert_eq!(load_theme_name_from(&theme_path), None);
+        save_theme_name_to(&theme_path, "Midnight")?;
+        assert_eq!(
+            load_theme_name_from(&theme_path).as_deref(),
+            Some("midnight")
+        );
+        assert!(save_theme_name_to(&theme_path, "../bad path").is_err());
+
+        let _ = fs::remove_file(&theme_path);
         Ok(())
     }
 }

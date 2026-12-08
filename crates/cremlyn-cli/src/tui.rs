@@ -21,12 +21,13 @@ use cremlyn_core::{
     default_workspaces_config_path, diagnose_bottleneck, diff_git_repo, diff_remote,
     discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh, expand_tilde,
     git_commit_paths, git_pull_repo, git_push_repo, inspect_process, list_subdirectories,
-    load_alert_config, load_workspace_roots, matches_remote_ignore, new_chat_session_id,
-    normalize_model, plan_refresh, preview_git_file_diff, preview_remote_file_diff,
-    pull_remote_changes, read_podman_logs, read_unit_journal_logs, reset_failed_user_unit,
-    resolve_api_key, restart_user_unit, save_alert_config, save_remote_link, save_workspace_roots,
-    scan_bloat, scan_workspaces, send_desktop_notification, stop_podman_container,
-    terminate_process, throttle_process, timer_status, upload_pending,
+    load_alert_config, load_theme_name, load_workspace_roots, matches_remote_ignore,
+    new_chat_session_id, normalize_model, plan_refresh, preview_git_file_diff,
+    preview_remote_file_diff, pull_remote_changes, read_podman_logs, read_unit_journal_logs,
+    reset_failed_user_unit, resolve_api_key, restart_user_unit, save_alert_config,
+    save_remote_link, save_theme_name, save_workspace_roots, scan_bloat, scan_workspaces,
+    send_desktop_notification, stop_podman_container, terminate_process, throttle_process,
+    timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -41,15 +42,317 @@ use ratatui::widgets::{
 
 use crate::ui::{format_bytes, format_uptime};
 
-// Signature Cremlyn palette anchored on Butter (#FFEFB3) and Deep Forest Green (#013E37).
-const CANVAS: Color = Color::Rgb(4, 24, 21);
-const FOREST: Color = Color::Rgb(1, 62, 55);
-const BORDER: Color = Color::Rgb(34, 122, 108);
-const BUTTER: Color = Color::Rgb(255, 239, 179);
-const SAGE: Color = Color::Rgb(134, 176, 166);
-const MINT: Color = Color::Rgb(92, 201, 154);
-const AMBER: Color = Color::Rgb(242, 193, 102);
-const CORAL: Color = Color::Rgb(232, 116, 97);
+/// Curated color themes for Cremlyn's interactive TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeId {
+    CremlynForest,
+    WineSand,
+    CoolTealIce,
+    BlackLime,
+    ObsidianSunburst,
+    EspressoMango,
+    PrismRainbow,
+    MidnightCobalt,
+    ObsidianAmber,
+    NordicFrost,
+    TwilightRose,
+    MochaLavender,
+    CrimsonForge,
+    PhosphorMono,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemePalette {
+    canvas: Color,
+    forest: Color,
+    border: Color,
+    butter: Color,
+    sage: Color,
+    mint: Color,
+    amber: Color,
+    coral: Color,
+}
+
+impl ThemeId {
+    const ALL: [ThemeId; 14] = [
+        ThemeId::CremlynForest,
+        ThemeId::WineSand,
+        ThemeId::CoolTealIce,
+        ThemeId::BlackLime,
+        ThemeId::ObsidianSunburst,
+        ThemeId::EspressoMango,
+        ThemeId::PrismRainbow,
+        ThemeId::MidnightCobalt,
+        ThemeId::ObsidianAmber,
+        ThemeId::NordicFrost,
+        ThemeId::TwilightRose,
+        ThemeId::MochaLavender,
+        ThemeId::CrimsonForge,
+        ThemeId::PhosphorMono,
+    ];
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::CremlynForest => "cremlyn",
+            Self::WineSand => "wine-sand",
+            Self::CoolTealIce => "cool-teal",
+            Self::BlackLime => "black-lime",
+            Self::ObsidianSunburst => "obsidian-sunburst",
+            Self::EspressoMango => "espresso-mango",
+            Self::PrismRainbow => "rainbow",
+            Self::MidnightCobalt => "midnight",
+            Self::ObsidianAmber => "obsidian",
+            Self::NordicFrost => "nordic",
+            Self::TwilightRose => "twilight",
+            Self::MochaLavender => "mocha",
+            Self::CrimsonForge => "crimson",
+            Self::PhosphorMono => "mono",
+        }
+    }
+
+    fn from_slug(slug: &str) -> Self {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "wine-sand" | "wine" => Self::WineSand,
+            "cool-teal" | "teal-ice" => Self::CoolTealIce,
+            "black-lime" | "lime" => Self::BlackLime,
+            "obsidian-sunburst" | "sunburst" => Self::ObsidianSunburst,
+            "espresso-mango" | "espresso" | "mango" => Self::EspressoMango,
+            "rainbow" | "prism" => Self::PrismRainbow,
+            "midnight" => Self::MidnightCobalt,
+            "obsidian" => Self::ObsidianAmber,
+            "nordic" => Self::NordicFrost,
+            "twilight" | "sakura" => Self::TwilightRose,
+            "mocha" | "catppuccin" => Self::MochaLavender,
+            "crimson" => Self::CrimsonForge,
+            "mono" | "phosphor" => Self::PhosphorMono,
+            _ => Self::CremlynForest,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::CremlynForest => "Cremlyn Forest",
+            Self::WineSand => "Wine & Sand",
+            Self::CoolTealIce => "Cool Teal & Ice",
+            Self::BlackLime => "Black & Lime",
+            Self::ObsidianSunburst => "Obsidian & Sunburst",
+            Self::EspressoMango => "Espresso & Mango",
+            Self::PrismRainbow => "Prism Rainbow",
+            Self::MidnightCobalt => "Midnight Cobalt",
+            Self::ObsidianAmber => "Obsidian Amber",
+            Self::NordicFrost => "Nordic Frost",
+            Self::TwilightRose => "Twilight Rose",
+            Self::MochaLavender => "Mocha Lavender",
+            Self::CrimsonForge => "Crimson Forge",
+            Self::PhosphorMono => "Phosphor Mono",
+        }
+    }
+
+    fn tagline(self) -> &'static str {
+        match self {
+            Self::CremlynForest => "Signature deep emerald observatory with warm butter highlights",
+            Self::WineSand => "Rich wine red (#7F011F) paired with warm light sand (#F5EBD0)",
+            Self::CoolTealIce => {
+                "Vivid cool teal (#0096C7) contrasted with crisp icy white (#F1FAFE)"
+            }
+            Self::BlackLime => "Pure OLED black (#000000) charged with electric lime (#C6FF34)",
+            Self::ObsidianSunburst => {
+                "Deep obsidian purple (#3C1950) lit by sunburst yellow (#FFEB55)"
+            }
+            Self::EspressoMango => {
+                "Dark espresso brown (#2C1F14) with mango orange (#FF9F1C) and vanilla (#FFF1D6)"
+            }
+            Self::PrismRainbow => {
+                "Animated full-spectrum rainbow flowing across borders, waves & gauges"
+            }
+            Self::MidnightCobalt => "Cool cobalt-indigo telemetry deck with crisp ice-cyan accents",
+            Self::ObsidianAmber => "Retro phosphor terminal in dark obsidian and molten gold",
+            Self::NordicFrost => "Calm arctic slate palette with crisp frost and aurora tones",
+            Self::TwilightRose => "Velvet twilight plum paired with warm blossom highlights",
+            Self::MochaLavender => "Soft pastel lavender and pistachio on deep mocha night",
+            Self::CrimsonForge => "Dark volcanic iron with ember highlights and warm ivory",
+            Self::PhosphorMono => "Minimalist high-contrast monochrome instrument display",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&candidate| candidate == self)
+            .unwrap_or(0)
+    }
+
+    fn palette(self) -> ThemePalette {
+        match self {
+            Self::CremlynForest => ThemePalette {
+                canvas: Color::Rgb(4, 24, 21),
+                forest: Color::Rgb(1, 62, 55),
+                border: Color::Rgb(34, 122, 108),
+                butter: Color::Rgb(255, 239, 179),
+                sage: Color::Rgb(134, 176, 166),
+                mint: Color::Rgb(92, 201, 154),
+                amber: Color::Rgb(242, 193, 102),
+                coral: Color::Rgb(232, 116, 97),
+            },
+            Self::WineSand => ThemePalette {
+                canvas: Color::Rgb(44, 4, 14),
+                forest: Color::Rgb(127, 1, 31),
+                border: Color::Rgb(172, 56, 82),
+                butter: Color::Rgb(245, 235, 208),
+                sage: Color::Rgb(210, 178, 166),
+                mint: Color::Rgb(176, 218, 182),
+                amber: Color::Rgb(246, 204, 118),
+                coral: Color::Rgb(252, 112, 128),
+            },
+            Self::CoolTealIce => ThemePalette {
+                canvas: Color::Rgb(4, 34, 48),
+                forest: Color::Rgb(6, 78, 108),
+                border: Color::Rgb(0, 150, 199),
+                butter: Color::Rgb(241, 250, 254),
+                sage: Color::Rgb(172, 216, 234),
+                mint: Color::Rgb(190, 248, 242),
+                amber: Color::Rgb(252, 214, 122),
+                coral: Color::Rgb(250, 120, 130),
+            },
+            Self::BlackLime => ThemePalette {
+                canvas: Color::Rgb(0, 0, 0),
+                forest: Color::Rgb(22, 30, 8),
+                border: Color::Rgb(104, 146, 30),
+                butter: Color::Rgb(198, 255, 52),
+                sage: Color::Rgb(158, 178, 128),
+                mint: Color::Rgb(156, 242, 92),
+                amber: Color::Rgb(250, 214, 72),
+                coral: Color::Rgb(255, 96, 96),
+            },
+            Self::ObsidianSunburst => ThemePalette {
+                canvas: Color::Rgb(22, 8, 32),
+                forest: Color::Rgb(60, 25, 80),
+                border: Color::Rgb(128, 74, 164),
+                butter: Color::Rgb(255, 235, 85),
+                sage: Color::Rgb(194, 168, 216),
+                mint: Color::Rgb(142, 226, 188),
+                amber: Color::Rgb(255, 194, 82),
+                coral: Color::Rgb(248, 108, 134),
+            },
+            Self::EspressoMango => ThemePalette {
+                canvas: Color::Rgb(44, 31, 20),
+                forest: Color::Rgb(76, 52, 32),
+                border: Color::Rgb(178, 114, 44),
+                butter: Color::Rgb(255, 241, 214),
+                sage: Color::Rgb(204, 182, 156),
+                mint: Color::Rgb(156, 218, 142),
+                amber: Color::Rgb(255, 159, 28),
+                coral: Color::Rgb(238, 102, 86),
+            },
+            Self::PrismRainbow => ThemePalette {
+                canvas: Color::Rgb(10, 12, 16),
+                forest: Color::Rgb(30, 34, 42),
+                border: Color::Rgb(78, 214, 255),
+                butter: Color::Rgb(255, 224, 92),
+                sage: Color::Rgb(178, 186, 198),
+                mint: Color::Rgb(86, 240, 154),
+                amber: Color::Rgb(255, 152, 58),
+                coral: Color::Rgb(255, 84, 112),
+            },
+            Self::MidnightCobalt => ThemePalette {
+                canvas: Color::Rgb(7, 13, 28),
+                forest: Color::Rgb(16, 32, 62),
+                border: Color::Rgb(54, 96, 158),
+                butter: Color::Rgb(182, 234, 255),
+                sage: Color::Rgb(138, 168, 206),
+                mint: Color::Rgb(86, 216, 206),
+                amber: Color::Rgb(246, 198, 110),
+                coral: Color::Rgb(242, 110, 126),
+            },
+            Self::ObsidianAmber => ThemePalette {
+                canvas: Color::Rgb(13, 12, 11),
+                forest: Color::Rgb(36, 30, 24),
+                border: Color::Rgb(122, 98, 66),
+                butter: Color::Rgb(255, 214, 128),
+                sage: Color::Rgb(176, 164, 146),
+                mint: Color::Rgb(152, 208, 132),
+                amber: Color::Rgb(248, 168, 76),
+                coral: Color::Rgb(236, 104, 88),
+            },
+            Self::NordicFrost => ThemePalette {
+                canvas: Color::Rgb(22, 27, 36),
+                forest: Color::Rgb(42, 52, 68),
+                border: Color::Rgb(82, 104, 132),
+                butter: Color::Rgb(228, 240, 250),
+                sage: Color::Rgb(156, 174, 196),
+                mint: Color::Rgb(136, 202, 198),
+                amber: Color::Rgb(235, 203, 139),
+                coral: Color::Rgb(218, 108, 118),
+            },
+            Self::TwilightRose => ThemePalette {
+                canvas: Color::Rgb(22, 13, 24),
+                forest: Color::Rgb(52, 26, 54),
+                border: Color::Rgb(132, 74, 128),
+                butter: Color::Rgb(255, 214, 228),
+                sage: Color::Rgb(188, 154, 186),
+                mint: Color::Rgb(134, 214, 184),
+                amber: Color::Rgb(248, 192, 126),
+                coral: Color::Rgb(242, 108, 136),
+            },
+            Self::MochaLavender => ThemePalette {
+                canvas: Color::Rgb(20, 20, 32),
+                forest: Color::Rgb(42, 42, 66),
+                border: Color::Rgb(96, 100, 142),
+                butter: Color::Rgb(206, 188, 255),
+                sage: Color::Rgb(166, 174, 206),
+                mint: Color::Rgb(160, 224, 164),
+                amber: Color::Rgb(249, 202, 138),
+                coral: Color::Rgb(242, 128, 150),
+            },
+            Self::CrimsonForge => ThemePalette {
+                canvas: Color::Rgb(20, 10, 12),
+                forest: Color::Rgb(54, 20, 24),
+                border: Color::Rgb(138, 58, 64),
+                butter: Color::Rgb(255, 224, 184),
+                sage: Color::Rgb(188, 152, 150),
+                mint: Color::Rgb(118, 202, 176),
+                amber: Color::Rgb(248, 178, 92),
+                coral: Color::Rgb(252, 106, 106),
+            },
+            Self::PhosphorMono => ThemePalette {
+                canvas: Color::Rgb(10, 12, 12),
+                forest: Color::Rgb(32, 36, 36),
+                border: Color::Rgb(96, 102, 102),
+                butter: Color::Rgb(242, 246, 246),
+                sage: Color::Rgb(158, 166, 166),
+                mint: Color::Rgb(206, 214, 214),
+                amber: Color::Rgb(226, 206, 154),
+                coral: Color::Rgb(228, 120, 120),
+            },
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_THEME: std::cell::Cell<ThemeId> = const { std::cell::Cell::new(ThemeId::CremlynForest) };
+}
+
+#[inline]
+fn active_theme() -> ThemeId {
+    ACTIVE_THEME.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn set_active_theme(theme: ThemeId) {
+    ACTIVE_THEME.with(|cell| cell.set(theme));
+}
+
+#[inline]
+fn palette() -> ThemePalette {
+    active_theme().palette()
+}
+
+fn color_hex(color: Color) -> String {
+    match color {
+        Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+        _ => String::from("#------"),
+    }
+}
 
 const HISTORY_CAP: usize = 90;
 const FLIGHT_CAP: usize = 60;
@@ -372,8 +675,16 @@ enum Overlay {
         selected: usize,
     },
     Settings {
+        tab: SettingsTab,
         selected_row: usize,
+        theme_idx: usize,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Appearance,
 }
 
 #[derive(Debug, Clone)]
@@ -629,6 +940,7 @@ struct App {
     overlay_close_start: Option<Instant>,
     last_overlay_cells: Vec<(u16, u16, ratatui::buffer::Cell)>,
     last_overlay_kind: Option<std::mem::Discriminant<Overlay>>,
+    saved_theme: ThemeId,
 }
 
 impl App {
@@ -744,6 +1056,7 @@ impl App {
             overlay_close_start: None,
             last_overlay_cells: Vec::new(),
             last_overlay_kind: None,
+            saved_theme: active_theme(),
         };
         app.refresh_alerts(false);
         app.record_history();
@@ -2628,7 +2941,8 @@ impl App {
     }
 
     fn visual_cadence(&self) -> Duration {
-        if self.is_animating() || self.metrics_settling() {
+        if self.is_animating() || self.metrics_settling() || active_theme() == ThemeId::PrismRainbow
+        {
             Duration::from_millis(VISUAL_TICK_MS)
         } else if self.disp_cpu >= 65.0 || self.bottleneck.kind != BottleneckKind::Healthy {
             Duration::from_millis(120)
@@ -3545,6 +3859,12 @@ struct BootSample {
 
 /// Launch the full-screen interactive Cremlyn observatory TUI.
 pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
+    let initial_theme = load_theme_name()
+        .as_deref()
+        .map(ThemeId::from_slug)
+        .unwrap_or(ThemeId::CremlynForest);
+    set_active_theme(initial_theme);
+
     let (boot_tx, boot_rx) = mpsc::channel::<BootSample>();
     thread::spawn(move || {
         let mut collector = LiveCollector::new(TUI_PROCESS_LIMIT);
@@ -3778,10 +4098,13 @@ fn draw_splash(
     hostname: Option<&str>,
 ) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(CANVAS)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(palette().canvas)),
+        area,
+    );
 
     let fade = fade.clamp(0.0, 1.0);
-    let tone = |color: Color| -> Color { lerp_color(color, CANVAS, fade) };
+    let tone = |color: Color| -> Color { lerp_color(color, palette().canvas, fade) };
 
     let wave = DIAMOND_WAVE[frame_idx % DIAMOND_WAVE.len()];
     let pulse = DIAMOND_PULSE[(frame_idx / 2) % DIAMOND_PULSE.len()];
@@ -3791,29 +4114,49 @@ fn draw_splash(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(16);
     if compact_logo {
         lines.push(Line::from(vec![
-            Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
+            Span::styled(
+                format!("{pulse} "),
+                Style::default().fg(tone(palette().mint)),
+            ),
             Span::styled(
                 format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(tone(palette().sage))
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
+            Span::styled(
+                format!(" {pulse}"),
+                Style::default().fg(tone(palette().mint)),
+            ),
         ]));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("░▒▓ ", Style::default().fg(tone(FOREST))),
-            Span::styled(format!("{pulse} "), Style::default().fg(tone(MINT))),
+            Span::styled("░▒▓ ", Style::default().fg(tone(palette().forest))),
+            Span::styled(
+                format!("{pulse} "),
+                Style::default().fg(tone(palette().mint)),
+            ),
             Span::styled(
                 format!("CREMLYN OBSERVATORY · v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(tone(SAGE)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(tone(palette().sage))
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" {pulse}"), Style::default().fg(tone(MINT))),
-            Span::styled(" ▓▒░", Style::default().fg(tone(FOREST))),
+            Span::styled(
+                format!(" {pulse}"),
+                Style::default().fg(tone(palette().mint)),
+            ),
+            Span::styled(" ▓▒░", Style::default().fg(tone(palette().forest))),
         ]));
     }
     lines.push(Line::raw(""));
 
     if compact_logo {
-        let color = if progress >= 0.6 { BUTTER } else { MINT };
+        let color = if progress >= 0.6 {
+            palette().butter
+        } else {
+            palette().mint
+        };
         lines.push(Line::from(Span::styled(
             format!("{pulse}  C R E M L Y N  {pulse}"),
             Style::default()
@@ -3844,7 +4187,7 @@ fn draw_splash(
 
                     if ch == '░' {
                         return if progress >= 0.82 || sweep >= threshold {
-                            Span::styled("░", Style::default().fg(tone(FOREST)))
+                            Span::styled("░", Style::default().fg(tone(palette().forest)))
                         } else {
                             Span::raw(" ")
                         };
@@ -3853,9 +4196,9 @@ fn draw_splash(
                     if progress >= 0.82 {
                         let diag = nx * 0.85 + ny * 0.15;
                         let color = if (diag - glint).abs() < 0.06 {
-                            MINT
+                            palette().mint
                         } else {
-                            BUTTER
+                            palette().butter
                         };
                         return Span::styled(
                             ch.to_string(),
@@ -3867,7 +4210,11 @@ fn draw_splash(
 
                     if sweep >= threshold {
                         let edge_glow = sweep - threshold < 0.14;
-                        let color = if edge_glow { BUTTER } else { MINT };
+                        let color = if edge_glow {
+                            palette().butter
+                        } else {
+                            palette().mint
+                        };
                         Span::styled(
                             ch.to_string(),
                             Style::default()
@@ -3877,15 +4224,15 @@ fn draw_splash(
                     } else if sweep >= threshold - 0.18 {
                         let edge = (sweep - (threshold - 0.18)) / 0.18;
                         let (sym, color) = if edge > 0.68 {
-                            ("◈", BUTTER)
+                            ("◈", palette().butter)
                         } else if edge > 0.36 {
-                            ("▓", MINT)
+                            ("▓", palette().mint)
                         } else {
-                            ("▒", BORDER)
+                            ("▒", palette().border)
                         };
                         Span::styled(sym, Style::default().fg(tone(color)))
                     } else {
-                        Span::styled("·", Style::default().fg(tone(FOREST)))
+                        Span::styled("·", Style::default().fg(tone(palette().forest)))
                     }
                 })
                 .collect();
@@ -3896,7 +4243,7 @@ fn draw_splash(
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
         "Linux System & Dev Workspace Observatory",
-        Style::default().fg(tone(SAGE)),
+        Style::default().fg(tone(palette().sage)),
     )));
     lines.push(Line::raw(""));
 
@@ -3906,16 +4253,22 @@ fn draw_splash(
     let mint_len = filled.saturating_sub(tip);
     let rest_len = bar_width.saturating_sub(filled);
     lines.push(Line::from(vec![
-        Span::styled("━".repeat(mint_len), Style::default().fg(tone(MINT))),
+        Span::styled(
+            "━".repeat(mint_len),
+            Style::default().fg(tone(palette().mint)),
+        ),
         Span::styled(
             if tip == 1 { "◆" } else { "" },
-            Style::default().fg(tone(BUTTER)),
+            Style::default().fg(tone(palette().butter)),
         ),
-        Span::styled("─".repeat(rest_len), Style::default().fg(tone(FOREST))),
+        Span::styled(
+            "─".repeat(rest_len),
+            Style::default().fg(tone(palette().forest)),
+        ),
         Span::styled(
             format!(" {pct:>3}%"),
             Style::default()
-                .fg(tone(BUTTER))
+                .fg(tone(palette().butter))
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
@@ -3926,19 +4279,24 @@ fn draw_splash(
         Line::from(vec![
             Span::styled(
                 "✓ ",
-                Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(tone(palette().mint))
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("Live host telemetry ready ({host})"),
-                Style::default().fg(tone(SAGE)),
+                Style::default().fg(tone(palette().sage)),
             ),
         ])
     } else {
         Line::from(vec![
-            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                format!("{wave} "),
+                Style::default().fg(tone(palette().butter)),
+            ),
             Span::styled(
                 "Sampling live CPU & process deltas...",
-                Style::default().fg(tone(BUTTER)),
+                Style::default().fg(tone(palette().butter)),
             ),
         ])
     };
@@ -3946,25 +4304,30 @@ fn draw_splash(
         Line::from(vec![
             Span::styled(
                 "✓ ",
-                Style::default().fg(tone(MINT)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(tone(palette().mint))
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "GPU adapters & thermal sensors linked",
-                Style::default().fg(tone(SAGE)),
+                Style::default().fg(tone(palette().sage)),
             ),
         ])
     } else if progress >= 0.25 {
         Line::from(vec![
-            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                format!("{wave} "),
+                Style::default().fg(tone(palette().butter)),
+            ),
             Span::styled(
                 "Probing GPU adapters & sensors...",
-                Style::default().fg(tone(BUTTER)),
+                Style::default().fg(tone(palette().butter)),
             ),
         ])
     } else {
         Line::from(Span::styled(
             "· GPU adapters & thermal sensors",
-            Style::default().fg(tone(FOREST)),
+            Style::default().fg(tone(palette().forest)),
         ))
     };
     let stage3 = if progress >= 0.90 {
@@ -3972,28 +4335,31 @@ fn draw_splash(
             Span::styled(
                 "◆ ",
                 Style::default()
-                    .fg(tone(BUTTER))
+                    .fg(tone(palette().butter))
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "Entering Cremlyn dashboard",
                 Style::default()
-                    .fg(tone(BUTTER))
+                    .fg(tone(palette().butter))
                     .add_modifier(Modifier::BOLD),
             ),
         ])
     } else if progress >= 0.55 {
         Line::from(vec![
-            Span::styled(format!("{wave} "), Style::default().fg(tone(BUTTER))),
+            Span::styled(
+                format!("{wave} "),
+                Style::default().fg(tone(palette().butter)),
+            ),
             Span::styled(
                 "Loading SQLite history & workspaces...",
-                Style::default().fg(tone(BUTTER)),
+                Style::default().fg(tone(palette().butter)),
             ),
         ])
     } else {
         Line::from(Span::styled(
             "· SQLite history & workspace tree",
-            Style::default().fg(tone(FOREST)),
+            Style::default().fg(tone(palette().forest)),
         ))
     };
 
@@ -4005,6 +4371,9 @@ fn draw_splash(
     let content_w = area.width.saturating_sub(2).min(68).max(area.width.min(24));
     let popup = centered_fixed_rect(content_w, content_h, area);
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), popup);
+    if active_theme() == ThemeId::PrismRainbow {
+        apply_rainbow_pass(frame.buffer_mut(), area, frame_idx as f64 * 0.8, fade);
+    }
 }
 
 fn event_loop(
@@ -5438,13 +5807,23 @@ fn handle_key(
                     *selected = idx;
                 }
                 KeyCode::Char('1') | KeyCode::Char('s') | KeyCode::Char('S') => {
-                    app.overlay = Overlay::Settings { selected_row: 0 };
+                    app.overlay = Overlay::Settings {
+                        tab: SettingsTab::General,
+                        selected_row: 0,
+                        theme_idx: app.saved_theme.index(),
+                    };
                 }
                 KeyCode::Char('2') | KeyCode::Char('?') | KeyCode::F(1) => {
                     app.overlay = Overlay::Help;
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => match idx {
-                    0 => app.overlay = Overlay::Settings { selected_row: 0 },
+                    0 => {
+                        app.overlay = Overlay::Settings {
+                            tab: SettingsTab::General,
+                            selected_row: 0,
+                            theme_idx: app.saved_theme.index(),
+                        };
+                    }
                     1 => app.overlay = Overlay::Help,
                     _ => return true,
                 },
@@ -5452,72 +5831,164 @@ fn handle_key(
             }
             return false;
         }
-        Overlay::Settings { selected_row } => {
-            let mut row = (*selected_row).min(6);
+        Overlay::Settings {
+            tab,
+            selected_row,
+            theme_idx,
+        } => {
+            let cur_tab = *tab;
             match code {
                 KeyCode::Esc => {
+                    set_active_theme(app.saved_theme);
                     app.overlay = Overlay::PauseMenu { selected: 0 };
                 }
                 KeyCode::Char('q') => {
+                    set_active_theme(app.saved_theme);
                     app.overlay = Overlay::None;
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    row = row.saturating_sub(1);
-                    *selected_row = row;
+                KeyCode::Tab | KeyCode::BackTab => {
+                    *tab = match cur_tab {
+                        SettingsTab::General => {
+                            let preview = ThemeId::ALL[(*theme_idx) % ThemeId::ALL.len()];
+                            set_active_theme(preview);
+                            SettingsTab::Appearance
+                        }
+                        SettingsTab::Appearance => {
+                            set_active_theme(app.saved_theme);
+                            SettingsTab::General
+                        }
+                    };
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    row = (row + 1).min(6);
-                    *selected_row = row;
+                KeyCode::Char('1') => {
+                    *tab = SettingsTab::General;
+                    set_active_theme(app.saved_theme);
                 }
-                KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
-                    let backward = code == KeyCode::Left;
-                    match row {
-                        0 => {
-                            let len = SPEED_PRESETS_MS.len();
-                            app.speed_idx = if backward {
-                                (app.speed_idx + len - 1) % len
-                            } else {
-                                (app.speed_idx + 1) % len
-                            };
+                KeyCode::Char('2') => {
+                    *tab = SettingsTab::Appearance;
+                    let preview = ThemeId::ALL[(*theme_idx) % ThemeId::ALL.len()];
+                    set_active_theme(preview);
+                }
+                _ => match cur_tab {
+                    SettingsTab::General => {
+                        let mut row = (*selected_row).min(7);
+                        match code {
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                row = row.saturating_sub(1);
+                                *selected_row = row;
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                row = (row + 1).min(7);
+                                *selected_row = row;
+                            }
+                            KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Enter
+                            | KeyCode::Char(' ') => {
+                                let backward = code == KeyCode::Left;
+                                match row {
+                                    0 => {
+                                        let len = SPEED_PRESETS_MS.len();
+                                        app.speed_idx = if backward {
+                                            (app.speed_idx + len - 1) % len
+                                        } else {
+                                            (app.speed_idx + 1) % len
+                                        };
+                                    }
+                                    1 => {
+                                        app.group_processes = !app.group_processes;
+                                        app.clamp_selection();
+                                    }
+                                    2 => {
+                                        app.sort_mode = match (app.sort_mode, backward) {
+                                            (SortMode::Memory, false) => SortMode::Cpu,
+                                            (SortMode::Cpu, false) => SortMode::Io,
+                                            (SortMode::Io, false) => SortMode::Memory,
+                                            (SortMode::Memory, true) => SortMode::Io,
+                                            (SortMode::Cpu, true) => SortMode::Memory,
+                                            (SortMode::Io, true) => SortMode::Cpu,
+                                        };
+                                        app.clamp_selection();
+                                    }
+                                    3 => {
+                                        app.chat_effort = match (app.chat_effort, backward) {
+                                            (AiEffort::Low, false) => AiEffort::Medium,
+                                            (AiEffort::Medium, false) => AiEffort::High,
+                                            (AiEffort::High, false) => AiEffort::Low,
+                                            (AiEffort::Low, true) => AiEffort::High,
+                                            (AiEffort::Medium, true) => AiEffort::Low,
+                                            (AiEffort::High, true) => AiEffort::Medium,
+                                        };
+                                    }
+                                    4 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                                        app.open_model_picker();
+                                    }
+                                    5 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                                        app.open_alerts_overlay();
+                                    }
+                                    6 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                                        app.open_workspace_picker();
+                                    }
+                                    7 => {
+                                        *tab = SettingsTab::Appearance;
+                                        let preview =
+                                            ThemeId::ALL[(*theme_idx) % ThemeId::ALL.len()];
+                                        set_active_theme(preview);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
                         }
-                        1 => {
-                            app.group_processes = !app.group_processes;
-                            app.clamp_selection();
-                        }
-                        2 => {
-                            app.sort_mode = match (app.sort_mode, backward) {
-                                (SortMode::Memory, false) => SortMode::Cpu,
-                                (SortMode::Cpu, false) => SortMode::Io,
-                                (SortMode::Io, false) => SortMode::Memory,
-                                (SortMode::Memory, true) => SortMode::Io,
-                                (SortMode::Cpu, true) => SortMode::Memory,
-                                (SortMode::Io, true) => SortMode::Cpu,
-                            };
-                            app.clamp_selection();
-                        }
-                        3 => {
-                            app.chat_effort = match (app.chat_effort, backward) {
-                                (AiEffort::Low, false) => AiEffort::Medium,
-                                (AiEffort::Medium, false) => AiEffort::High,
-                                (AiEffort::High, false) => AiEffort::Low,
-                                (AiEffort::Low, true) => AiEffort::High,
-                                (AiEffort::Medium, true) => AiEffort::Low,
-                                (AiEffort::High, true) => AiEffort::Medium,
-                            };
-                        }
-                        4 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                            app.open_model_picker();
-                        }
-                        5 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                            app.open_alerts_overlay();
-                        }
-                        6 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                            app.open_workspace_picker();
-                        }
-                        _ => {}
                     }
-                }
-                _ => {}
+                    SettingsTab::Appearance => {
+                        let count = ThemeId::ALL.len();
+                        let mut idx = (*theme_idx) % count;
+                        match code {
+                            KeyCode::Up
+                            | KeyCode::Left
+                            | KeyCode::Char('k')
+                            | KeyCode::Char('h') => {
+                                idx = (idx + count - 1) % count;
+                                *theme_idx = idx;
+                                set_active_theme(ThemeId::ALL[idx]);
+                            }
+                            KeyCode::Down
+                            | KeyCode::Right
+                            | KeyCode::Char('j')
+                            | KeyCode::Char('l') => {
+                                idx = (idx + 1) % count;
+                                *theme_idx = idx;
+                                set_active_theme(ThemeId::ALL[idx]);
+                            }
+                            KeyCode::Enter | KeyCode::Char(' ') => {
+                                let chosen = ThemeId::ALL[idx];
+                                app.saved_theme = chosen;
+                                set_active_theme(chosen);
+                                match save_theme_name(chosen.slug()) {
+                                    Ok(()) => app.set_toast(
+                                        format!("✓ Appearance saved: {}", chosen.name()),
+                                        false,
+                                    ),
+                                    Err(err) => app.set_toast(
+                                        format!(
+                                            "▲ Applied {} (could not persist: {err})",
+                                            chosen.name()
+                                        ),
+                                        true,
+                                    ),
+                                }
+                            }
+                            KeyCode::Char('r') | KeyCode::Char('R') => {
+                                *theme_idx = 0;
+                                app.saved_theme = ThemeId::CremlynForest;
+                                set_active_theme(ThemeId::CremlynForest);
+                                let _ = save_theme_name(ThemeId::CremlynForest.slug());
+                                app.set_toast("✓ Appearance reset to Cremlyn Forest", false);
+                            }
+                            _ => {}
+                        }
+                    }
+                },
             }
             return false;
         }
@@ -5863,7 +6334,10 @@ fn handle_key(
 
 fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(CANVAS)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(palette().canvas)),
+        area,
+    );
 
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -5927,8 +6401,13 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
     let overlay_bg = (capture_overlay || (has_overlay && overlay_progress.is_some()))
         .then(|| frame.buffer_mut().clone());
     let has_selected_project = app.selected_project().is_some();
-    if let Overlay::Settings { selected_row } = app.overlay {
-        draw_settings_overlay(frame, area, app, selected_row);
+    if let Overlay::Settings {
+        tab,
+        selected_row,
+        theme_idx,
+    } = app.overlay
+    {
+        draw_settings_overlay(frame, area, app, tab, selected_row, theme_idx);
     } else if let Overlay::PauseMenu { selected } = app.overlay {
         draw_pause_menu_overlay(frame, area, app, selected);
     } else {
@@ -6168,8 +6647,88 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         );
     }
 
+    if active_theme() == ThemeId::PrismRainbow {
+        apply_rainbow_pass(frame.buffer_mut(), area, app.ui_phase as f64, 0.0);
+    }
+
     if let Some(progress) = entrance_progress {
         apply_pixel_reveal(frame.buffer_mut(), area, progress);
+    }
+}
+
+fn rainbow_rgb(t: f64) -> Color {
+    let tau = std::f64::consts::TAU;
+    let wave = |offset: f64| -> u8 {
+        let v = 0.5 + 0.5 * (tau * (t + offset)).cos();
+        (78.0 + v * 177.0).round().clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(wave(0.0), wave(0.333), wave(0.667))
+}
+
+fn is_rainbow_symbol(sym: &str) -> bool {
+    let Some(ch) = sym.chars().next() else {
+        return false;
+    };
+    if ('\u{2800}'..='\u{28FF}').contains(&ch) {
+        return ch != '\u{2800}';
+    }
+    matches!(
+        ch,
+        '╭' | '─'
+            | '╮'
+            | '│'
+            | '╰'
+            | '╯'
+            | '╔'
+            | '═'
+            | '╗'
+            | '╚'
+            | '╝'
+            | '║'
+            | '━'
+            | '▀'
+            | '▄'
+            | '█'
+            | '░'
+            | '▒'
+            | '▓'
+            | '▰'
+            | '▁'
+            | '▂'
+            | '▃'
+            | '▅'
+            | '▆'
+            | '▇'
+            | '◆'
+            | '◈'
+            | '◇'
+            | '▸'
+            | '●'
+            | '✓'
+            | '↑'
+            | '↓'
+    )
+}
+
+fn apply_rainbow_pass(buf: &mut ratatui::buffer::Buffer, area: Rect, phase: f64, fade: f64) {
+    let canvas = palette().canvas;
+    let fade = fade.clamp(0.0, 1.0);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            if cell.fg == canvas || !is_rainbow_symbol(cell.symbol()) {
+                continue;
+            }
+            let hue =
+                ((f64::from(x) * 0.022) + (f64::from(y) * 0.045) - phase * 0.045).rem_euclid(1.0);
+            let mut rgb = rainbow_rgb(hue);
+            if fade > 0.0 {
+                rgb = lerp_color(rgb, canvas, fade);
+            }
+            cell.set_fg(rgb);
+        }
     }
 }
 
@@ -6195,13 +6754,13 @@ fn overlay_pixel_state(area: Rect, x: u16, y: u16, sweep: f64) -> RadialPixelSta
     } else if sweep >= threshold - 0.24 {
         let edge = (sweep - (threshold - 0.24)) / 0.24;
         if edge > 0.72 {
-            RadialPixelState::Shimmer("◈", BUTTER)
+            RadialPixelState::Shimmer("◈", palette().butter)
         } else if edge > 0.46 {
-            RadialPixelState::Shimmer("▓", MINT)
+            RadialPixelState::Shimmer("▓", palette().mint)
         } else if edge > 0.22 {
-            RadialPixelState::Shimmer("▒", BORDER)
+            RadialPixelState::Shimmer("▒", palette().border)
         } else {
-            RadialPixelState::Shimmer("░", FOREST)
+            RadialPixelState::Shimmer("░", palette().forest)
         }
     } else {
         RadialPixelState::ShowBg
@@ -6249,7 +6808,7 @@ fn apply_overlay_pixel_reveal(
                 RadialPixelState::Shimmer(glyph, color) => {
                     cell.set_symbol(glyph);
                     cell.set_fg(color);
-                    cell.set_bg(CANVAS);
+                    cell.set_bg(palette().canvas);
                 }
                 RadialPixelState::ShowBg => *cell = prev.clone(),
             }
@@ -6276,7 +6835,7 @@ fn apply_overlay_pixel_dissolve(
             RadialPixelState::Shimmer(glyph, color) => {
                 cell.set_symbol(glyph);
                 cell.set_fg(color);
-                cell.set_bg(CANVAS);
+                cell.set_bg(palette().canvas);
             }
             RadialPixelState::ShowBg => {}
         }
@@ -6307,8 +6866,8 @@ fn apply_pixel_reveal(buf: &mut ratatui::buffer::Buffer, area: Rect, progress: f
             };
             if sweep < threshold - 0.22 {
                 cell.set_symbol(" ");
-                cell.set_fg(CANVAS);
-                cell.set_bg(CANVAS);
+                cell.set_fg(palette().canvas);
+                cell.set_bg(palette().canvas);
             } else {
                 let edge = (sweep - (threshold - 0.22)) / 0.22;
                 let (glyph, color) = if edge > 0.68 {
@@ -6317,15 +6876,15 @@ fn apply_pixel_reveal(buf: &mut ratatui::buffer::Buffer, area: Rect, progress: f
                     } else {
                         "▓"
                     };
-                    (sym, BUTTER)
+                    (sym, palette().butter)
                 } else if edge > 0.32 {
-                    ("▒", MINT)
+                    ("▒", palette().mint)
                 } else {
-                    ("░", FOREST)
+                    ("░", palette().forest)
                 };
                 cell.set_symbol(glyph);
                 cell.set_fg(color);
-                cell.set_bg(CANVAS);
+                cell.set_bg(palette().canvas);
             }
         }
     }
@@ -6346,61 +6905,61 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(
             lbl,
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         )
     } else if app.status.failed_user_units.is_empty() {
         Span::styled(
             " ● HEALTHY ",
             Style::default()
-                .fg(MINT)
-                .bg(FOREST)
+                .fg(palette().mint)
+                .bg(palette().forest)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
             format!(" ▲ {} FAILED ", app.status.failed_user_units.len()),
             Style::default()
-                .fg(AMBER)
-                .bg(FOREST)
+                .fg(palette().amber)
+                .bg(palette().forest)
                 .add_modifier(Modifier::BOLD),
         )
     };
 
     let pulse_glyph = DIAMOND_PULSE[app.ui_phase % DIAMOND_PULSE.len()];
     let pulse_color = if app.disp_cpu >= 85.0 {
-        CORAL
+        palette().coral
     } else if app.disp_cpu >= 65.0 {
-        AMBER
+        palette().amber
     } else {
-        MINT
+        palette().mint
     };
     let left = Line::from(vec![
         Span::styled(
             " ◆ CREMLYN ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" {pulse_glyph}"),
             Style::default()
                 .fg(pulse_color)
-                .bg(FOREST)
+                .bg(palette().forest)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" {} ", app.status.hostname),
             Style::default()
-                .fg(BUTTER)
-                .bg(FOREST)
+                .fg(palette().butter)
+                .bg(palette().forest)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("· {os_clean} · {} ", app.status.kernel_version),
-            Style::default().fg(SAGE).bg(FOREST),
+            Style::default().fg(palette().sage).bg(palette().forest),
         ),
     ]);
 
@@ -6408,15 +6967,15 @@ fn draw_top_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         health,
         Span::styled(
             format!(" · Up {} ", format_uptime(app.status.uptime_secs)),
-            Style::default().fg(BUTTER).bg(FOREST),
+            Style::default().fg(palette().butter).bg(palette().forest),
         ),
         Span::styled(
             format!("· {}ms ", SPEED_PRESETS_MS[app.speed_idx]),
-            Style::default().fg(SAGE).bg(FOREST),
+            Style::default().fg(palette().sage).bg(palette().forest),
         ),
     ]);
 
-    let bg = Block::default().style(Style::default().bg(FOREST));
+    let bg = Block::default().style(Style::default().bg(palette().forest));
     frame.render_widget(bg, area);
 
     let cols = Layout::default()
@@ -6442,7 +7001,9 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title_left = Line::from(vec![
         Span::styled(
             " ▸ CPU WAVEFORM ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{cpu:>4.1}%"),
@@ -6460,15 +7021,15 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app.status.load_average.five,
             app.status.load_average.fifteen,
         ),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let radar_color = match app.bottleneck.kind {
-        BottleneckKind::Healthy => MINT,
-        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => AMBER,
+        BottleneckKind::Healthy => palette().mint,
+        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => palette().amber,
         BottleneckKind::DiskIoStall
         | BottleneckKind::MemoryThrash
-        | BottleneckKind::DStateFreeze => CORAL,
+        | BottleneckKind::DStateFreeze => palette().coral,
     };
     let max_radar = usize::from(area.width).saturating_sub(18).max(16);
     let radar_msg = match &app.bottleneck.culprit {
@@ -6485,28 +7046,30 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(
             format!("{} ", truncate(&radar_msg, max_radar)),
             Style::default().fg(if app.bottleneck.kind == BottleneckKind::Healthy {
-                SAGE
+                palette().sage
             } else {
-                BUTTER
+                palette().butter
             }),
         ),
     ];
     if app.peak_flight.is_some() {
         bottom_spans.push(Span::styled(
             " · [F] hitch ",
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().amber)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
     let cpu_accent = if matches!(app.bottleneck.kind, BottleneckKind::DStateFreeze) || cpu >= 92.0 {
-        Some(CORAL)
+        Some(palette().coral)
     } else if matches!(
         app.bottleneck.kind,
         BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle
     ) || cpu >= 82.0
         || app.status.cpu_temp_celsius.is_some_and(|t| t >= 85.0)
     {
-        Some(AMBER)
+        Some(palette().amber)
     } else {
         None
     };
@@ -6522,7 +7085,7 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
     // Mirrored oscilloscope-style Braille waveform in Butter & Mint (inspired by btop's signature look).
     let canvas = Canvas::default()
         .block(block)
-        .background_color(CANVAS)
+        .background_color(palette().canvas)
         .marker(Marker::Braille)
         .x_bounds([0.0, max_x])
         .y_bounds([-100.0, 100.0])
@@ -6533,7 +7096,7 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 y1: 0.0,
                 x2: max_x,
                 y2: 0.0,
-                color: FOREST,
+                color: palette().forest,
             });
 
             let mut calm_pts = Vec::new();
@@ -6563,19 +7126,19 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
             if !calm_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &calm_pts,
-                    color: BUTTER,
+                    color: palette().butter,
                 });
             }
             if !warm_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &warm_pts,
-                    color: AMBER,
+                    color: palette().amber,
                 });
             }
             if !hot_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &hot_pts,
-                    color: CORAL,
+                    color: palette().coral,
                 });
             }
         });
@@ -6586,21 +7149,25 @@ fn draw_cpu_waveform(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title_left = Line::from(vec![Span::styled(
         format!(" ▸ CORES ({}) & POWER ", app.status.cpu_count),
-        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().butter)
+            .add_modifier(Modifier::BOLD),
     )]);
 
     let mut right_spans = Vec::new();
     if let Some(mhz) = app.status.cpu_power.cur_freq_mhz {
         right_spans.push(Span::styled(
             format!(" {:.2} GHz", f64::from(mhz) / 1000.0),
-            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().mint)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if let Some(ref gov) = app.status.cpu_power.governor {
         let prefix = if right_spans.is_empty() { " " } else { " · " };
         right_spans.push(Span::styled(
             format!("{prefix}{gov}"),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
     }
     if !right_spans.is_empty() {
@@ -6613,7 +7180,7 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .per_core_usage
             .iter()
             .any(|&v| f64::from(v) >= 90.0);
-    let core_accent = core_hot.then_some(AMBER);
+    let core_accent = core_hot.then_some(palette().amber);
 
     let mut block = reactive_card_block(title_left, core_accent, app.ui_phase);
     if !right_spans.is_empty() {
@@ -6683,7 +7250,7 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let (left_val, left_peak) = smoothed_core(row_idx, cores[row_idx]);
                 spans.push(Span::styled(
                     format!("C{row_idx:<2} "),
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 ));
                 spans.extend(core_bar_spans(left_val, left_peak, bar_len));
                 spans.push(Span::styled(
@@ -6696,7 +7263,7 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     let (right_val, right_peak) = smoothed_core(right_idx, right_raw);
                     spans.push(Span::styled(
                         format!("C{right_idx:<2} "),
-                        Style::default().fg(SAGE),
+                        Style::default().fg(palette().sage),
                     ));
                     spans.extend(core_bar_spans(right_val, right_peak, bar_len));
                     spans.push(Span::styled(
@@ -6711,7 +7278,7 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let (val, peak) = smoothed_core(idx, raw);
                 let mut spans = vec![Span::styled(
                     format!("C{idx:<2} "),
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )];
                 spans.extend(core_bar_spans(val, peak, bar_len));
                 spans.push(Span::styled(
@@ -6740,7 +7307,9 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .clamp(6, 42);
         let mut bat_spans = vec![Span::styled(
             "BAT ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         )];
         bat_spans.extend(battery_bar_spans(bat.percent, bat_bar_len));
         bat_spans.push(Span::styled(
@@ -6751,7 +7320,7 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         bat_spans.push(Span::styled(
             format!("{}{}", bat.status, power),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
         lines.push(Line::from(bat_spans));
 
@@ -6774,10 +7343,10 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
             }
             if !meta.is_empty() {
                 lines.push(Line::from(vec![
-                    Span::styled("PWR ", Style::default().fg(SAGE)),
+                    Span::styled("PWR ", Style::default().fg(palette().sage)),
                     Span::styled(
                         truncate(&meta.join(" · "), inner_w.saturating_sub(4)),
-                        Style::default().fg(BUTTER),
+                        Style::default().fg(palette().butter),
                     ),
                 ]));
             }
@@ -6791,15 +7360,17 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         let mut therm_spans = vec![Span::styled(
             "THM ",
-            Style::default().fg(SAGE).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().sage)
+                .add_modifier(Modifier::BOLD),
         )];
         for (idx, sensor) in app.status.thermal_sensors.iter().enumerate() {
             if idx > 0 {
-                therm_spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
+                therm_spans.push(Span::styled(" · ", Style::default().fg(palette().border)));
             }
             therm_spans.push(Span::styled(
                 format!("{} ", sensor.label),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ));
             therm_spans.push(Span::styled(
                 format!("{:.0}°C", sensor.temp_celsius),
@@ -6826,10 +7397,10 @@ fn draw_cores_and_power(frame: &mut Frame<'_>, area: Rect, app: &App) {
         info_parts.push(format!("Load {:.2}", app.status.load_average.one));
 
         lines.push(Line::from(vec![
-            Span::styled("SYS ", Style::default().fg(SAGE)),
+            Span::styled("SYS ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&info_parts.join(" · "), inner_w.saturating_sub(4)),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]));
     }
@@ -6847,11 +7418,13 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title_left = Line::from(vec![
         Span::styled(
             " ▸ MEMORY & STORAGE ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{} ", format_bytes(mem.total_bytes)),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ),
     ]);
 
@@ -6860,9 +7433,9 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         BottleneckKind::DiskIoStall | BottleneckKind::MemoryThrash | BottleneckKind::DStateFreeze
     ) || raw_used_pct >= 92.0
     {
-        Some(CORAL)
+        Some(palette().coral)
     } else if raw_used_pct >= 84.0 {
-        Some(AMBER)
+        Some(palette().amber)
     } else {
         None
     };
@@ -6870,7 +7443,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut block = reactive_card_block(title_left, mem_accent, app.ui_phase);
     let mut psi_spans = Vec::new();
     if let Some(p) = app.status.cpu_pressure {
-        psi_spans.push(Span::styled("C ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled("C ", Style::default().fg(palette().sage)));
         psi_spans.push(Span::styled(
             format!("{:.0}%", p.some_avg10),
             Style::default()
@@ -6880,9 +7453,9 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if let Some(p) = app.status.io_pressure {
         if !psi_spans.is_empty() {
-            psi_spans.push(Span::styled("·", Style::default().fg(BORDER)));
+            psi_spans.push(Span::styled("·", Style::default().fg(palette().border)));
         }
-        psi_spans.push(Span::styled("IO ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled("IO ", Style::default().fg(palette().sage)));
         psi_spans.push(Span::styled(
             format!("{:.0}%", p.some_avg10),
             Style::default()
@@ -6892,9 +7465,9 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if let Some(p) = app.status.memory_pressure {
         if !psi_spans.is_empty() {
-            psi_spans.push(Span::styled("·", Style::default().fg(BORDER)));
+            psi_spans.push(Span::styled("·", Style::default().fg(palette().border)));
         }
-        psi_spans.push(Span::styled("M ", Style::default().fg(SAGE)));
+        psi_spans.push(Span::styled("M ", Style::default().fg(palette().sage)));
         psi_spans.push(Span::styled(
             format!("{:.0}%", p.some_avg10),
             Style::default()
@@ -6905,11 +7478,16 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.status.uninterruptible_count > 0 {
         psi_spans.push(Span::styled(
             format!(" D:{}", app.status.uninterruptible_count),
-            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if !psi_spans.is_empty() {
-        psi_spans.insert(0, Span::styled(" PSI ", Style::default().fg(SAGE)));
+        psi_spans.insert(
+            0,
+            Span::styled(" PSI ", Style::default().fg(palette().sage)),
+        );
         psi_spans.push(Span::raw(" "));
         block = block.title_top(Line::from(psi_spans).alignment(Alignment::Right));
     }
@@ -6932,7 +7510,9 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     // RAM Used
     let mut used_row = vec![Span::styled(
         format!("{:<label_w$}", "USED"),
-        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().butter)
+            .add_modifier(Modifier::BOLD),
     )];
     used_row.extend(mini_bar_spans(used_pct, bar_w));
     used_row.push(Span::styled(
@@ -6943,39 +7523,39 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
     ));
     used_row.push(Span::styled(
         format_bytes(mem.used_bytes),
-        Style::default().fg(BUTTER),
+        Style::default().fg(palette().butter),
     ));
     lines.push(Line::from(used_row));
 
     // RAM Cached
     let mut cache_row = vec![Span::styled(
         format!("{:<label_w$}", "CACHE"),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )];
-    cache_row.extend(colored_bar_spans(cache_pct, bar_w, MINT));
+    cache_row.extend(colored_bar_spans(cache_pct, bar_w, palette().mint));
     cache_row.push(Span::styled(
         format!(" {:>4.1}% ", cache_pct),
-        Style::default().fg(MINT),
+        Style::default().fg(palette().mint),
     ));
     cache_row.push(Span::styled(
         format_bytes(mem.cached_bytes),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     ));
     lines.push(Line::from(cache_row));
 
     // RAM Available
     let mut avail_row = vec![Span::styled(
         format!("{:<label_w$}", "AVAIL"),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )];
-    avail_row.extend(colored_bar_spans(avail_pct, bar_w, BUTTER));
+    avail_row.extend(colored_bar_spans(avail_pct, bar_w, palette().butter));
     avail_row.push(Span::styled(
         format!(" {:>4.1}% ", avail_pct),
-        Style::default().fg(BUTTER),
+        Style::default().fg(palette().butter),
     ));
     avail_row.push(Span::styled(
         format_bytes(mem.available_bytes),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     ));
     lines.push(Line::from(avail_row));
 
@@ -6991,7 +7571,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let swap_pct = app.disp_swap.clamp(0.0, 100.0);
         let mut s = vec![Span::styled(
             format!("{:<label_w$}", "SWAP"),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         )];
         s.extend(mini_bar_spans(swap_pct, bar_w));
         s.push(Span::styled(
@@ -7000,7 +7580,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         s.push(Span::styled(
             format_bytes(mem.swap_used_bytes),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
         lines.push(Line::from(s));
         if !app.status.disks.is_empty() && inner_h > min_for_trend + 1 {
@@ -7015,7 +7595,9 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let mount = truncate(&disk.mount_point, mount_max);
         let mut d = vec![Span::styled(
             format!("{mount:<label_w$}"),
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         )];
         d.extend(mini_bar_spans(pct, bar_w));
         d.push(Span::styled(
@@ -7024,7 +7606,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         d.push(Span::styled(
             format!("{} free", format_bytes(disk.available_bytes)),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
         lines.push(Line::from(d));
     }
@@ -7038,18 +7620,21 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         let saved = zram.orig_bytes.saturating_sub(zram.compr_bytes);
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<label_w$}", "ZRAM"), Style::default().fg(SAGE)),
+            Span::styled(
+                format!("{:<label_w$}", "ZRAM"),
+                Style::default().fg(palette().sage),
+            ),
             Span::styled(
                 format!(
                     "{} → {} ",
                     format_bytes(zram.orig_bytes),
                     format_bytes(zram.compr_bytes)
                 ),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
             Span::styled(
                 format!("({:.1}x · saved {})", zram.ratio, format_bytes(saved)),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
         ]));
     }
@@ -7061,21 +7646,27 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let mut spans = vec![
             Span::styled(
                 format!("{:<label_w$}", "DISK IO"),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
             Span::styled(
                 format!("{} ", io.device),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("R ", Style::default().fg(SAGE)),
+            Span::styled("R ", Style::default().fg(palette().sage)),
             Span::styled(
                 format_rate(io.read_bytes_per_sec),
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  W ", Style::default().fg(SAGE)),
+            Span::styled("  W ", Style::default().fg(palette().sage)),
             Span::styled(
                 format_rate(io.write_bytes_per_sec),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
         ];
         if inner_w >= 58 {
@@ -7085,7 +7676,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     format_bytes(io.total_read_bytes),
                     format_bytes(io.total_write_bytes)
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ));
         }
         lines.push(Line::from(spans));
@@ -7111,8 +7702,8 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let fill_len = inner_w.saturating_sub(header_line.chars().count());
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(header_line, Style::default().fg(SAGE)),
-                Span::styled("─".repeat(fill_len), Style::default().fg(FOREST)),
+                Span::styled(header_line, Style::default().fg(palette().sage)),
+                Span::styled("─".repeat(fill_len), Style::default().fg(palette().forest)),
             ])),
             chunks[1],
         );
@@ -7121,7 +7712,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let max_x = (HISTORY_CAP.saturating_sub(1)) as f64;
         let offset = HISTORY_CAP.saturating_sub(samples.len()) as f64;
         let ram_canvas = Canvas::default()
-            .background_color(CANVAS)
+            .background_color(palette().canvas)
             .marker(Marker::Braille)
             .x_bounds([0.0, max_x])
             .y_bounds([0.0, 100.0])
@@ -7131,7 +7722,7 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     y1: 50.0,
                     x2: max_x,
                     y2: 50.0,
-                    color: FOREST,
+                    color: palette().forest,
                 });
                 let mut calm_pts = Vec::new();
                 let mut warm_pts = Vec::new();
@@ -7153,19 +7744,19 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 if !calm_pts.is_empty() {
                     ctx.draw(&Points {
                         coords: &calm_pts,
-                        color: MINT,
+                        color: palette().mint,
                     });
                 }
                 if !warm_pts.is_empty() {
                     ctx.draw(&Points {
                         coords: &warm_pts,
-                        color: BUTTER,
+                        color: palette().butter,
                     });
                 }
                 if !hot_pts.is_empty() {
                     ctx.draw(&Points {
                         coords: &hot_pts,
-                        color: CORAL,
+                        color: palette().coral,
                     });
                 }
             });
@@ -7178,22 +7769,28 @@ fn draw_memory_and_storage(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title_left = Line::from(vec![Span::styled(
         " ▸ DEV ENVIRONMENT ",
-        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().butter)
+            .add_modifier(Modifier::BOLD),
     )]);
-    let dev_accent = (!app.status.failed_user_units.is_empty()).then_some(AMBER);
+    let dev_accent = (!app.status.failed_user_units.is_empty()).then_some(palette().amber);
     let mut block = reactive_card_block(title_left, dev_accent, app.ui_phase);
     if let Some(ref net) = app.status.net_traffic {
         block = block.title_top(
             Line::from(vec![
-                Span::styled(" ↓ ", Style::default().fg(MINT)),
+                Span::styled(" ↓ ", Style::default().fg(palette().mint)),
                 Span::styled(
                     format_rate(net.rx_bytes_per_sec),
-                    Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  ↑ ", Style::default().fg(BUTTER)),
+                Span::styled("  ↑ ", Style::default().fg(palette().butter)),
                 Span::styled(
                     format!("{} ", format_rate(net.tx_bytes_per_sec)),
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ])
             .alignment(Alignment::Right),
@@ -7215,8 +7812,11 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .map(|n| format!("{} · {}", n.interface, n.ipv4))
         .unwrap_or_else(|| String::from("offline / local"));
     let mut net_spans = vec![
-        Span::styled("NET       ", Style::default().fg(SAGE)),
-        Span::styled(truncate(&net_str, max_val), Style::default().fg(MINT)),
+        Span::styled("NET       ", Style::default().fg(palette().sage)),
+        Span::styled(
+            truncate(&net_str, max_val),
+            Style::default().fg(palette().mint),
+        ),
     ];
     if let Some(ref traffic) = app.status.net_traffic
         && inner_w >= 54
@@ -7227,7 +7827,7 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 format_bytes(traffic.total_rx_bytes),
                 format_bytes(traffic.total_tx_bytes)
             ),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
     }
     lines.push(Line::from(net_spans));
@@ -7239,17 +7839,17 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let rx_spark = sparkline_string(&app.net_history, spark_w);
         let tx_spark = sparkline_string(&app.net_tx_history, spark_w);
         lines.push(Line::from(vec![
-            Span::styled("TRAFFIC   ", Style::default().fg(SAGE)),
+            Span::styled("TRAFFIC   ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("↓{:<9}", format_rate(traffic.rx_bytes_per_sec)),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
-            Span::styled(rx_spark, Style::default().fg(MINT)),
+            Span::styled(rx_spark, Style::default().fg(palette().mint)),
             Span::styled(
                 format!(" ↑{:<9}", format_rate(traffic.tx_bytes_per_sec)),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
-            Span::styled(tx_spark, Style::default().fg(BUTTER)),
+            Span::styled(tx_spark, Style::default().fg(palette().butter)),
         ]));
     }
 
@@ -7260,8 +7860,8 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let ordered_ports = prioritized_ports(&app.status.listening_ports);
     if ordered_ports.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("PORTS     ", Style::default().fg(SAGE)),
-            Span::styled("none listening", Style::default().fg(SAGE)),
+            Span::styled("PORTS     ", Style::default().fg(palette().sage)),
+            Span::styled("none listening", Style::default().fg(palette().sage)),
         ]));
     } else {
         let total_ports = ordered_ports.len();
@@ -7280,11 +7880,11 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 } else {
                     String::from("          ")
                 },
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )];
             for (idx, p) in chunk.iter().enumerate() {
                 if idx > 0 {
-                    spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
+                    spans.push(Span::styled(" · ", Style::default().fg(palette().border)));
                 }
                 let proc_name = p
                     .process
@@ -7292,23 +7892,33 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .unwrap_or_else(|| well_known_port_label(p.port));
                 let is_dev = is_user_or_dev_port(p);
                 if is_dev {
-                    spans.push(Span::styled("●", Style::default().fg(MINT)));
+                    spans.push(Span::styled("●", Style::default().fg(palette().mint)));
                 }
                 spans.push(Span::styled(
                     format!(":{}", p.port),
                     Style::default()
-                        .fg(if is_dev { BUTTER } else { SAGE })
+                        .fg(if is_dev {
+                            palette().butter
+                        } else {
+                            palette().sage
+                        })
                         .add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled(
                     format!(" {}", truncate(proc_name, 10)),
-                    Style::default().fg(if is_dev { MINT } else { SAGE }),
+                    Style::default().fg(if is_dev {
+                        palette().mint
+                    } else {
+                        palette().sage
+                    }),
                 ));
             }
             if row_i == last_row_idx && overflow > 0 {
                 spans.push(Span::styled(
                     format!(" +{overflow} more"),
-                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().amber)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
             lines.push(Line::from(spans));
@@ -7318,8 +7928,11 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
     // Podman / Toolbox Containers
     if app.status.containers.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("PODMAN    ", Style::default().fg(SAGE)),
-            Span::styled("0 running (podman / toolbox)", Style::default().fg(SAGE)),
+            Span::styled("PODMAN    ", Style::default().fg(palette().sage)),
+            Span::styled(
+                "0 running (podman / toolbox)",
+                Style::default().fg(palette().sage),
+            ),
         ]));
     } else {
         let names: Vec<String> = app
@@ -7336,16 +7949,22 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .collect();
         let summary = format!("{} up · {}", app.status.containers.len(), names.join(", "));
         lines.push(Line::from(vec![
-            Span::styled("PODMAN    ", Style::default().fg(SAGE)),
-            Span::styled(truncate(&summary, max_val), Style::default().fg(BUTTER)),
+            Span::styled("PODMAN    ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&summary, max_val),
+                Style::default().fg(palette().butter),
+            ),
         ]));
     }
 
     // Systemd user health
     if app.status.failed_user_units.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("SYSTEMD   ", Style::default().fg(SAGE)),
-            Span::styled("✓ all user units healthy", Style::default().fg(MINT)),
+            Span::styled("SYSTEMD   ", Style::default().fg(palette().sage)),
+            Span::styled(
+                "✓ all user units healthy",
+                Style::default().fg(palette().mint),
+            ),
         ]));
     } else {
         let failed = format!(
@@ -7354,8 +7973,11 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app.status.failed_user_units.join(", ")
         );
         lines.push(Line::from(vec![
-            Span::styled("SYSTEMD   ", Style::default().fg(SAGE)),
-            Span::styled(truncate(&failed, max_val), Style::default().fg(AMBER)),
+            Span::styled("SYSTEMD   ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&failed, max_val),
+                Style::default().fg(palette().amber),
+            ),
         ]));
     }
 
@@ -7372,10 +7994,10 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .collect::<Vec<_>>()
             .join(" · ");
         lines.push(Line::from(vec![
-            Span::styled("STACK     ", Style::default().fg(SAGE)),
+            Span::styled("STACK     ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&stack_summary, max_val),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
         ]));
     }
@@ -7402,10 +8024,14 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
             )
         };
         lines.push(Line::from(vec![
-            Span::styled("PROJECTS  ", Style::default().fg(SAGE)),
+            Span::styled("PROJECTS  ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&summary, max_val),
-                Style::default().fg(if dirty > 0 { AMBER } else { MINT }),
+                Style::default().fg(if dirty > 0 {
+                    palette().amber
+                } else {
+                    palette().mint
+                }),
             ),
         ]));
     }
@@ -7413,10 +8039,10 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
     // Cremlyn SQLite history & background timer status
     if lines.len() < inner_h {
         lines.push(Line::from(vec![
-            Span::styled("HISTORY   ", Style::default().fg(SAGE)),
+            Span::styled("HISTORY   ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&app.observatory_summary, max_val),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]));
     }
@@ -7446,192 +8072,220 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let mut left_spans = vec![
         Span::styled(
             " ▸ PROCESSES ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("[{sort_label}] "), Style::default().fg(MINT)),
-        Span::styled(format!("[{mode_label}] "), Style::default().fg(SAGE)),
+        Span::styled(
+            format!("[{sort_label}] "),
+            Style::default().fg(palette().mint),
+        ),
+        Span::styled(
+            format!("[{mode_label}] "),
+            Style::default().fg(palette().sage),
+        ),
     ];
     if app.filter_active || !app.filter_query.is_empty() {
         let cursor = if app.filter_active { "█" } else { "" };
         left_spans.push(Span::styled(
             format!(" /{}{cursor} ", app.filter_query),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ));
     }
     let title_left = Line::from(left_spans);
 
     let total_ram = app.status.memory.total_bytes;
-    let (visible_len, rows, header, constraints) =
-        if app.group_processes {
-            let groups = app.grouped_processes();
-            let g_len = groups.len();
-            let rows: Vec<Row<'_>> =
-                groups
-                    .into_iter()
-                    .map(|g| {
-                        let name_lbl = if g.is_project {
-                            format!("◇ {}", truncate(&g.label, 20))
+    let (visible_len, rows, header, constraints) = if app.group_processes {
+        let groups = app.grouped_processes();
+        let g_len = groups.len();
+        let rows: Vec<Row<'_>> = groups
+            .into_iter()
+            .map(|g| {
+                let name_lbl = if g.is_project {
+                    format!("◇ {}", truncate(&g.label, 20))
+                } else {
+                    truncate(&g.label, 22)
+                };
+                let io_str = if g.io_bytes_per_sec > 0 {
+                    format_rate(g.io_bytes_per_sec)
+                } else {
+                    String::from("—")
+                };
+                let ports_str = if g.ports.is_empty() {
+                    String::from("—")
+                } else {
+                    g.ports
+                        .iter()
+                        .take(2)
+                        .map(|pt| format!(":{pt}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let mut cells = vec![
+                    Cell::from(format!("{:>4}x", g.count)).style(Style::default().fg(
+                        if g.is_project {
+                            palette().mint
                         } else {
-                            truncate(&g.label, 22)
-                        };
-                        let io_str = if g.io_bytes_per_sec > 0 {
-                            format_rate(g.io_bytes_per_sec)
-                        } else {
-                            String::from("—")
-                        };
-                        let ports_str = if g.ports.is_empty() {
-                            String::from("—")
-                        } else {
-                            g.ports
-                                .iter()
-                                .take(2)
-                                .map(|pt| format!(":{pt}"))
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        };
-                        let mut cells = vec![
-                            Cell::from(format!("{:>4}x", g.count))
-                                .style(Style::default().fg(if g.is_project { MINT } else { SAGE })),
-                            Cell::from(if g.has_d_state {
-                                format!("[D] {name_lbl}")
-                            } else {
-                                name_lbl
-                            })
-                            .style(Style::default().fg(
-                                if g.has_d_state {
-                                    CORAL
-                                } else if g.is_project {
-                                    MINT
-                                } else {
-                                    BUTTER
-                                },
-                            )),
-                        ];
-                        if wide {
-                            cells.push(Cell::from(ports_str).style(Style::default().fg(BUTTER)));
-                        }
-                        cells.push(Cell::from(format!("{:>9}", io_str)).style(
-                            Style::default().fg(if g.io_bytes_per_sec >= 1024 * 1024 {
-                                AMBER
-                            } else {
-                                SAGE
-                            }),
-                        ));
-                        cells.push(
-                            Cell::from(format!("{:>9}", format_bytes(g.memory_bytes)))
-                                .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                        );
-                        cells.push(Cell::from(format!("{:>5.1}%", g.cpu_usage_percent)).style(
-                            Style::default().fg(level_color(f64::from(g.cpu_usage_percent))),
-                        ));
-                        Row::new(cells)
+                            palette().sage
+                        },
+                    )),
+                    Cell::from(if g.has_d_state {
+                        format!("[D] {name_lbl}")
+                    } else {
+                        name_lbl
                     })
-                    .collect();
-
-            let mut hdr = vec![Cell::from("  CNT"), Cell::from("PROJECT / APP")];
-            let mut cons = vec![Constraint::Length(6), Constraint::Min(14)];
-            if wide {
-                hdr.push(Cell::from("PORTS"));
-                cons.push(Constraint::Length(10));
-            }
-            hdr.extend([
-                Cell::from("  DISK IO"),
-                Cell::from("      RAM"),
-                Cell::from("  CPU%"),
-            ]);
-            cons.extend([
-                Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(7),
-            ]);
-            (
-                g_len,
-                rows,
-                Row::new(hdr).style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD)),
-                cons,
-            )
-        } else {
-            let visible = app.visible_processes();
-            let v_len = visible.len();
-            let rows: Vec<Row<'_>> =
-                visible
-                    .into_iter()
-                    .map(|p| {
-                        let share = ratio_percent(p.memory_bytes, total_ram);
-                        let proj_tag = app.match_project_for_cwd(p.cwd.as_deref());
-                        let proc_lbl = match (p.is_d_state, proj_tag) {
-                            (true, Some(pn)) => format!("[D] {} [{pn}]", p.name),
-                            (true, None) => format!("[D] {}", p.name),
-                            (false, Some(pn)) => format!("{} [{pn}]", p.name),
-                            (false, None) => p.name.clone(),
-                        };
-                        let io_str = if p.io_bytes_per_sec > 0 {
-                            format_rate(p.io_bytes_per_sec)
+                    .style(Style::default().fg(if g.has_d_state {
+                        palette().coral
+                    } else if g.is_project {
+                        palette().mint
+                    } else {
+                        palette().butter
+                    })),
+                ];
+                if wide {
+                    cells.push(Cell::from(ports_str).style(Style::default().fg(palette().butter)));
+                }
+                cells.push(
+                    Cell::from(format!("{:>9}", io_str)).style(Style::default().fg(
+                        if g.io_bytes_per_sec >= 1024 * 1024 {
+                            palette().amber
                         } else {
-                            String::from("—")
-                        };
-                        let mut cells = vec![
-                            Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
-                            Cell::from(truncate(&proc_lbl, 24)).style(Style::default().fg(
-                                if p.is_d_state {
-                                    CORAL
-                                } else if proj_tag.is_some() {
-                                    MINT
-                                } else {
-                                    BUTTER
-                                },
-                            )),
-                        ];
-                        if wide {
-                            cells.push(
-                                Cell::from(share_bar_string(share))
-                                    .style(Style::default().fg(level_color(share * 2.5))),
-                            );
-                        }
-                        cells.push(Cell::from(format!("{:>9}", io_str)).style(
-                            Style::default().fg(if p.io_bytes_per_sec >= 1024 * 1024 {
-                                AMBER
-                            } else {
-                                SAGE
-                            }),
-                        ));
-                        cells.push(
-                            Cell::from(format!("{:>9}", format_bytes(p.memory_bytes)))
-                                .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                        );
-                        cells.push(Cell::from(format!("{:>5.1}%", p.cpu_usage_percent)).style(
-                            Style::default().fg(level_color(f64::from(p.cpu_usage_percent))),
-                        ));
-                        Row::new(cells)
-                    })
-                    .collect();
+                            palette().sage
+                        },
+                    )),
+                );
+                cells.push(
+                    Cell::from(format!("{:>9}", format_bytes(g.memory_bytes))).style(
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+                cells.push(
+                    Cell::from(format!("{:>5.1}%", g.cpu_usage_percent))
+                        .style(Style::default().fg(level_color(f64::from(g.cpu_usage_percent)))),
+                );
+                Row::new(cells)
+            })
+            .collect();
 
-            let mut hdr = vec![Cell::from("   PID"), Cell::from("PROCESS")];
-            let mut cons = vec![Constraint::Length(7), Constraint::Min(14)];
-            if wide {
-                hdr.push(Cell::from("SHARE"));
-                cons.push(Constraint::Length(9));
-            }
-            hdr.extend([
-                Cell::from("  DISK IO"),
-                Cell::from("      RAM"),
-                Cell::from("  CPU%"),
-            ]);
-            cons.extend([
-                Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(7),
-            ]);
-            (
-                v_len,
-                rows,
-                Row::new(hdr).style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD)),
-                cons,
-            )
-        };
+        let mut hdr = vec![Cell::from("  CNT"), Cell::from("PROJECT / APP")];
+        let mut cons = vec![Constraint::Length(6), Constraint::Min(14)];
+        if wide {
+            hdr.push(Cell::from("PORTS"));
+            cons.push(Constraint::Length(10));
+        }
+        hdr.extend([
+            Cell::from("  DISK IO"),
+            Cell::from("      RAM"),
+            Cell::from("  CPU%"),
+        ]);
+        cons.extend([
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(7),
+        ]);
+        (
+            g_len,
+            rows,
+            Row::new(hdr).style(
+                Style::default()
+                    .fg(palette().sage)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            cons,
+        )
+    } else {
+        let visible = app.visible_processes();
+        let v_len = visible.len();
+        let rows: Vec<Row<'_>> = visible
+            .into_iter()
+            .map(|p| {
+                let share = ratio_percent(p.memory_bytes, total_ram);
+                let proj_tag = app.match_project_for_cwd(p.cwd.as_deref());
+                let proc_lbl = match (p.is_d_state, proj_tag) {
+                    (true, Some(pn)) => format!("[D] {} [{pn}]", p.name),
+                    (true, None) => format!("[D] {}", p.name),
+                    (false, Some(pn)) => format!("{} [{pn}]", p.name),
+                    (false, None) => p.name.clone(),
+                };
+                let io_str = if p.io_bytes_per_sec > 0 {
+                    format_rate(p.io_bytes_per_sec)
+                } else {
+                    String::from("—")
+                };
+                let mut cells = vec![
+                    Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(palette().sage)),
+                    Cell::from(truncate(&proc_lbl, 24)).style(Style::default().fg(
+                        if p.is_d_state {
+                            palette().coral
+                        } else if proj_tag.is_some() {
+                            palette().mint
+                        } else {
+                            palette().butter
+                        },
+                    )),
+                ];
+                if wide {
+                    cells.push(
+                        Cell::from(share_bar_string(share))
+                            .style(Style::default().fg(level_color(share * 2.5))),
+                    );
+                }
+                cells.push(
+                    Cell::from(format!("{:>9}", io_str)).style(Style::default().fg(
+                        if p.io_bytes_per_sec >= 1024 * 1024 {
+                            palette().amber
+                        } else {
+                            palette().sage
+                        },
+                    )),
+                );
+                cells.push(
+                    Cell::from(format!("{:>9}", format_bytes(p.memory_bytes))).style(
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+                cells.push(
+                    Cell::from(format!("{:>5.1}%", p.cpu_usage_percent))
+                        .style(Style::default().fg(level_color(f64::from(p.cpu_usage_percent)))),
+                );
+                Row::new(cells)
+            })
+            .collect();
+
+        let mut hdr = vec![Cell::from("   PID"), Cell::from("PROCESS")];
+        let mut cons = vec![Constraint::Length(7), Constraint::Min(14)];
+        if wide {
+            hdr.push(Cell::from("SHARE"));
+            cons.push(Constraint::Length(9));
+        }
+        hdr.extend([
+            Cell::from("  DISK IO"),
+            Cell::from("      RAM"),
+            Cell::from("  CPU%"),
+        ]);
+        cons.extend([
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(7),
+        ]);
+        (
+            v_len,
+            rows,
+            Row::new(hdr).style(
+                Style::default()
+                    .fg(palette().sage)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            cons,
+        )
+    };
 
     let count_label = if app.group_processes {
         format!(" {selected_pos}/{visible_len} groups ({total_procs} procs) ")
@@ -7640,7 +8294,10 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     } else {
         format!(" {selected_pos}/{total_procs} ")
     };
-    let title_right = Line::from(vec![Span::styled(count_label, Style::default().fg(SAGE))]);
+    let title_right = Line::from(vec![Span::styled(
+        count_label,
+        Style::default().fg(palette().sage),
+    )]);
     let block = card_block(title_left).title_bottom(title_right.alignment(Alignment::Right));
 
     let table = Table::new(rows, constraints)
@@ -7648,8 +8305,8 @@ fn draw_processes(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         .block(block)
         .row_highlight_style(
             Style::default()
-                .bg(FOREST)
-                .fg(BUTTER)
+                .bg(palette().forest)
+                .fg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸");
@@ -7663,12 +8320,15 @@ fn draw_right_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(
                 format!(" ◆ {label} "),
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(format!(" {label} "), Style::default().fg(SAGE).bg(FOREST))
+            Span::styled(
+                format!(" {label} "),
+                Style::default().fg(palette().sage).bg(palette().forest),
+            )
         }
     };
 
@@ -7686,18 +8346,18 @@ fn draw_right_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let tabs = Line::from(vec![
         tab_span(l1, app.right_tab == RightTab::Processes),
-        Span::styled(" ", Style::default().bg(CANVAS)),
+        Span::styled(" ", Style::default().bg(palette().canvas)),
         tab_span(l2, app.right_tab == RightTab::Gpu),
-        Span::styled(" ", Style::default().bg(CANVAS)),
+        Span::styled(" ", Style::default().bg(palette().canvas)),
         tab_span(l3, app.right_tab == RightTab::Projects),
-        Span::styled(" ", Style::default().bg(CANVAS)),
+        Span::styled(" ", Style::default().bg(palette().canvas)),
         tab_span(l4, app.right_tab == RightTab::AiChat),
-        Span::styled(" ", Style::default().bg(CANVAS)),
+        Span::styled(" ", Style::default().bg(palette().canvas)),
         tab_span(l5, app.right_tab == RightTab::History),
     ]);
 
     if area.width >= 68 {
-        let hint = Line::from(Span::styled("Tab ↹ ", Style::default().fg(SAGE)));
+        let hint = Line::from(Span::styled("Tab ↹ ", Style::default().fg(palette().sage)));
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(60), Constraint::Length(8)])
@@ -7713,7 +8373,9 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let Some(gpu) = app.gpus.get(app.gpu_idx) else {
         let block = card_block(Line::from(Span::styled(
             " ▸ GPU MONITOR ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         )));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -7722,7 +8384,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  No DRM or NVIDIA GPU telemetry exposed in /sys/class/drm.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ])
             .wrap(Wrap { trim: true }),
@@ -7762,7 +8424,9 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let wave_left = Line::from(vec![
         Span::styled(
             " ▸ GPU WAVEFORM ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{busy_val:>4.1}%"),
@@ -7770,7 +8434,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .fg(level_color(busy_val))
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{clock_str} "), Style::default().fg(MINT)),
+        Span::styled(format!("{clock_str} "), Style::default().fg(palette().mint)),
     ]);
 
     let state_label = gpu.runtime_status.as_deref().unwrap_or("ready");
@@ -7784,14 +8448,14 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
             " {} ({}) · {state_label}{switch_hint} ",
             gpu.vendor, gpu.driver
         ),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     ));
 
     let gpu_accent =
         if !gpu.throttle_reasons.is_empty() || gpu.temp_celsius.is_some_and(|t| t >= 88.0) {
-            Some(CORAL)
+            Some(palette().coral)
         } else if gpu.temp_celsius.is_some_and(|t| t >= 78.0) {
-            Some(AMBER)
+            Some(palette().amber)
         } else {
             None
         };
@@ -7804,7 +8468,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let canvas = Canvas::default()
         .block(wave_block)
-        .background_color(CANVAS)
+        .background_color(palette().canvas)
         .marker(Marker::Braille)
         .x_bounds([0.0, max_x])
         .y_bounds([0.0, 100.0])
@@ -7814,7 +8478,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 y1: 50.0,
                 x2: max_x,
                 y2: 50.0,
-                color: FOREST,
+                color: palette().forest,
             });
             let mut calm_pts = Vec::new();
             let mut warm_pts = Vec::new();
@@ -7837,19 +8501,19 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
             if !calm_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &calm_pts,
-                    color: MINT,
+                    color: palette().mint,
                 });
             }
             if !warm_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &warm_pts,
-                    color: BUTTER,
+                    color: palette().butter,
                 });
             }
             if !hot_pts.is_empty() {
                 ctx.draw(&Points {
                     coords: &hot_pts,
-                    color: CORAL,
+                    color: palette().coral,
                 });
             }
         });
@@ -7859,16 +8523,21 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let hw_title = Line::from(vec![
         Span::styled(
             " ▸ GPU TELEMETRY ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{} ", gpu.card_id), Style::default().fg(SAGE)),
+        Span::styled(
+            format!("{} ", gpu.card_id),
+            Style::default().fg(palette().sage),
+        ),
     ]);
     let mut hw_block = card_block(hw_title);
     if let Some(ref slot) = gpu.pci_slot {
         hw_block = hw_block.title_top(
             Line::from(Span::styled(
                 format!(" PCI {slot} "),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ))
             .alignment(Alignment::Right),
         );
@@ -7882,15 +8551,20 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut hw_lines = Vec::new();
 
     hw_lines.push(Line::from(vec![
-        Span::styled("MODEL     ", Style::default().fg(SAGE)),
+        Span::styled("MODEL     ", Style::default().fg(palette().sage)),
         Span::styled(
             truncate(&gpu.name, max_val),
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
     ]));
 
     // Busy bar
-    let mut busy_row = vec![Span::styled("BUSY      ", Style::default().fg(SAGE))];
+    let mut busy_row = vec![Span::styled(
+        "BUSY      ",
+        Style::default().fg(palette().sage),
+    )];
     busy_row.extend(mini_bar_spans(busy_val, bar_w));
     let busy_src = if gpu.busy_percent.is_some() {
         "RC6 / hardware"
@@ -7903,7 +8577,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .fg(level_color(busy_val))
             .add_modifier(Modifier::BOLD),
     ));
-    busy_row.push(Span::styled(busy_src, Style::default().fg(SAGE)));
+    busy_row.push(Span::styled(busy_src, Style::default().fg(palette().sage)));
     hw_lines.push(Line::from(busy_row));
 
     // Clock bar
@@ -7913,24 +8587,30 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             0.0
         };
-        let mut clk_row = vec![Span::styled("CLOCK     ", Style::default().fg(SAGE))];
-        clk_row.extend(colored_bar_spans(clk_pct, bar_w, MINT));
+        let mut clk_row = vec![Span::styled(
+            "CLOCK     ",
+            Style::default().fg(palette().sage),
+        )];
+        clk_row.extend(colored_bar_spans(clk_pct, bar_w, palette().mint));
         let req = gpu
             .req_freq_mhz
             .map(|r| format!(" (req {r})"))
             .unwrap_or_default();
         clk_row.push(Span::styled(
             format!(" {cur:>4} / {max} MHz"),
-            Style::default().fg(BUTTER),
+            Style::default().fg(palette().butter),
         ));
-        clk_row.push(Span::styled(req, Style::default().fg(SAGE)));
+        clk_row.push(Span::styled(req, Style::default().fg(palette().sage)));
         hw_lines.push(Line::from(clk_row));
     }
 
     // VRAM (discrete) or Shared Memory (integrated)
     if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes) {
         let vram_pct = ratio_percent(used, total);
-        let mut vr = vec![Span::styled("VRAM      ", Style::default().fg(SAGE))];
+        let mut vr = vec![Span::styled(
+            "VRAM      ",
+            Style::default().fg(palette().sage),
+        )];
         vr.extend(mini_bar_spans(vram_pct, bar_w));
         vr.push(Span::styled(
             format!(" {:>4.1}% ", vram_pct),
@@ -7938,35 +8618,43 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         vr.push(Span::styled(
             format!("{} / {}", format_bytes(used), format_bytes(total)),
-            Style::default().fg(BUTTER),
+            Style::default().fg(palette().butter),
         ));
         hw_lines.push(Line::from(vr));
     } else {
         hw_lines.push(Line::from(vec![
-            Span::styled("MEMORY    ", Style::default().fg(SAGE)),
-            Span::styled("Shared System RAM", Style::default().fg(BUTTER)),
+            Span::styled("MEMORY    ", Style::default().fg(palette().sage)),
+            Span::styled("Shared System RAM", Style::default().fg(palette().butter)),
             Span::styled(
                 format!(
                     " (Integrated iGPU · {} host RAM available)",
                     format_bytes(app.status.memory.available_bytes)
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]));
     }
 
     // Thermals, Power & Throttle status
-    let mut stat_spans = vec![Span::styled("STATUS    ", Style::default().fg(SAGE))];
+    let mut stat_spans = vec![Span::styled(
+        "STATUS    ",
+        Style::default().fg(palette().sage),
+    )];
     if gpu.throttle_reasons.is_empty() {
-        stat_spans.push(Span::styled("✓ no throttling", Style::default().fg(MINT)));
+        stat_spans.push(Span::styled(
+            "✓ no throttling",
+            Style::default().fg(palette().mint),
+        ));
     } else {
         stat_spans.push(Span::styled(
             format!("▲ throttled: {}", gpu.throttle_reasons.join(", ")),
-            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if let Some(t) = gpu.temp_celsius {
-        stat_spans.push(Span::styled(" · ", Style::default().fg(BORDER)));
+        stat_spans.push(Span::styled(" · ", Style::default().fg(palette().border)));
         stat_spans.push(Span::styled(
             format!("{t:.0}°C"),
             Style::default()
@@ -7977,7 +8665,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if let Some(w) = gpu.power_watts {
         stat_spans.push(Span::styled(
             format!(" · {w:.1}W"),
-            Style::default().fg(BUTTER),
+            Style::default().fg(palette().butter),
         ));
     }
     hw_lines.push(Line::from(stat_spans));
@@ -7985,10 +8673,10 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     // Hardware Engines
     if !gpu.engines.is_empty() {
         hw_lines.push(Line::from(vec![
-            Span::styled("ENGINES   ", Style::default().fg(SAGE)),
+            Span::styled("ENGINES   ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&gpu.engines.join(" · "), max_val),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
         ]));
     }
@@ -8014,8 +8702,11 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
             disp_text.push_str(&format!(" · {disconn} disconnected"));
         }
         hw_lines.push(Line::from(vec![
-            Span::styled("DISPLAYS  ", Style::default().fg(SAGE)),
-            Span::styled(truncate(&disp_text, max_val), Style::default().fg(BUTTER)),
+            Span::styled("DISPLAYS  ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&disp_text, max_val),
+                Style::default().fg(palette().butter),
+            ),
         ]));
     }
 
@@ -8025,11 +8716,13 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let proc_title = Line::from(vec![
         Span::styled(
             " ▸ GPU CLIENTS ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("({} active) ", gpu.processes.len()),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ),
     ]);
     let proc_block = card_block(proc_title);
@@ -8042,7 +8735,7 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  No user DRM render clients currently active (apps like Brave, GNOME Shell, or games appear here).",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ])
             .wrap(Wrap { trim: true }),
@@ -8064,11 +8757,14 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     String::from("—")
                 };
                 Row::new(vec![
-                    Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
-                    Cell::from(truncate(&p.name, 26))
-                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                    Cell::from(format!("{mem:>10}")).style(Style::default().fg(MINT)),
-                    Cell::from(format!("{render:>10}")).style(Style::default().fg(SAGE)),
+                    Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(palette().sage)),
+                    Cell::from(truncate(&p.name, 26)).style(
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(format!("{mem:>10}")).style(Style::default().fg(palette().mint)),
+                    Cell::from(format!("{render:>10}")).style(Style::default().fg(palette().sage)),
                 ])
             })
             .collect();
@@ -8079,7 +8775,11 @@ fn draw_gpu(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Cell::from("   GPU MEM"),
             Cell::from("    RENDER"),
         ])
-        .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+        .style(
+            Style::default()
+                .fg(palette().sage)
+                .add_modifier(Modifier::BOLD),
+        );
 
         let table = Table::new(
             rows,
@@ -8136,15 +8836,22 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let mut left_spans = vec![
         Span::styled(
             " ▸ DEV PROJECTS ",
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" {root_label} "), Style::default().fg(SAGE)),
+        Span::styled(
+            format!(" {root_label} "),
+            Style::default().fg(palette().sage),
+        ),
     ];
     if app.project_scan_rx.is_some() {
         let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
         left_spans.push(Span::styled(
             format!(" {wave} scanning "),
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if app.filter_active || !app.filter_query.is_empty() {
@@ -8152,8 +8859,8 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         left_spans.push(Span::styled(
             format!(" /{}{cursor} ", app.filter_query),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -8165,8 +8872,11 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     };
 
     let block = card_block(Line::from(left_spans)).title_bottom(
-        Line::from(Span::styled(count_label, Style::default().fg(SAGE)))
-            .alignment(Alignment::Right),
+        Line::from(Span::styled(
+            count_label,
+            Style::default().fg(palette().sage),
+        ))
+        .alignment(Alignment::Right),
     );
 
     if display_rows.is_empty() {
@@ -8185,7 +8895,10 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::raw(""),
-                Line::from(Span::styled(format!("  {msg}"), Style::default().fg(SAGE))),
+                Line::from(Span::styled(
+                    format!("  {msg}"),
+                    Style::default().fg(palette().sage),
+                )),
             ])
             .wrap(Wrap { trim: true }),
             inner,
@@ -8197,9 +8910,12 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         .into_iter()
         .map(|entry| match entry {
             ProjectListRow::FolderHeader { label, count } => Row::new(vec![
-                Cell::from(format!("◇ {}", truncate(&label, 24)))
-                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
-                Cell::from(format!("({count})")).style(Style::default().fg(SAGE)),
+                Cell::from(format!("◇ {}", truncate(&label, 24))).style(
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(format!("({count})")).style(Style::default().fg(palette().sage)),
                 Cell::from(""),
                 Cell::from(""),
                 Cell::from(""),
@@ -8214,7 +8930,7 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 let (git_text, git_color) = match app.project_git_badges.get(&p.path) {
                     Some(ProjectGitBadge::Checking) => {
                         let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
-                        (format!("{wave} git"), BUTTER)
+                        (format!("{wave} git"), palette().butter)
                     }
                     Some(ProjectGitBadge::Status {
                         branch,
@@ -8224,34 +8940,43 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         dirty,
                     }) => {
                         if *conflicts > 0 {
-                            (format!("!{conflicts} conf"), CORAL)
+                            (format!("!{conflicts} conf"), palette().coral)
                         } else if *behind > 0 && (*ahead > 0 || *dirty > 0) {
                             let loc = if *ahead > 0 {
                                 format!("↑{ahead}")
                             } else {
                                 format!("*{dirty}")
                             };
-                            (format!("↓{behind} {loc}"), CORAL)
+                            (format!("↓{behind} {loc}"), palette().coral)
                         } else if *behind > 0 {
-                            (format!("{} ↓{behind}", truncate(branch, 10)), CORAL)
+                            (
+                                format!("{} ↓{behind}", truncate(branch, 10)),
+                                palette().coral,
+                            )
                         } else if *ahead > 0 && *dirty > 0 {
-                            (format!("↑{ahead} *{dirty}"), AMBER)
+                            (format!("↑{ahead} *{dirty}"), palette().amber)
                         } else if *ahead > 0 {
-                            (format!("{} ↑{ahead}", truncate(branch, 10)), BUTTER)
+                            (
+                                format!("{} ↑{ahead}", truncate(branch, 10)),
+                                palette().butter,
+                            )
                         } else if *dirty > 0 {
-                            (format!("{} *{dirty}", truncate(branch, 10)), AMBER)
+                            (
+                                format!("{} *{dirty}", truncate(branch, 10)),
+                                palette().amber,
+                            )
                         } else {
-                            (format!("{} ✓", truncate(branch, 12)), MINT)
+                            (format!("{} ✓", truncate(branch, 12)), palette().mint)
                         }
                     }
-                    Some(ProjectGitBadge::Error) => (String::from("▲ git err"), CORAL),
+                    Some(ProjectGitBadge::Error) => (String::from("▲ git err"), palette().coral),
                     None => match &p.git_branch {
                         Some(branch) if p.git_dirty_count > 0 => (
                             format!("{} *{}", truncate(branch, 11), p.git_dirty_count),
-                            AMBER,
+                            palette().amber,
                         ),
-                        Some(branch) => (format!("{} ✓", truncate(branch, 13)), MINT),
-                        None => (String::from("—"), SAGE),
+                        Some(branch) => (format!("{} ✓", truncate(branch, 13)), palette().mint),
+                        None => (String::from("—"), palette().sage),
                     },
                 };
                 let ports_text = if p.active_ports.is_empty() {
@@ -8273,36 +8998,39 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 let (remote_text, remote_color) = match app.project_sync_badges.get(&p.path) {
                     Some(ProjectSyncBadge::Checking) => {
                         let wave = DIAMOND_WAVE[app.anim_frame % DIAMOND_WAVE.len()];
-                        (format!("{wave} sync"), BUTTER)
+                        (format!("{wave} sync"), palette().butter)
                     }
                     Some(ProjectSyncBadge::Status { pull, push }) => match (*pull, *push) {
-                        (d, u) if d > 0 && u > 0 => (format!("↓{d} ↑{u}"), CORAL),
-                        (d, 0) if d > 0 => (format!("↓{d} srv"), CORAL),
-                        (0, u) if u > 0 => (format!("↑{u} loc"), AMBER),
-                        _ => (String::from("✓ sync"), MINT),
+                        (d, u) if d > 0 && u > 0 => (format!("↓{d} ↑{u}"), palette().coral),
+                        (d, 0) if d > 0 => (format!("↓{d} srv"), palette().coral),
+                        (0, u) if u > 0 => (format!("↑{u} loc"), palette().amber),
+                        _ => (String::from("✓ sync"), palette().mint),
                     },
-                    Some(ProjectSyncBadge::Synced) => (String::from("✓ sync"), MINT),
-                    Some(ProjectSyncBadge::Error) => (String::from("▲ err"), CORAL),
+                    Some(ProjectSyncBadge::Synced) => (String::from("✓ sync"), palette().mint),
+                    Some(ProjectSyncBadge::Error) => (String::from("▲ err"), palette().coral),
                     None => match app.project_remotes.get(&p.path) {
-                        Some(rem) => (rem.target.protocol.label().to_string(), MINT),
-                        None => (String::from("—"), SAGE),
+                        Some(rem) => (rem.target.protocol.label().to_string(), palette().mint),
+                        None => (String::from("—"), palette().sage),
                     },
                 };
 
                 Row::new(vec![
-                    Cell::from(format!("  {}", truncate(&p.name, 20)))
-                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                    Cell::from(stack_text).style(Style::default().fg(MINT)),
+                    Cell::from(format!("  {}", truncate(&p.name, 20))).style(
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(stack_text).style(Style::default().fg(palette().mint)),
                     Cell::from(git_text).style(Style::default().fg(git_color)),
                     Cell::from(remote_text).style(Style::default().fg(remote_color)),
                     Cell::from(ports_text).style(Style::default().fg(
                         if p.active_ports.is_empty() {
-                            SAGE
+                            palette().sage
                         } else {
-                            BUTTER
+                            palette().butter
                         },
                     )),
-                    Cell::from(cache_text).style(Style::default().fg(SAGE)),
+                    Cell::from(cache_text).style(Style::default().fg(palette().sage)),
                 ])
             }
         })
@@ -8316,7 +9044,11 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Cell::from("PORTS"),
         Cell::from("ARTIFACTS"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -8334,8 +9066,8 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     .block(block)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -8350,40 +9082,40 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(
             format!(" {gem} THINKING {wave} "),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )
     } else if app.chat_typing.is_some() {
         Span::styled(
             " ● TYPING · Enter skips ",
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         )
     } else if app.chat_has_key {
-        Span::styled(" ● READY · REDACTED ", Style::default().fg(MINT))
+        Span::styled(" ● READY · REDACTED ", Style::default().fg(palette().mint))
     } else {
-        Span::styled(" ▲ SET API KEY ", Style::default().fg(AMBER))
+        Span::styled(" ▲ SET API KEY ", Style::default().fg(palette().amber))
     };
 
     let title_left = Line::from(vec![
         Span::styled(
             " ◆ CREMLYN AI ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" {} · effort:{} ", app.chat_model, app.chat_effort.label()),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ),
     ]);
 
     let block = card_block(title_left)
-        .border_style(Style::default().fg(BUTTER))
+        .border_style(Style::default().fg(palette().butter))
         .title_top(Line::from(vec![status_span]).alignment(Alignment::Right));
 
     let inner = block.inner(area);
@@ -8395,10 +9127,10 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let (prompt_lines, cursor_row) = if app.chat_input.is_empty() && !app.chat_thinking {
         (
             vec![Line::from(vec![
-                Span::styled("█", Style::default().fg(BUTTER)),
+                Span::styled("█", Style::default().fg(palette().butter)),
                 Span::styled(
                     " type a question, /new, /model, /effort, /history, or /diag",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 ),
             ])],
             0usize,
@@ -8420,63 +9152,82 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.chat_messages.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled("  Welcome to ", Style::default().fg(SAGE)),
+            Span::styled("  Welcome to ", Style::default().fg(palette().sage)),
             Span::styled(
                 "Cremlyn AI Agent",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" — web, code, files & Fedora.", Style::default().fg(SAGE)),
+            Span::styled(
+                " — web, code, files & Fedora.",
+                Style::default().fg(palette().sage),
+            ),
         ]));
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled("  Auto-tools: ", Style::default().fg(SAGE)),
+            Span::styled("  Auto-tools: ", Style::default().fg(palette().sage)),
             Span::styled(
                 "web search · fetch URL · files & search · projects · diagnostics",
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("  Guarded:    ", Style::default().fg(SAGE)),
+            Span::styled("  Guarded:    ", Style::default().fg(palette().sage)),
             Span::styled(
                 "run commands · edit files · cleanup · kill PID (asks [Enter/y])",
-                Style::default().fg(AMBER),
+                Style::default().fg(palette().amber),
             ),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("  Shortcuts:  ", Style::default().fg(SAGE)),
+            Span::styled("  Shortcuts:  ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/diag",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/history",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/preview",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/model",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/effort",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/new",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(SAGE)),
+            Span::styled(" · ", Style::default().fg(palette().sage)),
             Span::styled(
                 "/help",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]));
         if !app.chat_has_key {
@@ -8484,15 +9235,21 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
             lines.push(Line::from(vec![
                 Span::styled(
                     "  ▲ No Gemini API key detected: ",
-                    Style::default().fg(AMBER),
+                    Style::default().fg(palette().amber),
                 ),
-                Span::styled("export GEMINI_API_KEY=...", Style::default().fg(BUTTER)),
+                Span::styled(
+                    "export GEMINI_API_KEY=...",
+                    Style::default().fg(palette().butter),
+                ),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("    or save your key to ", Style::default().fg(SAGE)),
+                Span::styled(
+                    "    or save your key to ",
+                    Style::default().fg(palette().sage),
+                ),
                 Span::styled(
                     default_api_key_path().display().to_string(),
-                    Style::default().fg(BUTTER),
+                    Style::default().fg(palette().butter),
                 ),
             ]));
         }
@@ -8528,7 +9285,9 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 let prefix = if idx == 0 {
                     Span::styled(
                         format!("{gem} "),
-                        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
                     )
                 } else {
                     Span::raw("  ")
@@ -8536,7 +9295,7 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 lines.push(Line::from(vec![
                     Span::raw("  "),
                     prefix,
-                    Span::styled(wrapped, Style::default().fg(AMBER)),
+                    Span::styled(wrapped, Style::default().fg(palette().amber)),
                 ]));
             }
         }
@@ -8556,11 +9315,15 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let prompt_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.chat_thinking { AMBER } else { BORDER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if app.chat_thinking {
+            palette().amber
+        } else {
+            palette().border
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(Span::styled(
             " ▸ Ask Cremlyn AI (Enter to send) ",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
 
     let prompt_scroll = cursor_row
@@ -8579,16 +9342,21 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(
             format!(" {k} "),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )
     };
-    let desc = |d: &str| Span::styled(format!(" {d}  "), Style::default().fg(BUTTER).bg(FOREST));
+    let desc = |d: &str| {
+        Span::styled(
+            format!(" {d}  "),
+            Style::default().fg(palette().butter).bg(palette().forest),
+        )
+    };
 
     if app.right_tab == RightTab::AiChat {
         let line = Line::from(vec![
-            Span::styled(" ", Style::default().bg(FOREST)),
+            Span::styled(" ", Style::default().bg(palette().forest)),
             key("/help / F1"),
             desc("commands & feature hints"),
             key("Tab"),
@@ -8597,7 +9365,7 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
             desc("back"),
         ]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            Paragraph::new(line).style(Style::default().bg(palette().forest)),
             area,
         );
         return;
@@ -8605,22 +9373,22 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     if app.filter_active {
         let line = Line::from(vec![
-            Span::styled(" ", Style::default().bg(FOREST)),
+            Span::styled(" ", Style::default().bg(palette().forest)),
             key("FILTER"),
             Span::styled(
                 format!(" {}█  ", app.filter_query),
                 Style::default()
-                    .fg(BUTTER)
-                    .bg(FOREST)
+                    .fg(palette().butter)
+                    .bg(palette().forest)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "[Enter] apply · [Esc] clear",
-                Style::default().fg(SAGE).bg(FOREST),
+                Style::default().fg(palette().sage).bg(palette().forest),
             ),
         ]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            Paragraph::new(line).style(Style::default().bg(palette().forest)),
             area,
         );
         return;
@@ -8632,43 +9400,47 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(
                 format!(" {wave} "),
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {sync_msg} "),
                 Style::default()
-                    .fg(MINT)
-                    .bg(FOREST)
+                    .fg(palette().mint)
+                    .bg(palette().forest)
                     .add_modifier(Modifier::BOLD),
             ),
         ]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            Paragraph::new(line).style(Style::default().bg(palette().forest)),
             area,
         );
         return;
     }
 
     if let Some(ref toast) = app.toast {
-        let fg = if toast.is_error { CORAL } else { MINT };
+        let fg = if toast.is_error {
+            palette().coral
+        } else {
+            palette().mint
+        };
         let line = Line::from(vec![Span::styled(
             format!(" {} ", toast.message),
             Style::default()
                 .fg(fg)
-                .bg(FOREST)
+                .bg(palette().forest)
                 .add_modifier(Modifier::BOLD),
         )]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(FOREST)),
+            Paragraph::new(line).style(Style::default().bg(palette().forest)),
             area,
         );
         return;
     }
 
     let line = Line::from(vec![
-        Span::styled(" ", Style::default().bg(FOREST)),
+        Span::styled(" ", Style::default().bg(palette().forest)),
         key("Esc"),
         desc("menu"),
         key("?"),
@@ -8680,7 +9452,7 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     ]);
 
     frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(FOREST)),
+        Paragraph::new(line).style(Style::default().bg(palette().forest)),
         area,
     );
 }
@@ -8692,20 +9464,20 @@ fn draw_inspect_overlay(frame: &mut Frame<'_>, area: Rect, detail: &ProcessDetai
     let title = Line::from(vec![Span::styled(
         format!(" ◆ INSPECT · {} (PID {}) ", detail.name, detail.pid),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
         " [Esc/Enter] close · [n/N] throttle/restore · [x] SIGTERM ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -8734,37 +9506,47 @@ fn draw_inspect_overlay(frame: &mut Frame<'_>, area: Rect, detail: &ProcessDetai
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("PID / PPID  ", Style::default().fg(SAGE)),
+            Span::styled("PID / PPID  ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("{} / {ppid}", detail.pid),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   RAM  ", Style::default().fg(SAGE)),
-            Span::styled(format_bytes(detail.memory_bytes), Style::default().fg(MINT)),
-            Span::styled("   UP  ", Style::default().fg(SAGE)),
+            Span::styled("   RAM  ", Style::default().fg(palette().sage)),
+            Span::styled(
+                format_bytes(detail.memory_bytes),
+                Style::default().fg(palette().mint),
+            ),
+            Span::styled("   UP  ", Style::default().fg(palette().sage)),
             Span::styled(
                 format_uptime(detail.run_time_secs),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
         ]),
         Line::from(vec![
-            Span::styled("PORTS       ", Style::default().fg(SAGE)),
-            Span::styled(ports_text, Style::default().fg(MINT)),
+            Span::styled("PORTS       ", Style::default().fg(palette().sage)),
+            Span::styled(ports_text, Style::default().fg(palette().mint)),
         ]),
         Line::from(vec![
-            Span::styled("WORK DIR    ", Style::default().fg(SAGE)),
-            Span::styled(cwd, Style::default().fg(BUTTER)),
+            Span::styled("WORK DIR    ", Style::default().fg(palette().sage)),
+            Span::styled(cwd, Style::default().fg(palette().butter)),
         ]),
         Line::from(vec![
-            Span::styled("EXECUTABLE  ", Style::default().fg(SAGE)),
-            Span::styled(exe, Style::default().fg(SAGE)),
+            Span::styled("EXECUTABLE  ", Style::default().fg(palette().sage)),
+            Span::styled(exe, Style::default().fg(palette().sage)),
         ]),
         Line::raw(""),
         Line::from(Span::styled(
             "COMMAND LINE",
-            Style::default().fg(SAGE).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().sage)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(&detail.cmdline, Style::default().fg(BUTTER))),
+        Line::from(Span::styled(
+            &detail.cmdline,
+            Style::default().fg(palette().butter),
+        )),
     ];
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -8777,15 +9559,15 @@ fn draw_confirm_kill_overlay(frame: &mut Frame<'_>, area: Rect, pid: u32, name: 
     let title = Line::from(vec![Span::styled(
         " ▲ CONFIRM SIGTERM ",
         Style::default()
-            .fg(CANVAS)
-            .bg(AMBER)
+            .fg(palette().canvas)
+            .bg(palette().amber)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(AMBER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().amber))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -8794,36 +9576,40 @@ fn draw_confirm_kill_overlay(frame: &mut Frame<'_>, area: Rect, pid: u32, name: 
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("Send ", Style::default().fg(SAGE)),
+            Span::styled("Send ", Style::default().fg(palette().sage)),
             Span::styled(
                 "SIGTERM",
-                Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().coral)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" to ", Style::default().fg(SAGE)),
+            Span::styled(" to ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("{name} (PID {pid})"),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("?", Style::default().fg(SAGE)),
+            Span::styled("?", Style::default().fg(palette().sage)),
         ]),
         Line::raw(""),
         Line::from(vec![
             Span::styled(
                 " Enter / y ",
                 Style::default()
-                    .fg(CANVAS)
-                    .bg(CORAL)
+                    .fg(palette().canvas)
+                    .bg(palette().coral)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Confirm    ", Style::default().fg(BUTTER)),
+            Span::styled(" Confirm    ", Style::default().fg(palette().butter)),
             Span::styled(
                 " n / Esc ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Cancel", Style::default().fg(SAGE)),
+            Span::styled(" Cancel", Style::default().fg(palette().sage)),
         ]),
     ];
 
@@ -8842,15 +9628,15 @@ fn draw_approve_tool_overlay(frame: &mut Frame<'_>, area: Rect, pending: &Pendin
     let title = Line::from(vec![Span::styled(
         format!(" ▲ AI PERMISSION REQUIRED · {} ", pending.tool_name),
         Style::default()
-            .fg(CANVAS)
-            .bg(AMBER)
+            .fg(palette().canvas)
+            .bg(palette().amber)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(AMBER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().amber))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -8858,35 +9644,40 @@ fn draw_approve_tool_overlay(frame: &mut Frame<'_>, area: Rect, pending: &Pendin
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Action: ", Style::default().fg(SAGE)),
+            Span::styled("Action: ", Style::default().fg(palette().sage)),
             Span::styled(
                 &pending.action_title,
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::raw(""),
     ];
     for line in pending.impact_preview.lines() {
-        lines.push(Line::from(Span::styled(line, Style::default().fg(BUTTER))));
+        lines.push(Line::from(Span::styled(
+            line,
+            Style::default().fg(palette().butter),
+        )));
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(vec![
         Span::styled(
             " Enter / y ",
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Allow & Run    ", Style::default().fg(BUTTER)),
+        Span::styled(" Allow & Run    ", Style::default().fg(palette().butter)),
         Span::styled(
             " n / Esc ",
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Deny", Style::default().fg(SAGE)),
+        Span::styled(" Deny", Style::default().fg(palette().sage)),
     ]));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -8899,20 +9690,20 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
     let title = Line::from(vec![Span::styled(
         format!(" ◆ PROJECT · {} ", project.name),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
         " [Esc / Enter] close ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -8930,10 +9721,10 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
                 "{branch} ({} uncommitted change(s))",
                 project.git_dirty_count
             ),
-            AMBER,
+            palette().amber,
         ),
-        Some(branch) => (format!("{branch} (clean)"), MINT),
-        None => (String::from("not a git repository"), SAGE),
+        Some(branch) => (format!("{branch} (clean)"), palette().mint),
+        None => (String::from("not a git repository"), palette().sage),
     };
     let ports = if project.active_ports.is_empty() {
         String::from("none listening")
@@ -8953,47 +9744,51 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("PATH       ", Style::default().fg(SAGE)),
+            Span::styled("PATH       ", Style::default().fg(palette().sage)),
             Span::styled(
                 project.path.display().to_string(),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
         ]),
         Line::from(vec![
-            Span::styled("STACK      ", Style::default().fg(SAGE)),
+            Span::styled("STACK      ", Style::default().fg(palette().sage)),
             Span::styled(
                 stacks,
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("GIT        ", Style::default().fg(SAGE)),
+            Span::styled("GIT        ", Style::default().fg(palette().sage)),
             Span::styled(git_text, Style::default().fg(git_color)),
         ]),
         Line::from(vec![
-            Span::styled("PORTS      ", Style::default().fg(SAGE)),
+            Span::styled("PORTS      ", Style::default().fg(palette().sage)),
             Span::styled(
                 ports,
                 Style::default().fg(if project.active_ports.is_empty() {
-                    SAGE
+                    palette().sage
                 } else {
-                    BUTTER
+                    palette().butter
                 }),
             ),
         ]),
         Line::from(vec![
-            Span::styled("ARTIFACTS  ", Style::default().fg(SAGE)),
-            Span::styled(artifacts, Style::default().fg(SAGE)),
+            Span::styled("ARTIFACTS  ", Style::default().fg(palette().sage)),
+            Span::styled(artifacts, Style::default().fg(palette().sage)),
         ]),
         Line::raw(""),
         Line::from(vec![
             Span::styled(
                 "TIP  ",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "Run `cremlyn bloat --clean` or ask Cremlyn AI to reclaim build caches.",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
     ];
@@ -9167,19 +9962,19 @@ fn draw_workspace_picker_overlay(
             let title = Line::from(vec![Span::styled(
                 format!(" ◆ PROJECT FOLDERS ({}) ", saved_roots.len()),
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             )]);
             let footer = Line::from(vec![Span::styled(
                 " [b] browse · [a] type path · [d] remove · [Esc] done ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )]);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BUTTER))
-                .style(Style::default().bg(CANVAS))
+                .border_style(Style::default().fg(palette().butter))
+                .style(Style::default().bg(palette().canvas))
                 .title(title)
                 .title_bottom(footer.alignment(Alignment::Right));
 
@@ -9195,11 +9990,11 @@ fn draw_workspace_picker_overlay(
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(vec![
-                        Span::styled("  Saved in ", Style::default().fg(SAGE)),
-                        Span::styled(cfg_hint, Style::default().fg(MINT)),
+                        Span::styled("  Saved in ", Style::default().fg(palette().sage)),
+                        Span::styled(cfg_hint, Style::default().fg(palette().mint)),
                         Span::styled(
                             " · pick containers or single repos",
-                            Style::default().fg(SAGE),
+                            Style::default().fg(palette().sage),
                         ),
                     ]),
                     Line::raw(""),
@@ -9211,10 +10006,13 @@ fn draw_workspace_picker_overlay(
                 .iter()
                 .map(|root| {
                     Row::new(vec![
-                        Cell::from(" [✓]")
-                            .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
+                        Cell::from(" [✓]").style(
+                            Style::default()
+                                .fg(palette().mint)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Cell::from(truncate(&compact_home_path(root), 64))
-                            .style(Style::default().fg(BUTTER)),
+                            .style(Style::default().fg(palette().butter)),
                     ])
                 })
                 .collect();
@@ -9222,8 +10020,8 @@ fn draw_workspace_picker_overlay(
             let table = Table::new(rows, [Constraint::Length(5), Constraint::Min(20)])
                 .row_highlight_style(
                     Style::default()
-                        .bg(FOREST)
-                        .fg(BUTTER)
+                        .bg(palette().forest)
+                        .fg(palette().butter)
                         .add_modifier(Modifier::BOLD),
                 )
                 .highlight_symbol("▸");
@@ -9238,29 +10036,32 @@ fn draw_workspace_picker_overlay(
                 Span::styled(
                     " ◆ BROWSE FOLDERS ",
                     Style::default()
-                        .fg(FOREST)
-                        .bg(BUTTER)
+                        .fg(palette().forest)
+                        .bg(palette().butter)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" {dir_label} "), Style::default().fg(MINT)),
+                Span::styled(
+                    format!(" {dir_label} "),
+                    Style::default().fg(palette().mint),
+                ),
             ]);
             let footer = Line::from(vec![Span::styled(
                 " [Space] toggle · [s] select current · [↵/→] open · [←] up · [Esc] back ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )]);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BUTTER))
-                .style(Style::default().bg(CANVAS))
+                .border_style(Style::default().fg(palette().butter))
+                .style(Style::default().bg(palette().canvas))
                 .title(title)
                 .title_bottom(footer.alignment(Alignment::Right));
 
             let mut rows = Vec::new();
             if current_dir.parent().is_some() {
                 rows.push(Row::new(vec![
-                    Cell::from("  ↑ ").style(Style::default().fg(SAGE)),
-                    Cell::from("..  (parent folder)").style(Style::default().fg(SAGE)),
+                    Cell::from("  ↑ ").style(Style::default().fg(palette().sage)),
+                    Cell::from("..  (parent folder)").style(Style::default().fg(palette().sage)),
                 ]));
             }
             for entry in entries {
@@ -9271,15 +10072,19 @@ fn draw_workspace_picker_overlay(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| entry.display().to_string());
                 let badge = if selected {
-                    Cell::from(" [✓]").style(Style::default().fg(MINT).add_modifier(Modifier::BOLD))
+                    Cell::from(" [✓]").style(
+                        Style::default()
+                            .fg(palette().mint)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
-                    Cell::from(" [ ]").style(Style::default().fg(SAGE))
+                    Cell::from(" [ ]").style(Style::default().fg(palette().sage))
                 };
                 rows.push(Row::new(vec![
                     badge,
                     Cell::from(format!("{}/", truncate(&name, 58))).style(Style::default().fg(
                         if selected {
-                            BUTTER
+                            palette().butter
                         } else {
                             Color::Rgb(210, 224, 218)
                         },
@@ -9291,8 +10096,8 @@ fn draw_workspace_picker_overlay(
                 .block(block)
                 .row_highlight_style(
                     Style::default()
-                        .bg(FOREST)
-                        .fg(BUTTER)
+                        .bg(palette().forest)
+                        .fg(palette().butter)
                         .add_modifier(Modifier::BOLD),
                 )
                 .highlight_symbol("▸");
@@ -9302,19 +10107,19 @@ fn draw_workspace_picker_overlay(
             let title = Line::from(vec![Span::styled(
                 " ◆ ADD PROJECT FOLDER ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             )]);
             let footer = Line::from(vec![Span::styled(
                 " [Enter] add & save · [Esc] cancel ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )]);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BUTTER))
-                .style(Style::default().bg(CANVAS))
+                .border_style(Style::default().fg(palette().butter))
+                .style(Style::default().bg(palette().canvas))
                 .title(title)
                 .title_bottom(footer.alignment(Alignment::Right));
 
@@ -9325,21 +10130,23 @@ fn draw_workspace_picker_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  Enter a workspace folder or standalone project path (supports ~/):",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled("  ▸ ", Style::default().fg(MINT)),
+                    Span::styled("  ▸ ", Style::default().fg(palette().mint)),
                     Span::styled(
                         input.as_str(),
-                        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("█", Style::default().fg(BUTTER)),
+                    Span::styled("█", Style::default().fg(palette().butter)),
                 ]),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  Example: ~/Work, ~/Documents/School, or ~/Downloads/my-php-app",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -9516,24 +10323,24 @@ fn draw_sync_diff_overlay(
         Span::styled(
             format!(" ↓ {pending_pull} ON SERVER · PULL FIRST "),
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         )
     } else if pending_push > 0 {
         Span::styled(
             format!(" ↑ {pending_push} UNUPLOADED "),
             Style::default()
-                .fg(CANVAS)
-                .bg(AMBER)
+                .fg(palette().canvas)
+                .bg(palette().amber)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
             " ✓ IN SYNC ",
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         )
     };
@@ -9542,8 +10349,8 @@ fn draw_sync_diff_overlay(
         Span::styled(
             format!(" ◆ SERVER SYNC · {} ", truncate(&remote.target.name, 20)),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -9554,8 +10361,8 @@ fn draw_sync_diff_overlay(
         title_spans.push(Span::styled(
             format!(" ✓ {} SELECTED ", selected.len()),
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -9587,14 +10394,18 @@ fn draw_sync_diff_overlay(
     actions.push(String::from("[Esc] close"));
     let footer = Line::from(vec![Span::styled(
         format!(" {} ", actions.join(" · ")),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if pending_pull > 0 { CORAL } else { BUTTER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if pending_pull > 0 {
+            palette().coral
+        } else {
+            palette().butter
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -9621,60 +10432,63 @@ fn draw_sync_diff_overlay(
     };
     let summary = vec![
         Line::from(vec![
-            Span::styled("  REMOTE  ", Style::default().fg(SAGE)),
-            Span::styled(truncate(&target_uri, 46), Style::default().fg(MINT)),
+            Span::styled("  REMOTE  ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&target_uri, 46),
+                Style::default().fg(palette().mint),
+            ),
             Span::styled(
                 format!(
                     "  ({} · {} srv{ignore_note})",
                     remote.target.source.label(),
                     report.remote_file_count
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::from(vec![
-            Span::styled("  DIFF    ", Style::default().fg(SAGE)),
+            Span::styled("  DIFF    ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("↓{} srv-mod", report.remote_newer_count),
                 Style::default()
                     .fg(if report.remote_newer_count > 0 {
-                        CORAL
+                        palette().coral
                     } else {
-                        SAGE
+                        palette().sage
                     })
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↓{} srv-new", report.remote_new_count),
                 Style::default().fg(if report.remote_new_count > 0 {
-                    MINT
+                    palette().mint
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↑{} loc-new", report.local_new_count),
                 Style::default().fg(if report.local_new_count > 0 {
-                    BUTTER
+                    palette().butter
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↑{} loc-mod", report.local_newer_count),
                 Style::default().fg(if report.local_newer_count > 0 {
-                    AMBER
+                    palette().amber
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("{} same", report.unchanged_count),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::raw(""),
@@ -9687,7 +10501,9 @@ fn draw_sync_diff_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  ✓ Local project and remote server are completely in sync!",
-                    Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
                 )),
             ]),
             chunks[1],
@@ -9700,10 +10516,10 @@ fn draw_sync_diff_overlay(
         .iter()
         .map(|item| {
             let (tag, color) = match item.kind {
-                SyncItemKind::RemoteNewer => (" ↓ SRV MOD", CORAL),
-                SyncItemKind::RemoteNew => (" ↓ SRV NEW", MINT),
-                SyncItemKind::LocalNew => (" ↑ LOC NEW", BUTTER),
-                SyncItemKind::LocalNewer => (" ↑ LOC MOD", AMBER),
+                SyncItemKind::RemoteNewer => (" ↓ SRV MOD", palette().coral),
+                SyncItemKind::RemoteNew => (" ↓ SRV NEW", palette().mint),
+                SyncItemKind::LocalNew => (" ↑ LOC NEW", palette().butter),
+                SyncItemKind::LocalNewer => (" ↑ LOC MOD", palette().amber),
             };
             let size_str = match (item.local_size, item.remote_size) {
                 (Some(l), None) => format_bytes(l),
@@ -9722,11 +10538,11 @@ fn draw_sync_diff_overlay(
                 (None, None) => String::from("—"),
             };
             let (chk_text, chk_color) = if selected.contains(&item.relative_path) {
-                ("[✓]", MINT)
+                ("[✓]", palette().mint)
             } else if selected.is_empty() {
-                (" · ", SAGE)
+                (" · ", palette().sage)
             } else {
-                ("[ ]", SAGE)
+                ("[ ]", palette().sage)
             };
             Row::new(vec![
                 Cell::from(chk_text)
@@ -9734,12 +10550,12 @@ fn draw_sync_diff_overlay(
                 Cell::from(tag).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(truncate(&item.relative_path, 48)).style(Style::default().fg(
                     if matches!(item.kind, SyncItemKind::RemoteNewer) {
-                        CORAL
+                        palette().coral
                     } else {
-                        BUTTER
+                        palette().butter
                     },
                 )),
-                Cell::from(format!("{size_str:>18}")).style(Style::default().fg(SAGE)),
+                Cell::from(format!("{size_str:>18}")).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -9750,7 +10566,11 @@ fn draw_sync_diff_overlay(
         Cell::from("FILE PATH"),
         Cell::from("       LOCAL / SRV"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -9764,8 +10584,8 @@ fn draw_sync_diff_overlay(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -9784,15 +10604,15 @@ fn draw_confirm_upload_overlay(
     let title = Line::from(vec![Span::styled(
         " ▲ CONFIRM SERVER UPLOAD ",
         Style::default()
-            .fg(CANVAS)
-            .bg(AMBER)
+            .fg(palette().canvas)
+            .bg(palette().amber)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(AMBER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().amber))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -9805,24 +10625,28 @@ fn draw_confirm_upload_overlay(
                 "▲ {} file(s) changed on server (pull with [p] first; server-newer files are skipped).",
                 report.pending_pull_count()
             ),
-            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(Span::styled(
             "Only new & locally-modified files are uploaded; remote files are never deleted.",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ))
     };
 
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("Upload ", Style::default().fg(SAGE)),
+            Span::styled("Upload ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("{count} file(s) ({})", format_bytes(report.upload_bytes)),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" to ", Style::default().fg(SAGE)),
+            Span::styled(" to ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{}://{}{}",
@@ -9830,9 +10654,11 @@ fn draw_confirm_upload_overlay(
                     remote.target.host,
                     remote.target.remote_path
                 ),
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("?", Style::default().fg(SAGE)),
+            Span::styled("?", Style::default().fg(palette().sage)),
         ]),
         warn_line,
         Line::raw(""),
@@ -9840,19 +10666,19 @@ fn draw_confirm_upload_overlay(
             Span::styled(
                 " Enter / y ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(MINT)
+                    .fg(palette().forest)
+                    .bg(palette().mint)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Upload Now    ", Style::default().fg(BUTTER)),
+            Span::styled(" Upload Now    ", Style::default().fg(palette().butter)),
             Span::styled(
                 " n / Esc ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Cancel", Style::default().fg(SAGE)),
+            Span::styled(" Cancel", Style::default().fg(palette().sage)),
         ]),
     ];
 
@@ -9876,15 +10702,15 @@ fn draw_confirm_pull_overlay(
     let title = Line::from(vec![Span::styled(
         " ◆ CONFIRM PULL FROM SERVER ",
         Style::default()
-            .fg(FOREST)
-            .bg(MINT)
+            .fg(palette().forest)
+            .bg(palette().mint)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(MINT))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().mint))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -9894,7 +10720,7 @@ fn draw_confirm_pull_overlay(
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("Pull ", Style::default().fg(SAGE)),
+            Span::styled("Pull ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{count} file(s) ({} · {} new, {} newer)",
@@ -9902,41 +10728,45 @@ fn draw_confirm_pull_overlay(
                     report.remote_new_count,
                     report.remote_newer_count
                 ),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" from ", Style::default().fg(SAGE)),
+            Span::styled(" from ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{}://{}",
                     remote.target.protocol.label(),
                     remote.target.host
                 ),
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("?", Style::default().fg(SAGE)),
+            Span::styled("?", Style::default().fg(palette().sage)),
         ]),
         Line::from(Span::styled(
             "Downloads colleague/server updates to local; local-only files are never deleted.",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         )),
         Line::raw(""),
         Line::from(vec![
             Span::styled(
                 " Enter / y ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(MINT)
+                    .fg(palette().forest)
+                    .bg(palette().mint)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Pull to Local    ", Style::default().fg(BUTTER)),
+            Span::styled(" Pull to Local    ", Style::default().fg(palette().butter)),
             Span::styled(
                 " n / Esc ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Cancel", Style::default().fg(SAGE)),
+            Span::styled(" Cancel", Style::default().fg(palette().sage)),
         ]),
     ];
 
@@ -9981,16 +10811,16 @@ fn draw_git_sync_diff_overlay(
         Span::styled(
             format!(" ! {} CONFLICT · PULL FIRST ", report.conflict_count),
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         )
     } else if report.behind_commits > 0 {
         Span::styled(
             format!(" ↓ {} BEHIND · PULL FIRST ", report.behind_commits),
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         )
     } else if local_dirty > 0 || report.ahead_commits > 0 {
@@ -10002,16 +10832,16 @@ fn draw_git_sync_diff_overlay(
         Span::styled(
             label,
             Style::default()
-                .fg(CANVAS)
-                .bg(AMBER)
+                .fg(palette().canvas)
+                .bg(palette().amber)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
             " ✓ IN SYNC ",
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         )
     };
@@ -10020,8 +10850,8 @@ fn draw_git_sync_diff_overlay(
         Span::styled(
             format!(" ◆ GIT SYNC · {} ", truncate(&report.repo_name, 20)),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -10032,8 +10862,8 @@ fn draw_git_sync_diff_overlay(
         title_spans.push(Span::styled(
             format!(" ✓ {} SELECTED ", selected.len()),
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -10065,14 +10895,18 @@ fn draw_git_sync_diff_overlay(
     actions.push(String::from("[Esc] close"));
     let footer = Line::from(vec![Span::styled(
         format!(" {} ", actions.join(" · ")),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if needs_pull { CORAL } else { BUTTER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if needs_pull {
+            palette().coral
+        } else {
+            palette().butter
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -10093,84 +10927,89 @@ fn draw_git_sync_diff_overlay(
         .unwrap_or_default();
     let mut summary = vec![
         Line::from(vec![
-            Span::styled("  BRANCH  ", Style::default().fg(SAGE)),
+            Span::styled("  BRANCH  ", Style::default().fg(palette().sage)),
             Span::styled(
                 truncate(&report.branch, 18),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" -> ", Style::default().fg(BORDER)),
-            Span::styled(truncate(upstream_label, 20), Style::default().fg(MINT)),
+            Span::styled(" -> ", Style::default().fg(palette().border)),
+            Span::styled(
+                truncate(upstream_label, 20),
+                Style::default().fg(palette().mint),
+            ),
             Span::styled(
                 format!(
                     "  (↑{} ↓{}{remote_suffix})",
                     report.ahead_commits, report.behind_commits
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::from(vec![
-            Span::styled("  DIFF    ", Style::default().fg(SAGE)),
+            Span::styled("  DIFF    ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("!{} conf", report.conflict_count),
                 Style::default()
                     .fg(if report.conflict_count > 0 {
-                        CORAL
+                        palette().coral
                     } else {
-                        SAGE
+                        palette().sage
                     })
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↓{} rem-mod", report.remote_modified_count),
                 Style::default().fg(if report.remote_modified_count > 0 {
-                    CORAL
+                    palette().coral
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↓{} rem-new", report.remote_new_count),
                 Style::default().fg(if report.remote_new_count > 0 {
-                    MINT
+                    palette().mint
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↑{} loc-new", report.local_new_count),
                 Style::default().fg(if report.local_new_count > 0 {
-                    BUTTER
+                    palette().butter
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↑{} loc-mod", report.local_modified_count),
                 Style::default().fg(if report.local_modified_count > 0 {
-                    AMBER
+                    palette().amber
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
-            Span::styled(" · ", Style::default().fg(BORDER)),
+            Span::styled(" · ", Style::default().fg(palette().border)),
             Span::styled(
                 format!("↑{} push", report.local_committed_count),
                 Style::default().fg(if report.local_committed_count > 0 {
-                    BUTTER
+                    palette().butter
                 } else {
-                    SAGE
+                    palette().sage
                 }),
             ),
         ]),
     ];
     if let Some(ref warn) = report.fetch_warning {
         summary.push(Line::from(vec![
-            Span::styled("  WARN    ", Style::default().fg(AMBER)),
-            Span::styled(truncate(warn, 72), Style::default().fg(AMBER)),
+            Span::styled("  WARN    ", Style::default().fg(palette().amber)),
+            Span::styled(truncate(warn, 72), Style::default().fg(palette().amber)),
         ]));
     }
     summary.push(Line::raw(""));
@@ -10182,7 +11021,9 @@ fn draw_git_sync_diff_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  ✓ Working tree is clean and in sync with upstream!",
-                    Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
                 )),
             ]),
             chunks[1],
@@ -10195,14 +11036,14 @@ fn draw_git_sync_diff_overlay(
         .iter()
         .map(|item| {
             let (tag, color) = match item.kind {
-                GitSyncItemKind::Conflict => (" ! CONFLICT", CORAL),
-                GitSyncItemKind::RemoteModified => (" ↓ REM MOD ", CORAL),
-                GitSyncItemKind::RemoteNew => (" ↓ REM NEW ", MINT),
-                GitSyncItemKind::RemoteDeleted => (" ↓ REM DEL ", CORAL),
-                GitSyncItemKind::LocalNew => (" ↑ LOC NEW ", BUTTER),
-                GitSyncItemKind::LocalModified => (" ↑ LOC MOD ", AMBER),
-                GitSyncItemKind::LocalDeleted => (" ↑ LOC DEL ", AMBER),
-                GitSyncItemKind::LocalCommitted => (" ↑ PUSH RDY", BUTTER),
+                GitSyncItemKind::Conflict => (" ! CONFLICT", palette().coral),
+                GitSyncItemKind::RemoteModified => (" ↓ REM MOD ", palette().coral),
+                GitSyncItemKind::RemoteNew => (" ↓ REM NEW ", palette().mint),
+                GitSyncItemKind::RemoteDeleted => (" ↓ REM DEL ", palette().coral),
+                GitSyncItemKind::LocalNew => (" ↑ LOC NEW ", palette().butter),
+                GitSyncItemKind::LocalModified => (" ↑ LOC MOD ", palette().amber),
+                GitSyncItemKind::LocalDeleted => (" ↑ LOC DEL ", palette().amber),
+                GitSyncItemKind::LocalCommitted => (" ↑ PUSH RDY", palette().butter),
             };
             let path_color = if matches!(
                 item.kind,
@@ -10210,16 +11051,16 @@ fn draw_git_sync_diff_overlay(
                     | GitSyncItemKind::RemoteModified
                     | GitSyncItemKind::RemoteDeleted
             ) {
-                CORAL
+                palette().coral
             } else {
-                BUTTER
+                palette().butter
             };
             let (chk_text, chk_color) = if selected.contains(&item.relative_path) {
-                ("[✓]", MINT)
+                ("[✓]", palette().mint)
             } else if selected.is_empty() {
-                (" · ", SAGE)
+                (" · ", palette().sage)
             } else {
-                ("[ ]", SAGE)
+                ("[ ]", palette().sage)
             };
             Row::new(vec![
                 Cell::from(chk_text)
@@ -10227,7 +11068,7 @@ fn draw_git_sync_diff_overlay(
                 Cell::from(tag).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(truncate(&item.relative_path, 44))
                     .style(Style::default().fg(path_color)),
-                Cell::from(truncate(&item.detail, 26)).style(Style::default().fg(SAGE)),
+                Cell::from(truncate(&item.detail, 26)).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -10238,7 +11079,11 @@ fn draw_git_sync_diff_overlay(
         Cell::from("FILE PATH"),
         Cell::from("STATUS"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -10252,8 +11097,8 @@ fn draw_git_sync_diff_overlay(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -10267,19 +11112,19 @@ fn draw_confirm_git_pull_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
     let title = Line::from(vec![Span::styled(
         " ◆ CONFIRM GIT PULL ",
         Style::default()
-            .fg(FOREST)
-            .bg(MINT)
+            .fg(palette().forest)
+            .bg(palette().mint)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if report.conflict_count > 0 {
-            CORAL
+            palette().coral
         } else {
-            MINT
+            palette().mint
         }))
-        .style(Style::default().bg(CANVAS))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -10292,7 +11137,9 @@ fn draw_confirm_git_pull_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
                 "▲ {} file(s) changed both locally & on upstream — Git may pause for conflict resolution.",
                 report.conflict_count
             ),
-            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
         ))
     } else if report.local_dirty_count() > 0 {
         Line::from(Span::styled(
@@ -10300,33 +11147,37 @@ fn draw_confirm_git_pull_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
                 "▲ {} uncommitted local file(s) present; Git will refuse to overwrite dirty overlapping files.",
                 report.local_dirty_count()
             ),
-            Style::default().fg(AMBER),
+            Style::default().fg(palette().amber),
         ))
     } else {
         Line::from(Span::styled(
             "Runs `git pull --no-edit` cleanly without force or destructive resets.",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ))
     };
 
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("Pull ", Style::default().fg(SAGE)),
+            Span::styled("Pull ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{} commit(s) ({} incoming file(s))",
                     report.behind_commits,
                     report.remote_change_count() + report.conflict_count
                 ),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" from ", Style::default().fg(SAGE)),
+            Span::styled(" from ", Style::default().fg(palette().sage)),
             Span::styled(
                 upstream,
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("?", Style::default().fg(SAGE)),
+            Span::styled("?", Style::default().fg(palette().sage)),
         ]),
         warn_line,
         Line::raw(""),
@@ -10334,19 +11185,19 @@ fn draw_confirm_git_pull_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
             Span::styled(
                 " Enter / y ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(MINT)
+                    .fg(palette().forest)
+                    .bg(palette().mint)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Pull Now    ", Style::default().fg(BUTTER)),
+            Span::styled(" Pull Now    ", Style::default().fg(palette().butter)),
             Span::styled(
                 " n / Esc ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Cancel", Style::default().fg(SAGE)),
+            Span::styled(" Cancel", Style::default().fg(palette().sage)),
         ]),
     ];
 
@@ -10365,19 +11216,19 @@ fn draw_confirm_git_push_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
     let title = Line::from(vec![Span::styled(
         " ▲ CONFIRM GIT PUSH ",
         Style::default()
-            .fg(CANVAS)
-            .bg(AMBER)
+            .fg(palette().canvas)
+            .bg(palette().amber)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if report.needs_pull_first() {
-            CORAL
+            palette().coral
         } else {
-            AMBER
+            palette().amber
         }))
-        .style(Style::default().bg(CANVAS))
+        .style(Style::default().bg(palette().canvas))
         .title(title);
 
     let inner = block.inner(popup);
@@ -10390,34 +11241,42 @@ fn draw_confirm_git_push_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
                 "▲ Upstream is {} commit(s) ahead ({} conflict(s)) — pull with [p] first!",
                 report.behind_commits, report.conflict_count
             ),
-            Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(Span::styled(
             "Runs standard `git push` (never `--force`).",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ))
     };
 
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("Push ", Style::default().fg(SAGE)),
+            Span::styled("Push ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("{} commit(s)", report.ahead_commits),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" from ", Style::default().fg(SAGE)),
+            Span::styled(" from ", Style::default().fg(palette().sage)),
             Span::styled(
                 &report.branch,
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" to ", Style::default().fg(SAGE)),
+            Span::styled(" to ", Style::default().fg(palette().sage)),
             Span::styled(
                 upstream,
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("?", Style::default().fg(SAGE)),
+            Span::styled("?", Style::default().fg(palette().sage)),
         ]),
         warn_line,
         Line::raw(""),
@@ -10425,19 +11284,19 @@ fn draw_confirm_git_push_overlay(frame: &mut Frame<'_>, area: Rect, report: &Git
             Span::styled(
                 " Enter / y ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(MINT)
+                    .fg(palette().forest)
+                    .bg(palette().mint)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Push Now    ", Style::default().fg(BUTTER)),
+            Span::styled(" Push Now    ", Style::default().fg(palette().butter)),
             Span::styled(
                 " n / Esc ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Cancel", Style::default().fg(SAGE)),
+            Span::styled(" Cancel", Style::default().fg(palette().sage)),
         ]),
     ];
 
@@ -10465,8 +11324,8 @@ fn draw_git_commit_input_overlay(
             truncate(&report.repo_name, 24)
         ),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let (hint, scope_label, cmd_hint) = if selected_paths.is_empty() {
@@ -10483,9 +11342,10 @@ fn draw_git_commit_input_overlay(
         )
     };
     let block = card_block(title)
-        .border_style(Style::default().fg(BUTTER))
+        .border_style(Style::default().fg(palette().butter))
         .title_bottom(
-            Line::from(Span::styled(hint, Style::default().fg(SAGE))).alignment(Alignment::Center),
+            Line::from(Span::styled(hint, Style::default().fg(palette().sage)))
+                .alignment(Alignment::Center),
         );
 
     let inner = block.inner(popup);
@@ -10494,25 +11354,31 @@ fn draw_git_commit_input_overlay(
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled("  Stages ", Style::default().fg(SAGE)),
+            Span::styled("  Stages ", Style::default().fg(palette().sage)),
             Span::styled(
                 scope_label,
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(cmd_hint, Style::default().fg(SAGE)),
-            Span::styled(&report.branch, Style::default().fg(MINT)),
+            Span::styled(cmd_hint, Style::default().fg(palette().sage)),
+            Span::styled(&report.branch, Style::default().fg(palette().mint)),
         ]),
         Line::raw(""),
         Line::from(vec![
             Span::styled(
                 "  Message ▸ ",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 input,
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("█", Style::default().fg(BUTTER)),
+            Span::styled("█", Style::default().fg(palette().butter)),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -10558,13 +11424,13 @@ fn draw_text_viewer_overlay(
         Span::styled(
             format!(" ◆ {kind_label} · {} ", truncate(item_title, 44)),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" {} ", truncate(subtitle, 32)),
-            Style::default().fg(MINT),
+            Style::default().fg(palette().mint),
         ),
     ]);
     let total = lines.len();
@@ -10574,13 +11440,13 @@ fn draw_text_viewer_overlay(
             (scroll as usize + 1).min(total.max(1)),
             total.max(1)
         ),
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -10592,24 +11458,28 @@ fn draw_text_viewer_overlay(
         .map(|raw| {
             let style = if highlight_diff {
                 if raw.starts_with("=== ") {
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD)
                 } else if raw.starts_with("+++ ") || raw.starts_with("--- ") {
-                    Style::default().fg(SAGE).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(palette().sage)
+                        .add_modifier(Modifier::BOLD)
                 } else if raw.starts_with("@@") {
-                    Style::default().fg(BUTTER)
+                    Style::default().fg(palette().butter)
                 } else if raw.starts_with('+') {
-                    Style::default().fg(MINT)
+                    Style::default().fg(palette().mint)
                 } else if raw.starts_with('-') {
-                    Style::default().fg(CORAL)
+                    Style::default().fg(palette().coral)
                 } else {
                     Style::default().fg(Color::Rgb(220, 232, 228))
                 }
             } else {
                 let lower = raw.to_ascii_lowercase();
                 if lower.contains("error") || lower.contains("failed") || lower.contains("fatal") {
-                    Style::default().fg(CORAL)
+                    Style::default().fg(palette().coral)
                 } else if lower.contains("warn") {
-                    Style::default().fg(AMBER)
+                    Style::default().fg(palette().amber)
                 } else {
                     Style::default().fg(Color::Rgb(220, 232, 228))
                 }
@@ -10680,12 +11550,15 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Span::styled(
                 format!(" ◆ {label} "),
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(format!(" {label} "), Style::default().fg(SAGE).bg(FOREST))
+            Span::styled(
+                format!(" {label} "),
+                Style::default().fg(palette().sage).bg(palette().forest),
+            )
         }
     };
 
@@ -10693,8 +11566,8 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Span::styled(
             " ◆ HISTORY ",
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -10707,15 +11580,15 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         title_spans.push(Span::styled(
             format!(" {} ", window.label()),
             Style::default()
-                .fg(CANVAS)
-                .bg(AMBER)
+                .fg(palette().canvas)
+                .bg(palette().amber)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if !filtered_acts.is_empty() {
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
             format!(" {} events ", filtered_acts.len()),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
     }
     if app.filter_active || !app.filter_query.is_empty() {
@@ -10724,8 +11597,8 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         title_spans.push(Span::styled(
             format!(" /{}{cursor} ", app.filter_query),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -10750,8 +11623,11 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     };
 
     let block = card_block(Line::from(title_spans)).title_bottom(
-        Line::from(Span::styled(status_note, Style::default().fg(SAGE)))
-            .alignment(Alignment::Right),
+        Line::from(Span::styled(
+            status_note,
+            Style::default().fg(palette().sage),
+        ))
+        .alignment(Alignment::Right),
     );
 
     let inner = block.inner(area);
@@ -10786,8 +11662,8 @@ fn dim_buffer(buf: &mut ratatui::buffer::Buffer, area: Rect, amount: f64) {
             let Some(cell) = buf.cell_mut((x, y)) else {
                 continue;
             };
-            cell.set_fg(lerp_color(cell.fg, CANVAS, amount));
-            cell.set_bg(lerp_color(cell.bg, CANVAS, amount));
+            cell.set_fg(lerp_color(cell.fg, palette().canvas, amount));
+            cell.set_bg(lerp_color(cell.bg, palette().canvas, amount));
         }
     }
 }
@@ -10842,7 +11718,9 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "◈  C R E M L Y N  ◈",
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             )))
             .alignment(Alignment::Center),
             header_area,
@@ -10859,10 +11737,10 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
                 break;
             }
             let row_fg = match row_idx {
-                0 | 1 => BUTTER,
-                2 => lerp_color(BUTTER, AMBER, 0.25),
-                3 => lerp_color(BUTTER, MINT, 0.22),
-                _ => lerp_color(BUTTER, MINT, 0.42),
+                0 | 1 => palette().butter,
+                2 => lerp_color(palette().butter, palette().amber, 0.25),
+                3 => lerp_color(palette().butter, palette().mint, 0.22),
+                _ => lerp_color(palette().butter, palette().mint, 0.42),
             };
             for (col_idx, ch) in row.chars().take(usize::from(logo_w)).enumerate() {
                 if ch == ' ' {
@@ -10874,7 +11752,7 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
                 };
                 if ch == '░' {
                     cell.set_symbol("░");
-                    cell.set_fg(BORDER);
+                    cell.set_fg(palette().border);
                 } else {
                     let is_glint = col_idx.abs_diff(glint_col) <= 2;
                     let fg = if is_glint {
@@ -10895,16 +11773,16 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
     if crest_y < area.bottom() {
         let pulse = DIAMOND_PULSE[app.ui_phase % DIAMOND_PULSE.len()];
         let crest = Line::from(vec![
-            Span::styled("░░ ", Style::default().fg(FOREST)),
-            Span::styled(format!("{pulse} "), Style::default().fg(MINT)),
+            Span::styled("░░ ", Style::default().fg(palette().forest)),
+            Span::styled(format!("{pulse} "), Style::default().fg(palette().mint)),
             Span::styled(
                 format!(
                     "CPU {:>4.1}% · RAM {:>4.1}% · {}ms",
                     app.disp_cpu, app.disp_ram, SPEED_PRESETS_MS[app.speed_idx]
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
-            Span::styled(" ░░", Style::default().fg(FOREST)),
+            Span::styled(" ░░", Style::default().fg(palette().forest)),
         ]);
         frame.render_widget(
             Paragraph::new(crest).alignment(Alignment::Center),
@@ -10927,7 +11805,11 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
             }
             let is_active = selected % 3 == btn_idx;
             let is_quit = btn_idx == 2;
-            let accent = if is_quit { CORAL } else { BUTTER };
+            let accent = if is_quit {
+                palette().coral
+            } else {
+                palette().butter
+            };
             let px_rows = pixel_button_rows(word);
             let word_w = px_rows[0].chars().count() as u16;
             let word_x = plaque_x + plaque_w.saturating_sub(word_w) / 2;
@@ -10935,12 +11817,16 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
             if is_active {
                 let rim_y = slot_y.saturating_sub(1);
                 let fill_bg = if is_quit {
-                    Color::Rgb(42, 16, 18)
+                    lerp_color(palette().canvas, palette().coral, 0.22)
                 } else {
-                    FOREST
+                    palette().forest
                 };
                 let glint_col = (app.ui_phase * 2) % (usize::from(word_w).max(1) + 8);
-                let shadow_fg = if is_quit { CORAL } else { BORDER };
+                let shadow_fg = if is_quit {
+                    palette().coral
+                } else {
+                    palette().border
+                };
                 let buf = frame.buffer_mut();
 
                 // Top pixel-bevel rim + chamfered corners (`▄▀▀...▀▀▄`)
@@ -10964,10 +11850,10 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
                 for (r_idx, px_row) in px_rows.iter().enumerate() {
                     let py = slot_y + r_idx as u16;
                     let row_fg = match (is_quit, r_idx) {
-                        (true, 0) => CORAL,
-                        (true, _) => BUTTER,
-                        (false, 0) => BUTTER,
-                        (false, _) => MINT,
+                        (true, 0) => palette().coral,
+                        (true, _) => palette().butter,
+                        (false, 0) => palette().butter,
+                        (false, _) => palette().mint,
                     };
                     for dx in 0..plaque_w {
                         let Some(cell) = buf.cell_mut((plaque_x + dx, py)) else {
@@ -11060,14 +11946,14 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
                     let py = slot_y + r_idx as u16;
                     let fg = if is_quit {
                         if r_idx == 0 {
-                            lerp_color(CORAL, SAGE, 0.40)
+                            lerp_color(palette().coral, palette().sage, 0.40)
                         } else {
-                            lerp_color(CORAL, FOREST, 0.45)
+                            lerp_color(palette().coral, palette().forest, 0.45)
                         }
                     } else if r_idx == 0 {
-                        MINT
+                        palette().mint
                     } else {
-                        BORDER
+                        palette().border
                     };
                     for (cx, ch) in px_row.chars().enumerate() {
                         if ch == ' ' {
@@ -11092,15 +11978,19 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
             }
             let is_active = selected % 3 == btn_idx;
             let is_quit = btn_idx == 2;
-            let accent = if is_quit { CORAL } else { BUTTER };
+            let accent = if is_quit {
+                palette().coral
+            } else {
+                palette().butter
+            };
             let fill_bg = if is_active {
                 if is_quit {
-                    Color::Rgb(42, 16, 18)
+                    lerp_color(palette().canvas, palette().coral, 0.22)
                 } else {
-                    FOREST
+                    palette().forest
                 }
             } else {
-                CANVAS
+                palette().canvas
             };
             let prefix = if is_active {
                 format!("▸ {pulse}")
@@ -11114,7 +12004,11 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(if is_quit { CORAL } else { MINT })
+                    .fg(if is_quit {
+                        palette().coral
+                    } else {
+                        palette().mint
+                    })
                     .bg(fill_bg)
             };
             frame.render_widget(
@@ -11130,7 +12024,7 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "░  ↑/↓ navigate · Enter open · Esc resume  ░",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )))
             .alignment(Alignment::Center),
             Rect::new(area.x, hint_y, area.width, 1),
@@ -11138,104 +12032,638 @@ fn draw_pause_menu_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selecte
     }
 }
 
-fn draw_settings_overlay(frame: &mut Frame<'_>, area: Rect, app: &App, selected_row: usize) {
-    let w = area.width.saturating_sub(4).clamp(52, 70);
-    let h = area.height.saturating_sub(4).clamp(13, 16);
+fn draw_settings_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    tab: SettingsTab,
+    selected_row: usize,
+    theme_idx: usize,
+) {
+    dim_buffer(frame.buffer_mut(), area, 0.62);
+
+    let w = area.width.saturating_sub(4).clamp(80, 106);
+    let h = area.height.saturating_sub(4).clamp(21, 27);
     let popup = centered_fixed_rect(w, h, area);
-    frame.render_widget(Clear, popup);
 
     let title = Line::from(vec![
         Span::styled(
             " ◈ SETTINGS ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  Observatory Preferences ", Style::default().fg(SAGE)),
+        Span::styled(
+            "  Observatory Preferences ",
+            Style::default().fg(palette().sage),
+        ),
     ]);
+    let right_title = Line::from(vec![
+        Span::styled(" ● ", Style::default().fg(palette().mint)),
+        Span::styled(
+            format!("{} ", app.saved_theme.name()),
+            Style::default().fg(palette().butter),
+        ),
+    ]);
+    let footer_text = match tab {
+        SettingsTab::General => {
+            " [Tab/1-2] section · [←/→/Space] edit · [Enter] open · [Esc] back "
+        }
+        SettingsTab::Appearance => {
+            " [↑/↓] preview · [Enter] save · [r] reset · [Tab/1-2] section · [Esc] back "
+        }
+    };
     let footer = Line::from(Span::styled(
-        " [←/→/Space] adjust · [Enter] open · [Esc] menu ",
-        Style::default().fg(SAGE),
+        footer_text,
+        Style::default().fg(palette().sage),
     ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
+        .title_top(right_title.alignment(Alignment::Right))
         .title_bottom(footer.alignment(Alignment::Center));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let sort_label = match app.sort_mode {
-        SortMode::Memory => "Memory",
-        SortMode::Cpu => "CPU",
-        SortMode::Io => "Disk IO",
-    };
-    let rows: [(&str, String); 7] = [
-        (
-            "Refresh Interval",
-            format!("◀ {}ms ▶", SPEED_PRESETS_MS[app.speed_idx]),
-        ),
-        (
-            "Process Grouping",
-            if app.group_processes {
-                String::from("● Workspace/App")
-            } else {
-                String::from("○ Flat PIDs")
-            },
-        ),
-        ("Process Sort Order", format!("◀ {sort_label} ▶")),
-        (
-            "AI Reasoning Effort",
-            format!("◀ {} ▶", app.chat_effort.label()),
-        ),
-        ("AI Model", format!("{}  [Enter]", app.chat_model)),
-        (
-            "Threshold Alerts",
-            format!(
-                "notify: {}  [Enter]",
-                if app.alert_config.desktop_notify {
-                    "ON"
-                } else {
-                    "OFF"
+    // Subtle 1-cell isometric pixel drop shadow around right & bottom edges of Settings modal.
+    {
+        let buf = frame.buffer_mut();
+        for sy in (popup.top() + 1)..=popup.bottom().min(area.bottom().saturating_sub(1)) {
+            if popup.right() < area.right()
+                && let Some(cell) = buf.cell_mut((popup.right(), sy))
+            {
+                cell.set_symbol("░");
+                cell.set_fg(palette().border);
+            }
+        }
+        if popup.bottom() < area.bottom() {
+            for sx in (popup.left() + 1)..popup.right().min(area.right()) {
+                if let Some(cell) = buf.cell_mut((sx, popup.bottom())) {
+                    cell.set_symbol("░");
+                    cell.set_fg(palette().border);
                 }
-            ),
-        ),
-        (
-            "Watched Workspaces",
-            format!("{} root(s)  [Enter]", app.workspace_roots.len()),
-        ),
-    ];
-
-    let inner_w = usize::from(inner.width);
-    let mut lines = vec![Line::raw("")];
-    for (idx, (label, value)) in rows.iter().enumerate() {
-        let active = idx == selected_row;
-        let marker = if active { "▸ " } else { "  " };
-        let left = format!("{marker}{label}");
-        let gap = inner_w.saturating_sub(left.chars().count() + value.chars().count() + 2);
-        let style = if active {
-            Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(SAGE)
-        };
-        let val_style = if active {
-            style
-        } else {
-            Style::default().fg(MINT).add_modifier(Modifier::BOLD)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {left}"), style),
-            Span::styled(" ".repeat(gap.max(1)), style),
-            Span::styled(format!("{value} "), val_style),
-        ]));
+            }
+        }
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+
+    // Split inner area into Left Sidebar navigation + Right Content pane.
+    let sidebar_w = if inner.width >= 82 { 23 } else { 19 };
+    let root_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_w), Constraint::Min(38)])
+        .split(inner);
+
+    // 1. Left Navigation Sidebar
+    let sidebar_bg = lerp_color(palette().canvas, palette().forest, 0.28);
+    let sidebar_block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(palette().border))
+        .style(Style::default().bg(sidebar_bg));
+    let sb_inner = sidebar_block.inner(root_cols[0]);
+    frame.render_widget(sidebar_block, root_cols[0]);
+
+    let sb_w = usize::from(sb_inner.width);
+    let nav_item = |active: bool, num: &str, name: &str, detail: String| -> Vec<Line<'static>> {
+        let icon = if active { "▸ ◈" } else { "  ◇" };
+        let fg = if active {
+            palette().forest
+        } else {
+            palette().mint
+        };
+        let bg = if active { palette().butter } else { sidebar_bg };
+        let label = format!(" {icon} {num} {name}");
+        let pad = sb_w.saturating_sub(label.chars().count());
+        let sub = format!("     {}", truncate(&detail, sb_w.saturating_sub(5)));
+        let sub_pad = sb_w.saturating_sub(sub.chars().count());
+        vec![
+            Line::from(vec![
+                Span::styled(
+                    label,
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    sub,
+                    Style::default()
+                        .fg(if active {
+                            palette().butter
+                        } else {
+                            palette().sage
+                        })
+                        .bg(sidebar_bg),
+                ),
+                Span::styled(" ".repeat(sub_pad), Style::default().bg(sidebar_bg)),
+            ]),
+        ]
+    };
+
+    let sb_sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(9), Constraint::Length(5)])
+        .split(sb_inner);
+
+    let mut sb_lines = vec![
+        Line::from(Span::styled(
+            " SECTIONS",
+            Style::default()
+                .fg(palette().sage)
+                .bg(sidebar_bg)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::raw(""),
+    ];
+    sb_lines.extend(nav_item(
+        tab == SettingsTab::General,
+        "1",
+        "GENERAL",
+        format!(
+            "{}ms · {}",
+            SPEED_PRESETS_MS[app.speed_idx],
+            app.chat_effort.label()
+        ),
+    ));
+    sb_lines.push(Line::raw(""));
+    sb_lines.extend(nav_item(
+        tab == SettingsTab::Appearance,
+        "2",
+        "APPEARANCE",
+        app.saved_theme.name().to_string(),
+    ));
+    frame.render_widget(Paragraph::new(sb_lines), sb_sections[0]);
+
+    let status_block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(palette().border))
+        .style(Style::default().bg(sidebar_bg));
+    let st_inner = status_block.inner(sb_sections[1]);
+    frame.render_widget(status_block, sb_sections[1]);
+    let st_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                " SPEED   ",
+                Style::default().fg(palette().sage).bg(sidebar_bg),
+            ),
+            Span::styled(
+                format!("{}ms", SPEED_PRESETS_MS[app.speed_idx]),
+                Style::default()
+                    .fg(palette().butter)
+                    .bg(sidebar_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                " ALERTS  ",
+                Style::default().fg(palette().sage).bg(sidebar_bg),
+            ),
+            Span::styled(
+                if app.alert_config.desktop_notify {
+                    "desktop ON"
+                } else {
+                    "desktop OFF"
+                },
+                Style::default()
+                    .fg(if app.alert_config.desktop_notify {
+                        palette().mint
+                    } else {
+                        palette().sage
+                    })
+                    .bg(sidebar_bg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                " ROOTS   ",
+                Style::default().fg(palette().sage).bg(sidebar_bg),
+            ),
+            Span::styled(
+                format!("{} watched", app.workspace_roots.len()),
+                Style::default().fg(palette().mint).bg(sidebar_bg),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(st_lines), st_inner);
+
+    // 2. Right Content Panel
+    let content_area = Rect::new(
+        root_cols[1].x + 1,
+        root_cols[1].y,
+        root_cols[1].width.saturating_sub(1),
+        root_cols[1].height,
+    );
+
+    match tab {
+        SettingsTab::General => {
+            let body_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(9),
+                    Constraint::Length(3),
+                ])
+                .split(content_area);
+
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            " ◆ GENERAL PREFERENCES",
+                            Style::default()
+                                .fg(palette().butter)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "  ·  Live workstation & AI configuration",
+                            Style::default().fg(palette().sage),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        "─".repeat(usize::from(body_chunks[0].width)),
+                        Style::default().fg(palette().border),
+                    )),
+                ]),
+                body_chunks[0],
+            );
+
+            let sort_label = match app.sort_mode {
+                SortMode::Memory => "Memory",
+                SortMode::Cpu => "CPU",
+                SortMode::Io => "Disk IO",
+            };
+            let rows: [(&str, String, &str); 8] = [
+                (
+                    "Refresh Interval",
+                    format!("◀ {}ms ▶", SPEED_PRESETS_MS[app.speed_idx]),
+                    "Sampling cadence for live CPU, RAM, disk I/O, network, and GPU telemetry.",
+                ),
+                (
+                    "Process Grouping",
+                    if app.group_processes {
+                        String::from("● Workspace/App")
+                    } else {
+                        String::from("○ Flat PIDs")
+                    },
+                    "Group child processes by detected workspace folder or application binary.",
+                ),
+                (
+                    "Process Sort Order",
+                    format!("◀ {sort_label} ▶"),
+                    "Primary ranking column in the Processes table (Memory, CPU, or live Disk IO).",
+                ),
+                (
+                    "AI Reasoning Effort",
+                    format!("◀ {} ▶", app.chat_effort.label()),
+                    "Thinking budget for Gemini workstation diagnostics in the AI Chat tab.",
+                ),
+                (
+                    "AI Model",
+                    format!("{}  [Enter]", app.chat_model),
+                    "Choose a curated Gemini model preset or enter a custom model ID.",
+                ),
+                (
+                    "Threshold Alerts",
+                    format!(
+                        "notify: {}  [Enter]",
+                        if app.alert_config.desktop_notify {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                    "Configure CPU, RAM, swap, disk, and temperature alert thresholds and notify-send.",
+                ),
+                (
+                    "Watched Workspaces",
+                    format!("{} root(s)  [Enter]", app.workspace_roots.len()),
+                    "Manage local project roots scanned for Git/SFTP sync, bloat cleanup, and process grouping.",
+                ),
+                (
+                    "Color Appearance",
+                    format!("{}  [Enter]", app.saved_theme.name()),
+                    "Jump to the Appearance section to preview and save Cremlyn's color theme.",
+                ),
+            ];
+
+            let list_w = usize::from(body_chunks[1].width);
+            let mut lines = Vec::with_capacity(rows.len());
+            for (idx, (label, value, _)) in rows.iter().enumerate() {
+                let active = idx == selected_row;
+                let row_bg = if active {
+                    palette().forest
+                } else {
+                    palette().canvas
+                };
+                let marker = if active { " ▸ " } else { "   " };
+                let left = format!("{marker}{label}");
+                let val_badge = format!(" {value} ");
+                let gap = list_w
+                    .saturating_sub(left.chars().count() + val_badge.chars().count() + 1)
+                    .max(1);
+                let label_style = if active {
+                    Style::default()
+                        .fg(palette().butter)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette().sage).bg(row_bg)
+                };
+                let val_style = if active {
+                    Style::default()
+                        .fg(palette().forest)
+                        .bg(palette().butter)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(palette().mint)
+                        .bg(palette().canvas)
+                        .add_modifier(Modifier::BOLD)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(left, label_style),
+                    Span::styled(" ".repeat(gap), Style::default().bg(row_bg)),
+                    Span::styled(val_badge, val_style),
+                    Span::styled(" ", Style::default().bg(row_bg)),
+                ]));
+            }
+            frame.render_widget(Paragraph::new(lines), body_chunks[1]);
+
+            let hint = rows[selected_row.min(rows.len() - 1)].2;
+            let info_block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(palette().border))
+                .style(Style::default().bg(palette().canvas));
+            let info_inner = info_block.inner(body_chunks[2]);
+            frame.render_widget(info_block, body_chunks[2]);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" ◈ ", Style::default().fg(palette().butter)),
+                    Span::styled(hint, Style::default().fg(palette().sage)),
+                ]))
+                .wrap(Wrap { trim: true }),
+                info_inner,
+            );
+        }
+        SettingsTab::Appearance => {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+                .split(content_area);
+
+            // Left column: selectable theme list bounded strictly inside its inner width
+            let list_w = usize::from(cols[0].width.saturating_sub(1));
+            let active_idx = theme_idx % ThemeId::ALL.len();
+            let visible_rows = usize::from(cols[0].height).saturating_sub(2).max(1);
+            let scroll_start = active_idx.saturating_sub(visible_rows.saturating_sub(1));
+            let mut list_lines = vec![
+                Line::from(Span::styled(
+                    format!(" COLOR THEMES ({})", ThemeId::ALL.len()),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "─".repeat(list_w),
+                    Style::default().fg(palette().border),
+                )),
+            ];
+            for (idx, theme) in ThemeId::ALL
+                .iter()
+                .enumerate()
+                .skip(scroll_start)
+                .take(visible_rows)
+            {
+                let is_sel = idx == active_idx;
+                let is_saved = *theme == app.saved_theme;
+                let tp = theme.palette();
+                let row_bg = if is_sel {
+                    palette().forest
+                } else {
+                    palette().canvas
+                };
+                let prefix = if is_sel { " ▸ " } else { "   " };
+                let badge = if is_saved { "✓ " } else { "◇ " };
+                let swatch_w = 5usize;
+                let max_name = list_w
+                    .saturating_sub(prefix.chars().count() + badge.chars().count() + swatch_w + 2);
+                let name = truncate(theme.name(), max_name);
+                let used = prefix.chars().count()
+                    + badge.chars().count()
+                    + name.chars().count()
+                    + swatch_w
+                    + 1;
+                let gap = list_w.saturating_sub(used).max(1);
+                let name_style = if is_sel {
+                    Style::default()
+                        .fg(palette().butter)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette().sage).bg(row_bg)
+                };
+                let (s0, s1, s2, s3, s4) = if *theme == ThemeId::PrismRainbow {
+                    (
+                        Color::Rgb(255, 84, 112),
+                        Color::Rgb(255, 168, 56),
+                        Color::Rgb(255, 232, 86),
+                        Color::Rgb(86, 240, 154),
+                        Color::Rgb(78, 214, 255),
+                    )
+                } else {
+                    (tp.forest, tp.border, tp.butter, tp.mint, tp.coral)
+                };
+                list_lines.push(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(if is_sel {
+                                palette().butter
+                            } else {
+                                palette().sage
+                            })
+                            .bg(row_bg),
+                    ),
+                    Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(if is_saved {
+                                palette().mint
+                            } else {
+                                palette().border
+                            })
+                            .bg(row_bg),
+                    ),
+                    Span::styled(name, name_style),
+                    Span::styled(" ".repeat(gap), Style::default().bg(row_bg)),
+                    Span::styled("▪", Style::default().fg(s0).bg(row_bg)),
+                    Span::styled("▪", Style::default().fg(s1).bg(row_bg)),
+                    Span::styled("▪", Style::default().fg(s2).bg(row_bg)),
+                    Span::styled("▪", Style::default().fg(s3).bg(row_bg)),
+                    Span::styled("▪", Style::default().fg(s4).bg(row_bg)),
+                    Span::styled(" ", Style::default().bg(row_bg)),
+                ]));
+            }
+            frame.render_widget(
+                Paragraph::new(list_lines),
+                Rect::new(
+                    cols[0].x,
+                    cols[0].y,
+                    cols[0].width.saturating_sub(1),
+                    cols[0].height,
+                ),
+            );
+
+            // Right column: rich Live Palette Preview rendered in the highlighted theme's exact colors
+            let preview_theme = ThemeId::ALL[active_idx];
+            let p = preview_theme.palette();
+            let is_saved = preview_theme == app.saved_theme;
+            let status_badge = if is_saved {
+                Span::styled(
+                    " ✓ SAVED ",
+                    Style::default()
+                        .fg(p.canvas)
+                        .bg(p.mint)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    " ◇ PREVIEW · Enter ",
+                    Style::default()
+                        .fg(p.canvas)
+                        .bg(p.amber)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            let preview_block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(p.border))
+                .style(Style::default().bg(p.canvas))
+                .title(Line::from(vec![Span::styled(
+                    format!(" ◈ {} ", preview_theme.name().to_uppercase()),
+                    Style::default().fg(p.butter).add_modifier(Modifier::BOLD),
+                )]))
+                .title_top(
+                    Line::from(vec![status_badge, Span::raw(" ")]).alignment(Alignment::Right),
+                );
+            let pv_inner = preview_block.inner(cols[1]);
+            frame.render_widget(preview_block, cols[1]);
+
+            let swatch = |label: &str, color: Color, is_canvas: bool| -> Vec<Span<'static>> {
+                let chip = if is_canvas {
+                    Span::styled("▒▒", Style::default().fg(p.border).bg(color))
+                } else {
+                    Span::styled("██", Style::default().fg(color).bg(p.canvas))
+                };
+                vec![
+                    chip,
+                    Span::styled(
+                        format!(" {label:<7} "),
+                        Style::default().fg(p.sage).bg(p.canvas),
+                    ),
+                    Span::styled(color_hex(color), Style::default().fg(p.butter).bg(p.canvas)),
+                    Span::styled("  ", Style::default().bg(p.canvas)),
+                ]
+            };
+
+            let mut row1 = vec![Span::styled(" ", Style::default().bg(p.canvas))];
+            row1.extend(swatch("CANVAS", p.canvas, true));
+            row1.extend(swatch("SURFACE", p.forest, false));
+            let mut row2 = vec![Span::styled(" ", Style::default().bg(p.canvas))];
+            row2.extend(swatch("BORDER", p.border, false));
+            row2.extend(swatch("ACCENT", p.butter, false));
+            let mut row3 = vec![Span::styled(" ", Style::default().bg(p.canvas))];
+            row3.extend(swatch("MUTED", p.sage, false));
+            row3.extend(swatch("HEALTHY", p.mint, false));
+            let mut row4 = vec![Span::styled(" ", Style::default().bg(p.canvas))];
+            row4.extend(swatch("WARN", p.amber, false));
+            row4.extend(swatch("ALERT", p.coral, false));
+
+            let pv_lines = vec![
+                Line::from(Span::styled(
+                    format!(" {}", preview_theme.tagline()),
+                    Style::default().fg(p.sage).bg(p.canvas),
+                )),
+                Line::raw(""),
+                Line::from(row1),
+                Line::from(row2),
+                Line::from(row3),
+                Line::from(row4),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        " {}",
+                        "─".repeat(usize::from(pv_inner.width).saturating_sub(2))
+                    ),
+                    Style::default().fg(p.border).bg(p.canvas),
+                )),
+                Line::from(vec![
+                    Span::styled(" ", Style::default().bg(p.canvas)),
+                    Span::styled(
+                        " ◆ CREMLYN ",
+                        Style::default()
+                            .fg(p.forest)
+                            .bg(p.butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  ", Style::default().bg(p.canvas)),
+                    Span::styled(
+                        " ● HEALTHY ",
+                        Style::default()
+                            .fg(p.mint)
+                            .bg(p.forest)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  ", Style::default().bg(p.canvas)),
+                    Span::styled(
+                        " ▲ 84°C ",
+                        Style::default()
+                            .fg(p.amber)
+                            .bg(p.forest)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled(" CPU  ", Style::default().fg(p.sage).bg(p.canvas)),
+                    Span::styled("▰▰▰▰", Style::default().fg(p.mint).bg(p.canvas)),
+                    Span::styled("▰▰▰", Style::default().fg(p.butter).bg(p.canvas)),
+                    Span::styled("▰▰", Style::default().fg(p.amber).bg(p.canvas)),
+                    Span::styled(
+                        "◆",
+                        Style::default()
+                            .fg(p.coral)
+                            .bg(p.canvas)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("┄┄┄┄  ", Style::default().fg(p.forest).bg(p.canvas)),
+                    Span::styled(
+                        "72.4%",
+                        Style::default()
+                            .fg(p.butter)
+                            .bg(p.canvas)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" NET  ", Style::default().fg(p.sage).bg(p.canvas)),
+                    Span::styled("▁▂▃▅▆█▇▅ ", Style::default().fg(p.mint).bg(p.canvas)),
+                    Span::styled("↓1.4 MB/s  ", Style::default().fg(p.mint).bg(p.canvas)),
+                    Span::styled("▁▁▂▄▃▅ ", Style::default().fg(p.butter).bg(p.canvas)),
+                    Span::styled("↑320 KB/s", Style::default().fg(p.butter).bg(p.canvas)),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(pv_lines).wrap(Wrap { trim: false }),
+                pv_inner,
+            );
+        }
+    }
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
@@ -11248,21 +12676,21 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Span::styled(
             " ◆ COMMANDS & SHORTCUTS ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  Cremlyn Reference ", Style::default().fg(SAGE)),
+        Span::styled("  Cremlyn Reference ", Style::default().fg(palette().sage)),
     ]);
     let footer = Line::from(Span::styled(
         " [Esc / q / ? / F1] close ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -11272,16 +12700,20 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let section = |label: &str| {
         Line::from(vec![Span::styled(
             format!("  {label}"),
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().amber)
+                .add_modifier(Modifier::BOLD),
         )])
     };
     let row = |k: &str, desc: &str| {
         Line::from(vec![
             Span::styled(
                 format!("  {k:<11}"),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(desc.to_string(), Style::default().fg(SAGE)),
+            Span::styled(desc.to_string(), Style::default().fg(palette().sage)),
         ])
     };
 
@@ -11363,8 +12795,8 @@ fn draw_bloat_cleaner_overlay(
         Span::styled(
             format!(" ◆ BLOAT CLEANER · {} ", truncate(scope_label, 24)),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -11376,11 +12808,13 @@ fn draw_bloat_cleaner_overlay(
                 selected.len(),
                 format_bytes(selected_bytes)
             ),
-            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().mint)
+                .add_modifier(Modifier::BOLD),
         ));
         title_spans.push(Span::styled(
             format!("({} total)", format_bytes(rep.total_bytes)),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         ));
     }
 
@@ -11396,16 +12830,22 @@ fn draw_bloat_cleaner_overlay(
         )
     };
     let footer_style = if pending_confirm {
-        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(palette().coral)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(SAGE)
+        Style::default().fg(palette().sage)
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if pending_confirm { CORAL } else { BUTTER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if pending_confirm {
+            palette().coral
+        } else {
+            palette().butter
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(title_spans))
         .title_bottom(
             Line::from(Span::styled(footer_text, footer_style)).alignment(Alignment::Right),
@@ -11420,10 +12860,10 @@ fn draw_bloat_cleaner_overlay(
             Paragraph::new(vec![
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled(format!("  {wave} "), Style::default().fg(BUTTER)),
+                    Span::styled(format!("  {wave} "), Style::default().fg(palette().butter)),
                     Span::styled(
                         "Scanning regenerable build artifacts (node_modules, target, build, .venv)...",
-                        Style::default().fg(SAGE),
+                        Style::default().fg(palette().sage),
                     ),
                 ]),
             ]),
@@ -11441,7 +12881,7 @@ fn draw_bloat_cleaner_overlay(
                         "  ✓ No marker-verified build bloat found under {}.",
                         compact_home_path(&rep.root)
                     ),
-                    Style::default().fg(MINT),
+                    Style::default().fg(palette().mint),
                 )),
             ]),
             inner,
@@ -11455,9 +12895,13 @@ fn draw_bloat_cleaner_overlay(
         .map(|entry| {
             let checked = selected.contains(&entry.path);
             let box_cell = if checked {
-                Cell::from(" [✓]").style(Style::default().fg(MINT).add_modifier(Modifier::BOLD))
+                Cell::from(" [✓]").style(
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                Cell::from(" [ ]").style(Style::default().fg(SAGE))
+                Cell::from(" [ ]").style(Style::default().fg(palette().sage))
             };
             let rel = entry
                 .path
@@ -11468,12 +12912,14 @@ fn draw_bloat_cleaner_overlay(
                 .unwrap_or_else(|| compact_home_path(&entry.path));
             Row::new(vec![
                 box_cell,
-                Cell::from(truncate(&entry.project, 18)).style(Style::default().fg(BUTTER)),
-                Cell::from(entry.kind.label()).style(Style::default().fg(MINT)),
-                Cell::from(format!("{:>7}", entry.file_count)).style(Style::default().fg(SAGE)),
+                Cell::from(truncate(&entry.project, 18))
+                    .style(Style::default().fg(palette().butter)),
+                Cell::from(entry.kind.label()).style(Style::default().fg(palette().mint)),
+                Cell::from(format!("{:>7}", entry.file_count))
+                    .style(Style::default().fg(palette().sage)),
                 Cell::from(format!("{:>10}", format_bytes(entry.size_bytes)))
-                    .style(Style::default().fg(AMBER)),
-                Cell::from(truncate(&rel, 36)).style(Style::default().fg(SAGE)),
+                    .style(Style::default().fg(palette().amber)),
+                Cell::from(truncate(&rel, 36)).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -11486,7 +12932,11 @@ fn draw_bloat_cleaner_overlay(
         Cell::from("      SIZE"),
         Cell::from("PATH"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -11502,8 +12952,8 @@ fn draw_bloat_cleaner_overlay(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -11529,20 +12979,26 @@ fn draw_maintenance_overlay(
         " [↑↓] choose · [Space] toggle · [r/Enter] preview & run · [Esc] close "
     };
     let footer_style = if pending_confirm {
-        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(palette().coral)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(SAGE)
+        Style::default().fg(palette().sage)
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if pending_confirm { CORAL } else { BUTTER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if pending_confirm {
+            palette().coral
+        } else {
+            palette().butter
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(Span::styled(
             " ◆ WORKSTATION MAINTENANCE & REFRESH ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )))
         .title_bottom(
@@ -11555,16 +13011,24 @@ fn draw_maintenance_overlay(
     let toggle_line = |idx: usize, checked: bool, label: &str, meta: String| {
         let mark = if checked { "[✓]" } else { "[ ]" };
         let marker = if idx == selected_row { "▸ " } else { "  " };
-        let bg = if idx == selected_row { FOREST } else { CANVAS };
+        let bg = if idx == selected_row {
+            palette().forest
+        } else {
+            palette().canvas
+        };
         Line::from(vec![
             Span::styled(
                 format!("{marker}{mark} {label:<30} "),
                 Style::default()
-                    .fg(if idx == selected_row { BUTTER } else { SAGE })
+                    .fg(if idx == selected_row {
+                        palette().butter
+                    } else {
+                        palette().sage
+                    })
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(meta, Style::default().fg(MINT).bg(bg)),
+            Span::styled(meta, Style::default().fg(palette().mint).bg(bg)),
         ])
     };
 
@@ -11574,18 +13038,20 @@ fn draw_maintenance_overlay(
     );
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("  RAM Usage: ", Style::default().fg(SAGE)),
+            Span::styled("  RAM Usage: ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{} / {} ({mem_pct:.0}%)",
                     format_bytes(plan.memory_before.used_bytes),
                     format_bytes(plan.memory_before.total_bytes)
                 ),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" · cache {}", format_bytes(plan.memory_before.cached_bytes)),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::raw(""),
@@ -11618,7 +13084,9 @@ fn draw_maintenance_overlay(
         Line::raw(""),
         Line::from(Span::styled(
             "  Planned Impact Preview:",
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().amber)
+                .add_modifier(Modifier::BOLD),
         )),
     ];
     for act in &plan.actions {
@@ -11630,9 +13098,13 @@ fn draw_maintenance_overlay(
         lines.push(Line::from(vec![
             Span::styled(
                 format!("    {tag}"),
-                Style::default().fg(if act.requires_elevation { CORAL } else { MINT }),
+                Style::default().fg(if act.requires_elevation {
+                    palette().coral
+                } else {
+                    palette().mint
+                }),
             ),
-            Span::styled(act.summary.clone(), Style::default().fg(SAGE)),
+            Span::styled(act.summary.clone(), Style::default().fg(palette().sage)),
         ]));
     }
 
@@ -11669,31 +13141,33 @@ fn draw_dev_ops_overlay(
         ),
     };
     let footer_style = if pending_confirm.is_some() {
-        Style::default().fg(CORAL).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(palette().coral)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(SAGE)
+        Style::default().fg(palette().sage)
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if pending_confirm.is_some() {
-            CORAL
+            palette().coral
         } else {
-            BUTTER
+            palette().butter
         }))
-        .style(Style::default().bg(CANVAS))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(vec![
             Span::styled(
                 " ◆ DEV SERVICES · UNITS · CONTAINERS · PORTS ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {} items ", items.len()),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]))
         .title_bottom(
@@ -11709,7 +13183,7 @@ fn draw_dev_ops_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  ✓ No failed user units, running containers, or listening TCP ports detected.",
-                    Style::default().fg(MINT),
+                    Style::default().fg(palette().mint),
                 )),
             ]),
             inner,
@@ -11721,19 +13195,26 @@ fn draw_dev_ops_overlay(
         .iter()
         .map(|item| match item {
             DevOpsItem::FailedUnit(unit) => Row::new(vec![
-                Cell::from(" UNIT FAIL")
-                    .style(Style::default().fg(CORAL).add_modifier(Modifier::BOLD)),
-                Cell::from(truncate(unit, 26)).style(Style::default().fg(BUTTER)),
-                Cell::from("systemd --user").style(Style::default().fg(AMBER)),
-                Cell::from("Enter logs · R restart · x reset").style(Style::default().fg(SAGE)),
+                Cell::from(" UNIT FAIL").style(
+                    Style::default()
+                        .fg(palette().coral)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(truncate(unit, 26)).style(Style::default().fg(palette().butter)),
+                Cell::from("systemd --user").style(Style::default().fg(palette().amber)),
+                Cell::from("Enter logs · R restart · x reset")
+                    .style(Style::default().fg(palette().sage)),
             ]),
             DevOpsItem::Container(c) => Row::new(vec![
-                Cell::from(if c.is_toolbox { " TOOLBOX" } else { " PODMAN" })
-                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
-                Cell::from(truncate(&c.name, 26)).style(Style::default().fg(BUTTER)),
-                Cell::from(truncate(&c.status, 18)).style(Style::default().fg(SAGE)),
+                Cell::from(if c.is_toolbox { " TOOLBOX" } else { " PODMAN" }).style(
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(truncate(&c.name, 26)).style(Style::default().fg(palette().butter)),
+                Cell::from(truncate(&c.status, 18)).style(Style::default().fg(palette().sage)),
                 Cell::from(format!("{} · Enter logs · x stop", truncate(&c.image, 22)))
-                    .style(Style::default().fg(SAGE)),
+                    .style(Style::default().fg(palette().sage)),
             ]),
             DevOpsItem::Port(p) => {
                 let owner = p
@@ -11744,12 +13225,16 @@ fn draw_dev_ops_overlay(
                     .pid
                     .map_or_else(|| String::from("—"), |pid| format!("PID {pid}"));
                 Row::new(vec![
-                    Cell::from(format!(" PORT :{}", p.port))
-                        .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                    Cell::from(truncate(owner, 26)).style(Style::default().fg(MINT)),
+                    Cell::from(format!(" PORT :{}", p.port)).style(
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(truncate(owner, 26)).style(Style::default().fg(palette().mint)),
                     Cell::from(format!("{} ({pid_str})", truncate(&p.address, 10)))
-                        .style(Style::default().fg(SAGE)),
-                    Cell::from("Enter inspect · x kill owner").style(Style::default().fg(SAGE)),
+                        .style(Style::default().fg(palette().sage)),
+                    Cell::from("Enter inspect · x kill owner")
+                        .style(Style::default().fg(palette().sage)),
                 ])
             }
         })
@@ -11761,7 +13246,11 @@ fn draw_dev_ops_overlay(
         Cell::from("STATUS / BIND"),
         Cell::from("ACTIONS / IMAGE"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -11775,8 +13264,8 @@ fn draw_dev_ops_overlay(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -11800,25 +13289,33 @@ fn draw_alerts_config_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if active.is_empty() { BUTTER } else { CORAL }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if active.is_empty() {
+            palette().butter
+        } else {
+            palette().coral
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(vec![
             Span::styled(
                 format!(" ◆ THRESHOLD ALERTS{dirty_note} "),
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {} active ", active.len()),
-                Style::default().fg(if active.is_empty() { MINT } else { CORAL }),
+                Style::default().fg(if active.is_empty() {
+                    palette().mint
+                } else {
+                    palette().coral
+                }),
             ),
         ]))
         .title_bottom(
             Line::from(Span::styled(
                 " [↑↓] row · [←→/+/-] adjust · [s/Enter] save · [R] defaults · [Esc] close ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ))
             .alignment(Alignment::Right),
         );
@@ -11828,12 +13325,14 @@ fn draw_alerts_config_overlay(
 
     let mut lines = vec![Line::from(Span::styled(
         "  ACTIVE FINDINGS & TOP OFFENDERS",
-        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().amber)
+            .add_modifier(Modifier::BOLD),
     ))];
     if active.is_empty() {
         lines.push(Line::from(Span::styled(
             "  ✓ All monitored metrics are below configured thresholds.",
-            Style::default().fg(MINT),
+            Style::default().fg(palette().mint),
         )));
     } else {
         for f in active.iter().take(4) {
@@ -11845,9 +13344,14 @@ fn draw_alerts_config_overlay(
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  ▲ {}: ", f.label),
-                    Style::default().fg(CORAL).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().coral)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("{}{off}", f.detail), Style::default().fg(BUTTER)),
+                Span::styled(
+                    format!("{}{off}", f.detail),
+                    Style::default().fg(palette().butter),
+                ),
             ]));
         }
     }
@@ -11855,7 +13359,9 @@ fn draw_alerts_config_overlay(
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
         "  THRESHOLDS & NOTIFICATIONS",
-        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().amber)
+            .add_modifier(Modifier::BOLD),
     )));
 
     let rows = [
@@ -11876,13 +13382,21 @@ fn draw_alerts_config_overlay(
     ];
     for (idx, (label, val)) in rows.iter().enumerate() {
         let is_sel = idx == selected_row;
-        let bg = if is_sel { FOREST } else { CANVAS };
+        let bg = if is_sel {
+            palette().forest
+        } else {
+            palette().canvas
+        };
         let marker = if is_sel { "▸ " } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{marker}{label:<36} "),
                 Style::default()
-                    .fg(if is_sel { BUTTER } else { SAGE })
+                    .fg(if is_sel {
+                        palette().butter
+                    } else {
+                        palette().sage
+                    })
                     .bg(bg)
                     .add_modifier(if is_sel {
                         Modifier::BOLD
@@ -11893,7 +13407,7 @@ fn draw_alerts_config_overlay(
             Span::styled(
                 format!(" {val} "),
                 Style::default()
-                    .fg(MINT)
+                    .fg(palette().mint)
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
@@ -12134,13 +13648,13 @@ fn draw_command_palette_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(Span::styled(
             " ◆ COMMAND PALETTE ",
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )))
         .title_bottom(
@@ -12149,7 +13663,7 @@ fn draw_command_palette_overlay(
                     " {} matches · [↑↓] select · [Enter] run · [Esc] close ",
                     items.len()
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ))
             .alignment(Alignment::Right),
         );
@@ -12165,18 +13679,22 @@ fn draw_command_palette_overlay(
     let input_line = Line::from(vec![
         Span::styled(
             " > ",
-            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().mint)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{query}█"),
-            Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
         ),
     ]);
     frame.render_widget(
         Paragraph::new(vec![input_line]).block(
             Block::default()
                 .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(BORDER)),
+                .border_style(Style::default().fg(palette().border)),
         ),
         chunks[0],
     );
@@ -12187,7 +13705,7 @@ fn draw_command_palette_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  No matching commands.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ]),
             chunks[1],
@@ -12199,10 +13717,13 @@ fn draw_command_palette_overlay(
         .iter()
         .map(|item| {
             Row::new(vec![
-                Cell::from(format!(" {:<8}", item.category))
-                    .style(Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
-                Cell::from(item.label.as_str()).style(Style::default().fg(BUTTER)),
-                Cell::from(format!("{:>10}", item.hint)).style(Style::default().fg(MINT)),
+                Cell::from(format!(" {:<8}", item.category)).style(
+                    Style::default()
+                        .fg(palette().amber)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(item.label.as_str()).style(Style::default().fg(palette().butter)),
+                Cell::from(format!("{:>10}", item.hint)).style(Style::default().fg(palette().mint)),
             ])
         })
         .collect();
@@ -12217,8 +13738,8 @@ fn draw_command_palette_overlay(
     )
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -12261,8 +13782,8 @@ fn draw_flight_recorder_overlay(
         Span::styled(
             " PEAK HITCH ",
             Style::default()
-                .fg(CANVAS)
-                .bg(CORAL)
+                .fg(palette().canvas)
+                .bg(palette().coral)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
@@ -12273,8 +13794,8 @@ fn draw_flight_recorder_overlay(
                 ring_len
             ),
             Style::default()
-                .fg(FOREST)
-                .bg(MINT)
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         )
     };
@@ -12282,14 +13803,18 @@ fn draw_flight_recorder_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if is_showing_peak { CORAL } else { BUTTER }))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(if is_showing_peak {
+            palette().coral
+        } else {
+            palette().butter
+        }))
+        .style(Style::default().bg(palette().canvas))
         .title(Line::from(vec![
             Span::styled(
                 " ◆ FLIGHT RECORDER · HITCH REPLAY ",
                 Style::default()
-                    .fg(FOREST)
-                    .bg(BUTTER)
+                    .fg(palette().forest)
+                    .bg(palette().butter)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -12298,7 +13823,7 @@ fn draw_flight_recorder_overlay(
         .title_bottom(
             Line::from(Span::styled(
                 " [←→] scrub · [p] peak hitch · [Enter] ask AI · [c] clear peak · [Esc] close ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ))
             .alignment(Alignment::Right),
         );
@@ -12317,7 +13842,10 @@ fn draw_flight_recorder_overlay(
         .split(inner);
 
     // Compact 60-sample severity strip so hitches jump right off the timeline.
-    let mut timeline_spans = vec![Span::styled("  TIMELINE ", Style::default().fg(SAGE))];
+    let mut timeline_spans = vec![Span::styled(
+        "  TIMELINE ",
+        Style::default().fg(palette().sage),
+    )];
     for (i, f) in flight_ring.iter().enumerate() {
         let ch = if f.bottleneck.severity_score >= 70 {
             "█"
@@ -12329,14 +13857,14 @@ fn draw_flight_recorder_overlay(
             "▂"
         };
         let mut color = if f.bottleneck.severity_score >= 70 {
-            CORAL
+            palette().coral
         } else if f.bottleneck.severity_score >= 45 {
-            AMBER
+            palette().amber
         } else {
-            MINT
+            palette().mint
         };
         if !is_showing_peak && i == idx {
-            color = BUTTER;
+            color = palette().butter;
         }
         timeline_spans.push(Span::styled(
             ch,
@@ -12351,16 +13879,16 @@ fn draw_flight_recorder_overlay(
     }
 
     let verdict_color = match snap.bottleneck.kind {
-        BottleneckKind::Healthy => MINT,
-        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => AMBER,
+        BottleneckKind::Healthy => palette().mint,
+        BottleneckKind::CpuSaturation | BottleneckKind::ThermalThrottle => palette().amber,
         BottleneckKind::DiskIoStall
         | BottleneckKind::MemoryThrash
-        | BottleneckKind::DStateFreeze => CORAL,
+        | BottleneckKind::DStateFreeze => palette().coral,
     };
     let summary_lines = vec![
         Line::from(timeline_spans),
         Line::from(vec![
-            Span::styled("  VERDICT  ", Style::default().fg(SAGE)),
+            Span::styled("  VERDICT  ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "{} (score {}/100 · {} ago)",
@@ -12374,11 +13902,14 @@ fn draw_flight_recorder_overlay(
             ),
         ]),
         Line::from(vec![
-            Span::styled("  CAUSE    ", Style::default().fg(SAGE)),
-            Span::styled(snap.bottleneck.cause.clone(), Style::default().fg(BUTTER)),
+            Span::styled("  CAUSE    ", Style::default().fg(palette().sage)),
+            Span::styled(
+                snap.bottleneck.cause.clone(),
+                Style::default().fg(palette().butter),
+            ),
         ]),
         Line::from(vec![
-            Span::styled("  PRESSURE ", Style::default().fg(SAGE)),
+            Span::styled("  PRESSURE ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!(
                     "CPU {:.1}% · RAM {:.1}% · Disk {} · D-state {} · PSI C {:.1}% / IO {:.1}% / M {:.1}%",
@@ -12390,13 +13921,15 @@ fn draw_flight_recorder_overlay(
                     snap.io_psi,
                     snap.mem_psi
                 ),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
         ]),
         Line::raw(""),
         Line::from(Span::styled(
             "  TOP CULPRITS AT THIS SECOND",
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette().amber)
+                .add_modifier(Modifier::BOLD),
         )),
     ];
     frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
@@ -12412,21 +13945,21 @@ fn draw_flight_recorder_overlay(
             };
             let proj = match_project_name(projects, p.cwd.as_deref()).unwrap_or("—");
             Row::new(vec![
-                Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(SAGE)),
+                Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(palette().sage)),
                 Cell::from(if p.is_d_state {
                     format!("[D] {}", truncate(&p.name, 18))
                 } else {
                     truncate(&p.name, 22)
                 })
                 .style(Style::default().fg(if p.is_d_state {
-                    CORAL
+                    palette().coral
                 } else {
-                    BUTTER
+                    palette().butter
                 })),
-                Cell::from(truncate(proj, 16)).style(Style::default().fg(MINT)),
-                Cell::from(format!("{:>10}", io)).style(Style::default().fg(AMBER)),
+                Cell::from(truncate(proj, 16)).style(Style::default().fg(palette().mint)),
+                Cell::from(format!("{:>10}", io)).style(Style::default().fg(palette().amber)),
                 Cell::from(format!("{:>9}", format_bytes(p.memory_bytes)))
-                    .style(Style::default().fg(BUTTER)),
+                    .style(Style::default().fg(palette().butter)),
                 Cell::from(format!("{:>5.1}%", p.cpu_usage_percent))
                     .style(Style::default().fg(level_color(f64::from(p.cpu_usage_percent)))),
             ])
@@ -12441,7 +13974,11 @@ fn draw_flight_recorder_overlay(
         Cell::from("      RAM"),
         Cell::from("  CPU%"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -12472,7 +14009,7 @@ fn draw_history_vitals_tab(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  ▲ Local SQLite history database is unavailable.",
-                    Style::default().fg(AMBER),
+                    Style::default().fg(palette().amber),
                 )),
             ]),
             area,
@@ -12489,11 +14026,11 @@ fn draw_history_vitals_tab(
                         "  No workstation snapshots recorded in the last {}.",
                         window.label()
                     ),
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
                 Line::from(Span::styled(
                     "  Cremlyn captures 15m baselines automatically, or run `cremlyn snapshot`.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ]),
             area,
@@ -12539,35 +14076,37 @@ fn draw_history_vitals_tab(
 
     let summary_lines = vec![
         Line::from(vec![
-            Span::styled("  SAMPLES ", Style::default().fg(SAGE)),
+            Span::styled("  SAMPLES ", Style::default().fg(palette().sage)),
             Span::styled(
                 format!("{} in {}", s.sample_count, window.label()),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ·  RAM trend ", Style::default().fg(SAGE)),
-            Span::styled(ram_delta, Style::default().fg(MINT)),
-            Span::styled("  ·  Disk / ", Style::default().fg(SAGE)),
-            Span::styled(disk_delta, Style::default().fg(SAGE)),
+            Span::styled("  ·  RAM trend ", Style::default().fg(palette().sage)),
+            Span::styled(ram_delta, Style::default().fg(palette().mint)),
+            Span::styled("  ·  Disk / ", Style::default().fg(palette().sage)),
+            Span::styled(disk_delta, Style::default().fg(palette().sage)),
         ]),
         Line::from(vec![
-            Span::styled("  CPU     ", Style::default().fg(SAGE)),
+            Span::styled("  CPU     ", Style::default().fg(palette().sage)),
             Span::styled(
                 render_block_sparkline(&cpu_series, spark_w),
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             ),
             Span::styled(
                 format!(
                     "  avg {:.1}% · peak {:.1}%",
                     s.avg_cpu_percent, s.peak_cpu_percent
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::from(vec![
-            Span::styled("  RAM     ", Style::default().fg(SAGE)),
+            Span::styled("  RAM     ", Style::default().fg(palette().sage)),
             Span::styled(
                 render_block_sparkline(&ram_series, spark_w),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
             Span::styled(
                 format!(
@@ -12575,7 +14114,7 @@ fn draw_history_vitals_tab(
                     format_bytes(s.avg_mem_used_bytes),
                     format_bytes(s.peak_mem_used_bytes)
                 ),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ),
         ]),
         Line::raw(""),
@@ -12597,18 +14136,18 @@ fn draw_history_vitals_tab(
                 .unwrap_or("auto");
             let is_event = note_raw.starts_with("event:");
             Row::new(vec![
-                Cell::from(format!(" {age:<10}")).style(Style::default().fg(SAGE)),
+                Cell::from(format!(" {age:<10}")).style(Style::default().fg(palette().sage)),
                 Cell::from(format!("{:>5.1}%", snap.cpu_usage_percent))
                     .style(Style::default().fg(level_color(f64::from(snap.cpu_usage_percent)))),
                 Cell::from(format!("{:>8}", format_bytes(snap.mem_used_bytes)))
-                    .style(Style::default().fg(BUTTER)),
+                    .style(Style::default().fg(palette().butter)),
                 Cell::from(format!("{:>8}", format_bytes(snap.swap_used_bytes)))
-                    .style(Style::default().fg(SAGE)),
-                Cell::from(format!("{disk_free:>9}")).style(Style::default().fg(SAGE)),
+                    .style(Style::default().fg(palette().sage)),
+                Cell::from(format!("{disk_free:>9}")).style(Style::default().fg(palette().sage)),
                 Cell::from(truncate(note_raw, 36)).style(Style::default().fg(if is_event {
-                    CORAL
+                    palette().coral
                 } else {
-                    MINT
+                    palette().mint
                 })),
             ])
         })
@@ -12622,7 +14161,11 @@ fn draw_history_vitals_tab(
         Cell::from("DISK FREE"),
         Cell::from("NOTE / ANOMALY"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -12638,8 +14181,8 @@ fn draw_history_vitals_tab(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -12659,11 +14202,11 @@ fn draw_history_sync_log_tab(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  No Remote or Git sync activities recorded yet.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
                 Line::from(Span::styled(
                     "  Any SFTP/FTP pull or upload (`[s]`) and Git pull, commit, or push (`[g]`) will be logged here with its exact file list.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
             ])
             .wrap(Wrap { trim: true }),
@@ -12682,19 +14225,22 @@ fn draw_history_sync_log_tab(
         .map(|act| {
             let age = format_relative_age(act.occurred_at);
             let tag_color = match act.kind {
-                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => MINT,
-                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => BUTTER,
-                SyncActivityKind::GitCommit => AMBER,
+                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => palette().mint,
+                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => palette().butter,
+                SyncActivityKind::GitCommit => palette().amber,
             };
             let file_count = format!("{} files", act.files.len());
             Row::new(vec![
-                Cell::from(format!(" {age:<10}")).style(Style::default().fg(SAGE)),
+                Cell::from(format!(" {age:<10}")).style(Style::default().fg(palette().sage)),
                 Cell::from(act.kind.short_tag())
                     .style(Style::default().fg(tag_color).add_modifier(Modifier::BOLD)),
-                Cell::from(truncate(&act.project_name, 16))
-                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
-                Cell::from(format!("{file_count:>8}")).style(Style::default().fg(MINT)),
-                Cell::from(truncate(&act.summary, 36)).style(Style::default().fg(SAGE)),
+                Cell::from(truncate(&act.project_name, 16)).style(
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(format!("{file_count:>8}")).style(Style::default().fg(palette().mint)),
+                Cell::from(truncate(&act.summary, 36)).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -12706,7 +14252,11 @@ fn draw_history_sync_log_tab(
         Cell::from("   FILES"),
         Cell::from("SUMMARY"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -12721,8 +14271,8 @@ fn draw_history_sync_log_tab(
     .header(header)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -12741,16 +14291,18 @@ fn draw_history_sync_log_tab(
                     act.files.len(),
                     truncate(&act.project_name, 20)
                 ),
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{} ", truncate(&act.target, 38)),
-                Style::default().fg(MINT),
+                Style::default().fg(palette().mint),
             ),
         ]);
         let detail_block = Block::default()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(BORDER))
+            .border_style(Style::default().fg(palette().border))
             .title(detail_title);
         let detail_inner = detail_block.inner(chunks[1]);
         frame.render_widget(detail_block, chunks[1]);
@@ -12759,13 +14311,17 @@ fn draw_history_sync_log_tab(
         if act.files.is_empty() {
             file_lines.push(Line::from(Span::styled(
                 format!("  {} (no individual file paths reported)", act.summary),
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )));
         } else {
             let prefix = match act.kind {
-                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => ("  ↓ ", MINT),
-                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => ("  ↑ ", BUTTER),
-                SyncActivityKind::GitCommit => ("  ◆ ", AMBER),
+                SyncActivityKind::RemotePull | SyncActivityKind::GitPull => {
+                    ("  ↓ ", palette().mint)
+                }
+                SyncActivityKind::RemoteUpload | SyncActivityKind::GitPush => {
+                    ("  ↑ ", palette().butter)
+                }
+                SyncActivityKind::GitCommit => ("  ◆ ", palette().amber),
             };
             for path in &act.files {
                 file_lines.push(Line::from(vec![
@@ -12818,19 +14374,19 @@ fn draw_remote_password_overlay(
             remote.target.username, remote.target.host
         ),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
         " [Enter] connect · [Esc] cancel (RAM only, never saved) ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -12847,16 +14403,18 @@ fn draw_remote_password_overlay(
                 remote.target.host,
                 remote.target.port
             ),
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         )),
         Line::raw(""),
         Line::from(vec![
-            Span::styled("  ▸ ", Style::default().fg(MINT)),
+            Span::styled("  ▸ ", Style::default().fg(palette().mint)),
             Span::styled(
                 masked,
-                Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette().butter)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("█", Style::default().fg(BUTTER)),
+            Span::styled("█", Style::default().fg(palette().butter)),
         ]),
     ];
 
@@ -12878,19 +14436,19 @@ fn draw_link_remote_overlay(
         let title = Line::from(vec![Span::styled(
             format!(" ◆ CUSTOM REMOTE · {project_name} "),
             Style::default()
-                .fg(FOREST)
-                .bg(BUTTER)
+                .fg(palette().forest)
+                .bg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )]);
         let footer = Line::from(vec![Span::styled(
             " [Enter] link & check · [Esc] back ",
-            Style::default().fg(SAGE),
+            Style::default().fg(palette().sage),
         )]);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(BUTTER))
-            .style(Style::default().bg(CANVAS))
+            .border_style(Style::default().fg(palette().butter))
+            .style(Style::default().bg(palette().canvas))
             .title(title)
             .title_bottom(footer.alignment(Alignment::Right));
         let inner = block.inner(popup);
@@ -12900,21 +14458,23 @@ fn draw_link_remote_overlay(
             Line::raw(""),
             Line::from(Span::styled(
                 "  Enter remote server URI (sftp://, ftps://, or ftp://):",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )),
             Line::raw(""),
             Line::from(vec![
-                Span::styled("  ▸ ", Style::default().fg(MINT)),
+                Span::styled("  ▸ ", Style::default().fg(palette().mint)),
                 Span::styled(
                     uri,
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("█", Style::default().fg(BUTTER)),
+                Span::styled("█", Style::default().fg(palette().butter)),
             ]),
             Line::raw(""),
             Line::from(Span::styled(
                 "  Examples: sftp://user@host/var/www/html  ·  ftps://user@host:21/public_html",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             )),
         ];
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -12924,19 +14484,19 @@ fn draw_link_remote_overlay(
     let title = Line::from(vec![Span::styled(
         format!(" ◆ LINK SERVER · {project_name} "),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
         " [Enter] link & check · [c] custom URI · [Esc] cancel ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -12948,21 +14508,21 @@ fn draw_link_remote_overlay(
                 Line::raw(""),
                 Line::from(Span::styled(
                     "  No FileZilla sites or .vscode/sftp.json profiles found yet.",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 )),
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled("  Press ", Style::default().fg(SAGE)),
+                    Span::styled("  Press ", Style::default().fg(palette().sage)),
                     Span::styled(
                         " c ",
                         Style::default()
-                            .fg(FOREST)
-                            .bg(BUTTER)
+                            .fg(palette().forest)
+                            .bg(palette().butter)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         " to enter a custom sftp:// or ftps:// server URI.",
-                        Style::default().fg(BUTTER),
+                        Style::default().fg(palette().butter),
                     ),
                 ]),
             ])
@@ -12976,10 +14536,16 @@ fn draw_link_remote_overlay(
         .iter()
         .map(|c| {
             Row::new(vec![
-                Cell::from(format!(" {:<4}", c.target.protocol.label()))
-                    .style(Style::default().fg(MINT).add_modifier(Modifier::BOLD)),
-                Cell::from(truncate(&c.target.name, 22))
-                    .style(Style::default().fg(BUTTER).add_modifier(Modifier::BOLD)),
+                Cell::from(format!(" {:<4}", c.target.protocol.label())).style(
+                    Style::default()
+                        .fg(palette().mint)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Cell::from(truncate(&c.target.name, 22)).style(
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Cell::from(truncate(
                     &format!(
                         "{}@{}{}",
@@ -12987,8 +14553,8 @@ fn draw_link_remote_overlay(
                     ),
                     30,
                 ))
-                .style(Style::default().fg(SAGE)),
-                Cell::from(c.target.source.label()).style(Style::default().fg(SAGE)),
+                .style(Style::default().fg(palette().sage)),
+                Cell::from(c.target.source.label()).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -12999,7 +14565,11 @@ fn draw_link_remote_overlay(
         Cell::from("TARGET"),
         Cell::from("SOURCE"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -13014,8 +14584,8 @@ fn draw_link_remote_overlay(
     .block(block)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -13036,8 +14606,8 @@ fn draw_model_picker_overlay(
     let title = Line::from(vec![Span::styled(
         " ◆ SELECT AI MODEL ",
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let hint = if custom_input.is_some() {
@@ -13046,9 +14616,10 @@ fn draw_model_picker_overlay(
         " [↑↓] move · [Enter] select · [c] custom model ID · [Esc] close "
     };
     let block = card_block(title)
-        .border_style(Style::default().fg(BUTTER))
+        .border_style(Style::default().fg(palette().butter))
         .title_bottom(
-            Line::from(Span::styled(hint, Style::default().fg(SAGE))).alignment(Alignment::Center),
+            Line::from(Span::styled(hint, Style::default().fg(palette().sage)))
+                .alignment(Alignment::Center),
         );
 
     if let Some(typed) = custom_input {
@@ -13059,21 +14630,25 @@ fn draw_model_picker_overlay(
             Line::from(vec![
                 Span::styled(
                     "  Enter any Google Gemini model ID ",
-                    Style::default().fg(SAGE),
+                    Style::default().fg(palette().sage),
                 ),
-                Span::styled("(e.g. gemini-4-neon)", Style::default().fg(MINT)),
+                Span::styled("(e.g. gemini-4-neon)", Style::default().fg(palette().mint)),
             ]),
             Line::raw(""),
             Line::from(vec![
                 Span::styled(
                     "  ▸ ",
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     typed,
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("█", Style::default().fg(BUTTER)),
+                Span::styled("█", Style::default().fg(palette().butter)),
             ]),
         ];
         frame.render_widget(Paragraph::new(lines), inner);
@@ -13089,20 +14664,24 @@ fn draw_model_picker_overlay(
             } else {
                 "▲ no key"
             };
-            let key_color = if p.key_ready { MINT } else { AMBER };
+            let key_color = if p.key_ready {
+                palette().mint
+            } else {
+                palette().amber
+            };
             Row::new(vec![
                 Cell::from(format!("{active_mark}{}", truncate(p.id, 24))).style(
                     Style::default()
                         .fg(if p.id == active_model {
-                            BUTTER
+                            palette().butter
                         } else {
                             Color::Rgb(235, 244, 240)
                         })
                         .add_modifier(Modifier::BOLD),
                 ),
-                Cell::from(p.provider_label).style(Style::default().fg(MINT)),
+                Cell::from(p.provider_label).style(Style::default().fg(palette().mint)),
                 Cell::from(key_badge).style(Style::default().fg(key_color)),
-                Cell::from(truncate(p.summary, 48)).style(Style::default().fg(SAGE)),
+                Cell::from(truncate(p.summary, 48)).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
@@ -13113,7 +14692,11 @@ fn draw_model_picker_overlay(
         Cell::from("KEY"),
         Cell::from("NOTES"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -13129,8 +14712,8 @@ fn draw_model_picker_overlay(
     .block(block)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -13149,16 +14732,16 @@ fn draw_effort_picker_overlay(
     let title = Line::from(vec![Span::styled(
         " ◆ REASONING EFFORT ",
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let block = card_block(title)
-        .border_style(Style::default().fg(BUTTER))
+        .border_style(Style::default().fg(palette().butter))
         .title_bottom(
             Line::from(Span::styled(
                 " [↑↓] move · [Enter] select · [Esc] close ",
-                Style::default().fg(SAGE),
+                Style::default().fg(palette().sage),
             ))
             .alignment(Alignment::Center),
         );
@@ -13168,9 +14751,9 @@ fn draw_effort_picker_overlay(
         .map(|lvl| {
             let mark = if lvl == active_effort { "● " } else { "  " };
             let badge_color = match lvl {
-                AiEffort::Low => MINT,
-                AiEffort::Medium => BUTTER,
-                AiEffort::High => AMBER,
+                AiEffort::Low => palette().mint,
+                AiEffort::Medium => palette().butter,
+                AiEffort::High => palette().amber,
             };
             Row::new(vec![
                 Cell::from(format!("{mark}{}", lvl.label().to_ascii_uppercase())).style(
@@ -13178,13 +14761,16 @@ fn draw_effort_picker_overlay(
                         .fg(badge_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Cell::from(lvl.description()).style(Style::default().fg(SAGE)),
+                Cell::from(lvl.description()).style(Style::default().fg(palette().sage)),
             ])
         })
         .collect();
 
-    let header = Row::new(vec![Cell::from("  LEVEL"), Cell::from("BEHAVIOR")])
-        .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    let header = Row::new(vec![Cell::from("  LEVEL"), Cell::from("BEHAVIOR")]).style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(rows, [Constraint::Length(12), Constraint::Min(30)])
         .column_spacing(2)
@@ -13192,8 +14778,8 @@ fn draw_effort_picker_overlay(
         .block(block)
         .row_highlight_style(
             Style::default()
-                .bg(FOREST)
-                .fg(BUTTER)
+                .bg(palette().forest)
+                .fg(palette().butter)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸");
@@ -13212,20 +14798,20 @@ fn draw_chat_history_overlay(
     let title = Line::from(vec![Span::styled(
         format!(" ◆ CHAT HISTORY ({}) ", sessions.len()),
         Style::default()
-            .fg(FOREST)
-            .bg(BUTTER)
+            .fg(palette().forest)
+            .bg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
         " [Enter] load · [d] delete · [Esc] close ",
-        Style::default().fg(SAGE),
+        Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BUTTER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().butter))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
         .title_bottom(footer.alignment(Alignment::Right));
 
@@ -13235,9 +14821,10 @@ fn draw_chat_history_overlay(
             let age = format_relative_age(s.last_message_at);
             let preview = truncate(s.title.trim(), 46);
             Row::new(vec![
-                Cell::from(format!("{age:>8}")).style(Style::default().fg(SAGE)),
-                Cell::from(preview).style(Style::default().fg(BUTTER)),
-                Cell::from(format!("{:>4}", s.message_count)).style(Style::default().fg(MINT)),
+                Cell::from(format!("{age:>8}")).style(Style::default().fg(palette().sage)),
+                Cell::from(preview).style(Style::default().fg(palette().butter)),
+                Cell::from(format!("{:>4}", s.message_count))
+                    .style(Style::default().fg(palette().mint)),
             ])
         })
         .collect();
@@ -13247,7 +14834,11 @@ fn draw_chat_history_overlay(
         Cell::from("CONVERSATION"),
         Cell::from("MSGS"),
     ])
-    .style(Style::default().fg(SAGE).add_modifier(Modifier::BOLD));
+    .style(
+        Style::default()
+            .fg(palette().sage)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let table = Table::new(
         rows,
@@ -13261,8 +14852,8 @@ fn draw_chat_history_overlay(
     .block(block)
     .row_highlight_style(
         Style::default()
-            .bg(FOREST)
-            .fg(BUTTER)
+            .bg(palette().forest)
+            .fg(palette().butter)
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
@@ -13299,7 +14890,7 @@ fn layout_chat_input(input: &str, cursor: usize, inner_w: usize) -> (Vec<Line<'s
         return (
             vec![Line::from(vec![Span::styled(
                 "█",
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             )])],
             0,
         );
@@ -13309,8 +14900,8 @@ fn layout_chat_input(input: &str, cursor: usize, inner_w: usize) -> (Vec<Line<'s
     let mut cursor_row = 0usize;
     let last_idx = ranges.len() - 1;
     let cursor_style = Style::default()
-        .fg(FOREST)
-        .bg(BUTTER)
+        .fg(palette().forest)
+        .bg(palette().butter)
         .add_modifier(Modifier::BOLD);
 
     for (row_idx, &(s, e)) in ranges.iter().enumerate() {
@@ -13321,11 +14912,11 @@ fn layout_chat_input(input: &str, cursor: usize, inner_w: usize) -> (Vec<Line<'s
             let after: String = chars[cur + 1..e].iter().collect();
             let mut spans = Vec::with_capacity(3);
             if !before.is_empty() {
-                spans.push(Span::styled(before, Style::default().fg(BUTTER)));
+                spans.push(Span::styled(before, Style::default().fg(palette().butter)));
             }
             spans.push(Span::styled(under, cursor_style));
             if !after.is_empty() {
-                spans.push(Span::styled(after, Style::default().fg(BUTTER)));
+                spans.push(Span::styled(after, Style::default().fg(palette().butter)));
             }
             lines.push(Line::from(spans));
         } else if row_idx == last_idx && cur == total {
@@ -13333,22 +14924,25 @@ fn layout_chat_input(input: &str, cursor: usize, inner_w: usize) -> (Vec<Line<'s
             if (e - s) >= width {
                 lines.push(Line::from(Span::styled(
                     line_text,
-                    Style::default().fg(BUTTER),
+                    Style::default().fg(palette().butter),
                 )));
                 cursor_row = row_idx + 1;
-                lines.push(Line::from(Span::styled("█", Style::default().fg(BUTTER))));
+                lines.push(Line::from(Span::styled(
+                    "█",
+                    Style::default().fg(palette().butter),
+                )));
             } else {
                 cursor_row = row_idx;
                 lines.push(Line::from(vec![
-                    Span::styled(line_text, Style::default().fg(BUTTER)),
-                    Span::styled("█", Style::default().fg(BUTTER)),
+                    Span::styled(line_text, Style::default().fg(palette().butter)),
+                    Span::styled("█", Style::default().fg(palette().butter)),
                 ]));
             }
         } else {
             let line_text: String = chars[s..e].iter().collect();
             lines.push(Line::from(Span::styled(
                 line_text,
-                Style::default().fg(BUTTER),
+                Style::default().fg(palette().butter),
             )));
         }
     }
@@ -13368,7 +14962,7 @@ fn push_user_bubble(lines: &mut Vec<Line<'static>>, text: &str, view_width: usiz
                 Line::from(vec![
                     Span::styled(
                         format!(" {wrapped} "),
-                        Style::default().fg(BUTTER).bg(FOREST),
+                        Style::default().fg(palette().butter).bg(palette().forest),
                     ),
                     Span::raw(" "),
                 ])
@@ -13409,7 +15003,10 @@ fn push_ai_message(
             for wrapped in wrap_words(trimmed, max_body.saturating_sub(2)) {
                 lines.push(Line::from(vec![
                     Span::raw("   "),
-                    Span::styled(format!(" {wrapped} "), Style::default().fg(MINT).bg(FOREST)),
+                    Span::styled(
+                        format!(" {wrapped} "),
+                        Style::default().fg(palette().mint).bg(palette().forest),
+                    ),
                 ]));
             }
             continue;
@@ -13422,7 +15019,9 @@ fn push_ai_message(
                     Span::raw("  "),
                     Span::styled(
                         wrapped,
-                        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(palette().butter)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]));
             }
@@ -13442,7 +15041,7 @@ fn push_ai_message(
                 let mut spans = if idx == 0 {
                     vec![
                         Span::raw("  "),
-                        Span::styled("• ", Style::default().fg(MINT)),
+                        Span::styled("• ", Style::default().fg(palette().mint)),
                     ]
                 } else {
                     vec![Span::raw("    ")]
@@ -13461,7 +15060,7 @@ fn push_ai_message(
         }
     }
     if show_cursor {
-        let cursor = Span::styled("▍", Style::default().fg(BUTTER));
+        let cursor = Span::styled("▍", Style::default().fg(palette().butter));
         if lines.len() > header_idx
             && let Some(last) = lines.last_mut()
             && !last.spans.is_empty()
@@ -13478,8 +15077,8 @@ fn push_tool_line(lines: &mut Vec<Line<'static>>, text: &str, view_width: usize)
     let max_w = view_width.saturating_sub(6).max(14);
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("◈ ", Style::default().fg(MINT)),
-        Span::styled(truncate(text, max_w), Style::default().fg(SAGE)),
+        Span::styled("◈ ", Style::default().fg(palette().mint)),
+        Span::styled(truncate(text, max_w), Style::default().fg(palette().sage)),
     ]));
 }
 
@@ -13489,7 +15088,7 @@ fn push_system_message(lines: &mut Vec<Line<'static>>, text: &str, view_width: u
         for wrapped in wrap_words(raw_line, max_w) {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(wrapped, Style::default().fg(SAGE)),
+                Span::styled(wrapped, Style::default().fg(palette().sage)),
             ]));
         }
     }
@@ -13531,7 +15130,9 @@ fn parse_inline_markdown(text: &str, base_color: Color) -> Vec<Span<'static>> {
             if let Some(close) = after_open.find("**") {
                 spans.push(Span::styled(
                     after_open[..close].to_string(),
-                    Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
                 ));
                 rest = &after_open[close + 2..];
             } else {
@@ -13552,7 +15153,7 @@ fn parse_inline_markdown(text: &str, base_color: Color) -> Vec<Span<'static>> {
             if let Some(close) = after_open.find('`') {
                 spans.push(Span::styled(
                     format!(" {} ", &after_open[..close]),
-                    Style::default().fg(MINT).bg(FOREST),
+                    Style::default().fg(palette().mint).bg(palette().forest),
                 ));
                 rest = &after_open[close + 1..];
             } else {
@@ -13665,8 +15266,8 @@ fn card_block(title: Line<'_>) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(CANVAS))
+        .border_style(Style::default().fg(palette().border))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
 }
 
@@ -13675,12 +15276,12 @@ fn reactive_card_block(title: Line<'_>, accent: Option<Color>, phase: usize) -> 
         return card_block(title);
     };
     const PULSE: [f64; 6] = [0.24, 0.38, 0.56, 0.72, 0.56, 0.38];
-    let border_color = lerp_color(BORDER, target, PULSE[phase % PULSE.len()]);
+    let border_color = lerp_color(palette().border, target, PULSE[phase % PULSE.len()]);
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(CANVAS))
+        .style(Style::default().bg(palette().canvas))
         .title(title)
 }
 
@@ -13720,17 +15321,19 @@ fn core_bar_spans(percent: f64, peak_percent: f64, width: usize) -> Vec<Span<'st
     if before_peak > 0 {
         spans.push(Span::styled(
             "┄".repeat(before_peak),
-            Style::default().fg(FOREST),
+            Style::default().fg(palette().forest),
         ));
     }
     spans.push(Span::styled(
         "│",
-        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().butter)
+            .add_modifier(Modifier::BOLD),
     ));
     if after_peak > 0 {
         spans.push(Span::styled(
             "┄".repeat(after_peak),
-            Style::default().fg(FOREST),
+            Style::default().fg(palette().forest),
         ));
     }
     spans
@@ -13758,7 +15361,7 @@ fn heatmap_cell_spans(
         "·"
     };
     let glyph_color = if glyph == "◈" {
-        BUTTER
+        palette().butter
     } else {
         level_color(val)
     };
@@ -13771,7 +15374,7 @@ fn heatmap_cell_spans(
         0
     };
     let mut spans = vec![
-        Span::styled(label, Style::default().fg(SAGE)),
+        Span::styled(label, Style::default().fg(palette().sage)),
         Span::styled(
             glyph,
             Style::default()
@@ -13797,7 +15400,10 @@ fn mini_bar_spans(percent: f64, width: usize) -> Vec<Span<'static>> {
     let empty = width.saturating_sub(lit);
 
     if lit == 0 {
-        return vec![Span::styled("┄".repeat(width), Style::default().fg(FOREST))];
+        return vec![Span::styled(
+            "┄".repeat(width),
+            Style::default().fg(palette().forest),
+        )];
     }
 
     let body_count = lit.saturating_sub(1);
@@ -13808,13 +15414,13 @@ fn mini_bar_spans(percent: f64, width: usize) -> Vec<Span<'static>> {
     for i in 0..body_count {
         let pos_pct = ((i + 1) as f64 / width as f64) * 100.0;
         let seg_color = if pos_pct >= 85.0 {
-            CORAL
+            palette().coral
         } else if pos_pct >= 65.0 {
-            AMBER
+            palette().amber
         } else if pos_pct >= 35.0 {
-            BUTTER
+            palette().butter
         } else {
-            MINT
+            palette().mint
         };
         if run_color == Some(seg_color) {
             run_len += 1;
@@ -13832,18 +15438,21 @@ fn mini_bar_spans(percent: f64, width: usize) -> Vec<Span<'static>> {
 
     // Cremlyn's signature diamond needle tip at the live reading position.
     let tip_color = if clamped >= 85.0 {
-        CORAL
+        palette().coral
     } else if clamped >= 65.0 {
-        AMBER
+        palette().amber
     } else {
-        BUTTER
+        palette().butter
     };
     spans.push(Span::styled(
         "◆",
         Style::default().fg(tip_color).add_modifier(Modifier::BOLD),
     ));
     if empty > 0 {
-        spans.push(Span::styled("┄".repeat(empty), Style::default().fg(FOREST)));
+        spans.push(Span::styled(
+            "┄".repeat(empty),
+            Style::default().fg(palette().forest),
+        ));
     }
     spans
 }
@@ -13859,7 +15468,10 @@ fn colored_bar_spans(percent: f64, width: usize, color: Color) -> Vec<Span<'stat
     let empty = width.saturating_sub(lit);
 
     if lit == 0 {
-        return vec![Span::styled("┄".repeat(width), Style::default().fg(FOREST))];
+        return vec![Span::styled(
+            "┄".repeat(width),
+            Style::default().fg(palette().forest),
+        )];
     }
 
     let body = "▰".repeat(lit.saturating_sub(1));
@@ -13869,10 +15481,15 @@ fn colored_bar_spans(percent: f64, width: usize, color: Color) -> Vec<Span<'stat
     }
     spans.push(Span::styled(
         "◆",
-        Style::default().fg(BUTTER).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette().butter)
+            .add_modifier(Modifier::BOLD),
     ));
     if empty > 0 {
-        spans.push(Span::styled("┄".repeat(empty), Style::default().fg(FOREST)));
+        spans.push(Span::styled(
+            "┄".repeat(empty),
+            Style::default().fg(palette().forest),
+        ));
     }
     spans
 }
@@ -13890,31 +15507,31 @@ fn share_bar_string(percent: f64) -> String {
 
 fn level_color(percent: f64) -> Color {
     if percent >= 85.0 {
-        CORAL
+        palette().coral
     } else if percent >= 65.0 {
-        AMBER
+        palette().amber
     } else {
-        BUTTER
+        palette().butter
     }
 }
 
 fn temp_color(temp_c: f32) -> Color {
     if temp_c >= 80.0 {
-        CORAL
+        palette().coral
     } else if temp_c >= 65.0 {
-        AMBER
+        palette().amber
     } else {
-        MINT
+        palette().mint
     }
 }
 
 fn pressure_color(avg10: f32) -> Color {
     if avg10 >= 20.0 {
-        CORAL
+        palette().coral
     } else if avg10 >= 5.0 {
-        AMBER
+        palette().amber
     } else {
-        MINT
+        palette().mint
     }
 }
 
@@ -14018,11 +15635,11 @@ fn sparkline_string(samples: &VecDeque<u64>, width: usize) -> String {
 
 fn battery_color(percent: u8) -> Color {
     if percent <= 20 {
-        CORAL
+        palette().coral
     } else if percent <= 40 {
-        AMBER
+        palette().amber
     } else {
-        MINT
+        palette().mint
     }
 }
 
@@ -14339,7 +15956,7 @@ mod tests {
                 .contains("Redacted payload preview")
         );
 
-        let md_spans = parse_inline_markdown("High **Swap** from `agy` process", BUTTER);
+        let md_spans = parse_inline_markdown("High **Swap** from `agy` process", palette().butter);
         let joined: String = md_spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(!joined.contains("**"));
         assert!(!joined.contains('`'));
@@ -15311,7 +16928,7 @@ mod tests {
                 .buffer()
                 .content()
                 .iter()
-                .all(|c| c.fg == CANVAS || c.symbol() == " ")
+                .all(|c| c.fg == palette().canvas || c.symbol() == " ")
         );
 
         let compact_backend = TestBackend::new(50, 16);
@@ -15861,7 +17478,11 @@ mod tests {
         handle_key(&mut hi_app, None, KeyCode::Enter, &mut req_refresh);
         assert!(matches!(
             hi_app.overlay,
-            Overlay::Settings { selected_row: 0 }
+            Overlay::Settings {
+                tab: SettingsTab::General,
+                selected_row: 0,
+                ..
+            }
         ));
         let prev_speed = hi_app.speed_idx;
         handle_key(&mut hi_app, None, KeyCode::Right, &mut req_refresh);
@@ -15874,9 +17495,75 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(settings_buf.contains("Observatory Preferences"));
+        assert!(settings_buf.contains("SECTIONS"));
+        assert!(settings_buf.contains("GENERAL PREFERENCES"));
+        assert!(settings_buf.contains("1 GENERAL"));
+        assert!(settings_buf.contains("2 APPEARANCE"));
+
+        // Switch to Appearance tab, preview Wine & Sand live, and verify Esc reverts cleanly.
+        handle_key(&mut hi_app, None, KeyCode::Tab, &mut req_refresh);
+        assert!(matches!(
+            hi_app.overlay,
+            Overlay::Settings {
+                tab: SettingsTab::Appearance,
+                ..
+            }
+        ));
+        handle_key(&mut hi_app, None, KeyCode::Down, &mut req_refresh);
+        assert_eq!(active_theme(), ThemeId::WineSand);
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        let appearance_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(appearance_buf.contains("COLOR THEMES (14)"));
+        assert!(appearance_buf.contains("WINE & SAND"));
+        assert!(appearance_buf.contains("#7F011F"));
+        assert!(appearance_buf.contains("#F5EBD0"));
+        assert!(appearance_buf.contains("PREVIEW"));
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|c| c.bg == ThemeId::WineSand.palette().canvas)
+        );
+        assert!(ThemeId::from_slug("espresso-mango") == ThemeId::EspressoMango);
+        assert!(ThemeId::from_slug("rainbow") == ThemeId::PrismRainbow);
+
+        // Animated Prism Rainbow spans full R/G/B spectrum hues across borders & gauges (not monochrome purple).
+        set_active_theme(ThemeId::PrismRainbow);
+        hi_app.overlay = Overlay::None;
+        hi_app.ui_phase = 5;
+        terminal.draw(|frame| draw_dashboard(frame, &mut hi_app))?;
+        let mut has_red = false;
+        let mut has_green = false;
+        let mut has_blue = false;
+        for c in terminal.backend().buffer().content() {
+            if c.symbol() == "─"
+                && let Color::Rgb(r, g, b) = c.fg
+            {
+                if r > 200 && g < 150 {
+                    has_red = true;
+                }
+                if g > 200 && b < 160 {
+                    has_green = true;
+                }
+                if b > 200 && r < 150 {
+                    has_blue = true;
+                }
+            }
+        }
+        assert!(has_red && has_green && has_blue);
+        set_active_theme(ThemeId::CremlynForest);
+
         handle_key(&mut hi_app, None, KeyCode::Esc, &mut req_refresh);
         assert!(matches!(hi_app.overlay, Overlay::PauseMenu { selected: 0 }));
+        assert_eq!(active_theme(), ThemeId::CremlynForest);
 
         // Pressing Up wraps cleanly to QUIT and Enter signals exit.
         handle_key(&mut hi_app, None, KeyCode::Up, &mut req_refresh);

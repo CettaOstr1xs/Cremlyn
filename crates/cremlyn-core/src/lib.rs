@@ -57,9 +57,10 @@ pub use store::{
     AutoSnapshotOutcome, ChatSessionSummary, DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW,
     DEFAULT_RETENTION_DAYS, HistoryReport, HistoryStore, HistorySummary, SnapshotRecord,
     StoredChatMessage, SyncActivityKind, SyncActivityRecord, default_alerts_config_path,
-    default_db_path, detect_anomaly_note, evaluate_alerts, load_alert_config,
-    load_alert_config_from, new_chat_session_id, parse_window_secs, save_alert_config,
-    save_alert_config_to, send_desktop_notification,
+    default_db_path, default_theme_config_path, detect_anomaly_note, evaluate_alerts,
+    load_alert_config, load_alert_config_from, load_theme_name, load_theme_name_from,
+    new_chat_session_id, parse_window_secs, save_alert_config, save_alert_config_to,
+    save_theme_name, save_theme_name_to, send_desktop_notification,
 };
 pub use timer::{
     DEFAULT_TIMER_INTERVAL_MINS, TimerInstallPlan, TimerStatus, default_systemd_user_dir,
