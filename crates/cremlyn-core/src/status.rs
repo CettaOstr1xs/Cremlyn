@@ -1,6 +1,7 @@
 //! Live host status snapshot collected from Linux system interfaces.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -755,58 +756,111 @@ fn validate_container_name(name: &str) -> Result<&str, CremlynError> {
     Ok(trimmed)
 }
 
-/// Read recent log lines from a Podman/Toolbox container (`podman logs --tail <N>`).
+/// Check whether `bin` exists as an executable file on `$PATH` without invoking a shell.
+#[must_use]
+pub(crate) fn command_exists(bin: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+fn active_container_runtimes() -> Vec<&'static str> {
+    ["podman", "docker"]
+        .into_iter()
+        .filter(|rt| command_exists(rt))
+        .collect()
+}
+
+/// Read recent log lines from a Podman/Toolbox or Docker container (`<runtime> logs --tail <N>`).
 ///
 /// # Errors
 ///
 /// Returns [`CremlynError::System`] on invalid container names, [`CremlynError::Io`] if
-/// `podman` cannot be spawned, or [`CremlynError::CommandFailed`] if `podman logs` fails.
+/// no container runtime can be spawned, or [`CremlynError::CommandFailed`] if `logs` fails.
 pub fn read_podman_logs(container: &str, max_lines: usize) -> Result<Vec<String>, CremlynError> {
     let name = validate_container_name(container)?;
     let tail = max_lines.clamp(1, 200).to_string();
-    let output = Command::new("podman")
-        .args(["logs", "--tail", &tail, name])
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(CremlynError::CommandFailed {
-            command: format!("podman logs --tail {tail} {name}"),
-            detail: if stderr.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                stderr
-            },
-        });
+    let runtimes = active_container_runtimes();
+    let candidates: &[&str] = if runtimes.is_empty() {
+        &["podman"]
+    } else {
+        &runtimes
+    };
+
+    let mut last_err = None;
+    for &runtime in candidates {
+        match Command::new(runtime)
+            .args(["logs", "--tail", &tail, name])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .chain(String::from_utf8_lossy(&output.stderr).lines())
+                    .map(str::trim_end)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if lines.is_empty() {
+                    lines.push(format!("(no container log output for {name})"));
+                }
+                return Ok(lines);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                last_err = Some(CremlynError::CommandFailed {
+                    command: format!("{runtime} logs --tail {tail} {name}"),
+                    detail: if stderr.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr
+                    },
+                });
+            }
+            Err(err) => {
+                last_err = Some(CremlynError::Io(err));
+            }
+        }
     }
-    let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .chain(String::from_utf8_lossy(&output.stderr).lines())
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if lines.is_empty() {
-        lines.push(format!("(no container log output for {name})"));
-    }
-    Ok(lines)
+
+    Err(last_err.unwrap_or_else(|| CremlynError::System(String::from("no container runtime"))))
 }
 
-/// Gracefully stop a running Podman or Toolbox container (`podman stop <name>`).
+/// Gracefully stop a running Podman, Toolbox, or Docker container (`<runtime> stop <name>`).
 pub fn stop_podman_container(container: &str) -> Result<String, CremlynError> {
     let name = validate_container_name(container)?;
-    let output = Command::new("podman").args(["stop", name]).output()?;
-    if output.status.success() {
-        return Ok(format!("Stopped container {name}"));
+    let runtimes = active_container_runtimes();
+    let candidates: &[&str] = if runtimes.is_empty() {
+        &["podman"]
+    } else {
+        &runtimes
+    };
+
+    let mut last_err = None;
+    for &runtime in candidates {
+        match Command::new(runtime).args(["stop", name]).output() {
+            Ok(output) if output.status.success() => {
+                return Ok(format!("Stopped container {name} ({runtime})"));
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                last_err = Some(CremlynError::CommandFailed {
+                    command: format!("{runtime} stop {name}"),
+                    detail: if stderr.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr
+                    },
+                });
+            }
+            Err(err) => {
+                last_err = Some(CremlynError::Io(err));
+            }
+        }
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(CremlynError::CommandFailed {
-        command: format!("podman stop {name}"),
-        detail: if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        },
-    })
+
+    Err(last_err.unwrap_or_else(|| CremlynError::System(String::from("no container runtime"))))
 }
 
 /// Deprioritize (`renice +15` + `ionice idle`) or restore normal CPU/I/O priority for a PID.
@@ -1430,6 +1484,7 @@ fn collect_toolchains() -> Vec<ToolchainInfo> {
         ("Go", "go", &["version"]),
         ("Git", "git", &["--version"]),
         ("Podman", "podman", &["--version"]),
+        ("Docker", "docker", &["--version"]),
     ];
 
     let mut found = Vec::new();
@@ -1699,17 +1754,26 @@ fn parse_ss_users(field: &str) -> (Option<String>, Option<u32>) {
 }
 
 fn collect_running_containers() -> Vec<ContainerInfo> {
-    let Ok(output) = Command::new("podman")
-        .args(["ps", "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+    let mut seen = HashSet::new();
+    let mut all = Vec::new();
+    for runtime in active_container_runtimes() {
+        let Ok(output) = Command::new(runtime)
+            .args(["ps", "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}"])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for info in parse_podman_ps(&stdout) {
+            if seen.insert(info.name.clone()) {
+                all.push(info);
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_podman_ps(&stdout)
+    all
 }
 
 fn parse_podman_ps(stdout: &str) -> Vec<ContainerInfo> {

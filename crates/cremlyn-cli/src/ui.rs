@@ -1759,7 +1759,7 @@ fn format_containers_summary(
     palette: Palette,
 ) -> String {
     if containers.is_empty() {
-        return palette.sage("0 running (podman / toolbox)");
+        return palette.sage("0 running (podman / docker)");
     }
 
     let names: Vec<String> = containers

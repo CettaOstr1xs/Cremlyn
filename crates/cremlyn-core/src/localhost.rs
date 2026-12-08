@@ -818,14 +818,21 @@ fn detect_presets_in_dir(
         });
     }
 
-    // 8. Podman Compose
+    // 8. Podman / Docker Compose
     if project_dir.join("compose.yaml").is_file()
         || project_dir.join("docker-compose.yml").is_file()
     {
+        let (label, program) = if !crate::status::command_exists("podman")
+            && crate::status::command_exists("docker")
+        {
+            ("Docker Compose Up", "docker")
+        } else {
+            ("Podman Compose Up", "podman")
+        };
         presets.push(LocalhostPreset {
-            label: String::from("Podman Compose Up"),
+            label: String::from(label),
             framework: String::from("Container"),
-            program: String::from("podman"),
+            program: String::from(program),
             args: vec![String::from("compose"), String::from("up")],
             default_port: None,
             url: None,

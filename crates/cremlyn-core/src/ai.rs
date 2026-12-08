@@ -32,14 +32,14 @@ const RETRY_DELAY_503: Duration = Duration::from_millis(1_500);
 const MAX_TOOL_ROUNDS: usize = 8;
 
 const SYSTEM_INSTRUCTION: &str = "\
-You are Cremlyn AI, a full-capability general-purpose developer and Fedora Linux workstation \
-agent running inside the Cremlyn terminal dashboard. \
+You are Cremlyn AI, a full-capability general-purpose developer and Linux workstation \
+agent (Fedora, CachyOS / Arch / EndeavourOS, Ubuntu / Debian) running inside the Cremlyn terminal dashboard. \
 You are NOT limited to system monitoring — help the user with ANY task: coding, web research, \
 inspecting websites or GitHub repos, installing skills/packages, debugging projects, file edits, \
-devops, or Fedora workstation diagnostics. \
+devops, or Linux workstation diagnostics. \
 You have automatic read-only tools: \
 web_search, fetch_url, list_projects, list_directory, read_file, search_files, scan_dev_bloat, \
-check_cache_bloat, query_history, inspect_process, check_systemd_errors, and check_dnf_updates. \
+check_cache_bloat, query_history, inspect_process, check_systemd_errors, and check_system_updates. \
 USE THEM proactively whenever the user asks about a URL, website, GitHub repo, project file, \
 codebase, or system state instead of guessing or saying you cannot browse/access files. \
 You also have confirmation-gated action tools: \
@@ -648,7 +648,9 @@ fn describe_tool_progress(tool_name: &str, args: &Value) -> String {
             None => String::from("Inspecting process details..."),
         },
         "check_systemd_errors" => String::from("Reading recent user journalctl errors..."),
-        "check_dnf_updates" => String::from("Checking pending Fedora dnf5 updates..."),
+        "check_system_updates" | "check_dnf_updates" => {
+            String::from("Checking pending Linux package updates...")
+        }
         other => format!("Running tool `{other}`..."),
     }
 }
@@ -833,8 +835,8 @@ fn tool_declarations() -> Value {
         },
         {
             "type": "function",
-            "name": "check_dnf_updates",
-            "description": "Check for pending Fedora package updates using read-only `dnf5 check-upgrade -q` (non-root).",
+            "name": "check_system_updates",
+            "description": "Check for pending OS package updates (read-only, non-root) across Fedora (dnf5/dnf), CachyOS/Arch/EndeavourOS (checkupdates/pacman/paru/yay), and Ubuntu/Debian (apt).",
             "parameters": {
                 "type": "object",
                 "properties": {}
@@ -1146,31 +1148,135 @@ fn execute_readonly_tool(name: &str, args: &Value) -> Result<(String, String), C
             }
             Ok((summary, body))
         }
-        "check_dnf_updates" => {
-            let output = Command::new("dnf5")
-                .args(["check-upgrade", "-q"])
-                .output()?;
-            // dnf5 returns 0 = up to date, 100 = updates available
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let pkgs: Vec<&str> = stdout
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with("Obsoleting"))
-                .collect();
-            let summary = format!("{} pending update(s)", pkgs.len());
-            let mut body = format!("Pending Fedora updates ({}):\n", pkgs.len());
-            for line in pkgs.iter().take(25) {
-                let _ = writeln!(body, "- {line}");
-            }
-            if pkgs.len() > 25 {
-                let _ = writeln!(body, "... and {} more", pkgs.len() - 25);
-            }
-            Ok((summary, body))
-        }
+        "check_system_updates" | "check_dnf_updates" => collect_system_updates(),
         other => Err(CremlynError::Ai(format!(
             "unknown read-only tool `{other}`"
         ))),
     }
+}
+
+fn collect_system_updates() -> Result<(String, String), CremlynError> {
+    let distro = read_os_pretty_name().unwrap_or_else(|| String::from("Linux"));
+
+    if crate::status::command_exists("dnf5") {
+        let output = Command::new("dnf5")
+            .args(["check-upgrade", "-q"])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pkgs = parse_dnf_update_lines(&stdout);
+        return Ok(format_update_result(&distro, "dnf5", &pkgs));
+    }
+    if crate::status::command_exists("dnf") {
+        let output = Command::new("dnf").args(["check-update", "-q"]).output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pkgs = parse_dnf_update_lines(&stdout);
+        return Ok(format_update_result(&distro, "dnf", &pkgs));
+    }
+
+    // Arch / CachyOS / EndeavourOS (`checkupdates` is rootless and won't sync host sync DBs)
+    if crate::status::command_exists("checkupdates")
+        || crate::status::command_exists("pacman")
+        || crate::status::command_exists("paru")
+        || crate::status::command_exists("yay")
+    {
+        let mut pkgs = Vec::new();
+        let mut method = "pacman";
+        if crate::status::command_exists("checkupdates") {
+            method = "checkupdates";
+            if let Ok(out) = Command::new("checkupdates").output()
+                && (out.status.success() || out.status.code() == Some(2))
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                pkgs.extend(parse_pacman_update_lines(&stdout));
+            }
+        } else if crate::status::command_exists("pacman")
+            && let Ok(out) = Command::new("pacman").arg("-Qu").output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            pkgs.extend(parse_pacman_update_lines(&stdout));
+        }
+
+        for aur_helper in ["paru", "yay"] {
+            if crate::status::command_exists(aur_helper) {
+                if let Ok(out) = Command::new(aur_helper).arg("-Qua").output() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in parse_pacman_update_lines(&stdout) {
+                        pkgs.push(format!("[AUR] {line}"));
+                    }
+                }
+                method = if method == "checkupdates" {
+                    "checkupdates + AUR"
+                } else {
+                    aur_helper
+                };
+                break;
+            }
+        }
+        return Ok(format_update_result(&distro, method, &pkgs));
+    }
+
+    // Ubuntu / Debian
+    if crate::status::command_exists("apt") {
+        let output = Command::new("apt")
+            .args(["list", "--upgradable"])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pkgs = parse_apt_update_lines(&stdout);
+        return Ok(format_update_result(&distro, "apt", &pkgs));
+    }
+
+    Err(CremlynError::System(String::from(
+        "no supported package update checker found (`dnf5`/`dnf`, `checkupdates`/`pacman`, or `apt`)",
+    )))
+}
+
+fn read_os_pretty_name() -> Option<String> {
+    let raw = fs::read_to_string("/etc/os-release").ok()?;
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            return Some(val.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn parse_dnf_update_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Obsoleting"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_pacman_update_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("::"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_apt_update_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Listing..."))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn format_update_result(distro: &str, manager: &str, pkgs: &[String]) -> (String, String) {
+    let summary = format!("{} pending update(s) via {manager}", pkgs.len());
+    let mut body = format!("Pending updates on {distro} ({manager}, {}):\n", pkgs.len());
+    for line in pkgs.iter().take(25) {
+        let _ = writeln!(body, "- {line}");
+    }
+    if pkgs.len() > 25 {
+        let _ = writeln!(body, "... and {} more", pkgs.len() - 25);
+    }
+    (summary, body)
 }
 
 fn preview_mutating_tool(name: &str, args: &Value) -> Result<(String, String), CremlynError> {
@@ -2881,7 +2987,27 @@ safe CPU 12.4% port :5432
         assert!(!is_mutating_tool("scan_dev_bloat"));
         assert!(!is_mutating_tool("check_cache_bloat"));
         assert!(!is_mutating_tool("query_history"));
+        assert!(!is_mutating_tool("check_system_updates"));
         assert!(!is_mutating_tool("check_dnf_updates"));
+    }
+
+    #[test]
+    fn parses_multi_distro_update_outputs() {
+        let dnf = parse_dnf_update_lines("Obsoleting Packages\nkernel.x86_64 6.14.1 updates\n");
+        assert_eq!(dnf, vec!["kernel.x86_64 6.14.1 updates"]);
+
+        let pacman = parse_pacman_update_lines(
+            "linux-cachyos 6.14.1-1 -> 6.14.2-1\nmesa 1:25.0-1 -> 1:25.0-2\n",
+        );
+        assert_eq!(pacman.len(), 2);
+
+        let apt = parse_apt_update_lines(
+            "Listing...\nopenssl/noble-updates 3.0.13 amd64 [upgradable from: 3.0.12]\n",
+        );
+        assert_eq!(
+            apt,
+            vec!["openssl/noble-updates 3.0.13 amd64 [upgradable from: 3.0.12]"]
+        );
     }
 
     #[test]

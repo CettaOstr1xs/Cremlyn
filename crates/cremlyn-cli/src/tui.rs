@@ -8588,7 +8588,7 @@ fn draw_dev_environment(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(vec![
             Span::styled("PODMAN    ", Style::default().fg(palette().sage)),
             Span::styled(
-                "0 running (podman / toolbox)",
+                "0 running (podman / docker)",
                 Style::default().fg(palette().sage),
             ),
         ]));
