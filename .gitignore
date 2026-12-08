@@ -1,7 +1,25 @@
+# Build & toolchain artifacts
 /target
-/.agents
+**/*.rs.bk
+
+# Secrets, keys, and environment files
 .env
 .env.*
+*.key
+*.pem
+*secret*
+*credentials*
+remotes.json
+gemini.key
+
+# Local SQLite databases
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+
+# Local tooling / OS metadata
+/.agents
+.vscode/
+.DS_Store
