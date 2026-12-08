@@ -3,6 +3,8 @@ name = "cremlyn-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "CLI-first Linux System Observatory and Personal Dev Environment Manager"
 
 [[bin]]
 name = "cremlyn"

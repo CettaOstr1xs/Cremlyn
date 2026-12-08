@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -25,11 +26,80 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
 const FALLBACK_GEMINI_MODEL: &str = "gemini-4-hydrogen";
 const INTERACTIONS_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1/interactions";
+const OPENAI_CHAT_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+const DEEPSEEK_CHAT_ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+const ANTHROPIC_MESSAGES_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
 const API_REVISION: &str = "2026-05-20";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 const WEB_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_DELAY_503: Duration = Duration::from_millis(1_500);
 const MAX_TOOL_ROUNDS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiProvider {
+    Gemini,
+    OpenAi,
+    Anthropic,
+    DeepSeek,
+}
+
+impl AiProvider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Google Gemini",
+            Self::OpenAi => "OpenAI ChatGPT",
+            Self::Anthropic => "Anthropic Claude",
+            Self::DeepSeek => "DeepSeek",
+        }
+    }
+
+    fn key_env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::OpenAi => &["OPENAI_API_KEY", "CHATGPT_API_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+        }
+    }
+
+    fn key_filenames(self) -> &'static [&'static str] {
+        match self {
+            Self::Gemini => &["gemini.key"],
+            Self::OpenAi => &["openai.key", "chatgpt.key"],
+            Self::Anthropic => &["anthropic.key", "claude.key"],
+            Self::DeepSeek => &["deepseek.key"],
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::Gemini => DEFAULT_GEMINI_MODEL,
+            Self::OpenAi => "gpt-4.1-mini",
+            Self::Anthropic => "claude-sonnet-4-20250514",
+            Self::DeepSeek => "deepseek-chat",
+        }
+    }
+}
+
+fn provider_for_model(model: &str) -> AiProvider {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("anthropic:") || lower.starts_with("claude") {
+        AiProvider::Anthropic
+    } else if lower.starts_with("deepseek") {
+        AiProvider::DeepSeek
+    } else if lower.starts_with("openai:")
+        || lower.starts_with("chatgpt")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        AiProvider::OpenAi
+    } else {
+        AiProvider::Gemini
+    }
+}
 
 const SYSTEM_INSTRUCTION: &str = "\
 You are Cremlyn AI, a full-capability general-purpose developer and Linux workstation \
@@ -105,6 +175,9 @@ pub struct PendingToolApproval {
     pub tools_so_far: Vec<ToolExecutionLog>,
     /// Total redactions applied so far in this turn.
     pub redactions_applied: usize,
+    /// Serialized message stack for stateless OpenAI / DeepSeek / Claude continuations.
+    #[serde(skip)]
+    pub continuation_messages: Option<Vec<Value>>,
 }
 
 /// Outcome of an agent turn: either a finished reply or a paused permission request.
@@ -185,9 +258,26 @@ pub struct AiModelPreset {
     pub key_ready: bool,
 }
 
-/// Return curated Google Gemini models available in Cremlyn along with live API-key readiness.
+/// Live key readiness and masked preview for an AI provider shown in Settings -> AI API Keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiProviderKeyStatus {
+    /// Stable lowercase identifier (`gemini`, `openai`, `anthropic`, `deepseek`).
+    pub id: &'static str,
+    /// Display name (`Google Gemini`, `OpenAI ChatGPT`, `Anthropic Claude`, `DeepSeek`).
+    pub label: &'static str,
+    /// Primary environment variable checked first.
+    pub env_hint: &'static str,
+    /// Local XDG key file path (`~/.config/cremlyn/<provider>.key`).
+    pub file_path: PathBuf,
+    /// Where the active key comes from (`Some("env")` or `Some("saved (0600)")`), if set.
+    pub source: Option<String>,
+    /// Masked preview (`AIza••••abcd` or `sk-p••••1234`); never exposes the full secret.
+    pub masked_preview: Option<String>,
+}
+
+/// Return curated Google Gemini presets for `/model` (use `[c]` custom ID for any ChatGPT/Claude/DeepSeek model).
 pub fn curated_ai_models() -> Vec<AiModelPreset> {
-    let has_gemini = resolve_api_key().is_some();
+    let has_gemini = resolve_key_for_provider(AiProvider::Gemini).is_some();
     vec![
         AiModelPreset {
             id: DEFAULT_GEMINI_MODEL,
@@ -216,22 +306,24 @@ pub fn curated_ai_models() -> Vec<AiModelPreset> {
     ]
 }
 
-/// Concrete synchronous HTTP client & tool-calling agent for the Google Gemini v1 Interactions API.
+/// Multi-provider synchronous AI client & tool-calling agent (Gemini, ChatGPT, Claude, DeepSeek).
 #[derive(Debug, Clone)]
 pub struct GeminiGateway {
+    provider: AiProvider,
     api_key: String,
     model: String,
     effort: AiEffort,
 }
 
 impl GeminiGateway {
-    /// Create a gateway using `GEMINI_API_KEY` / `GOOGLE_API_KEY` or `~/.config/cremlyn/gemini.key`.
+    /// Create a gateway for `model_override` (or auto-detect the first configured provider key).
     ///
-    /// Defaults to [`DEFAULT_GEMINI_MODEL`] (`gemini-3.5-flash-lite`) when no override is given.
+    /// Supports `GEMINI_API_KEY` (`~/.config/cremlyn/gemini.key`), `OPENAI_API_KEY` (`openai.key`),
+    /// `ANTHROPIC_API_KEY` (`anthropic.key` / `claude.key`), and `DEEPSEEK_API_KEY` (`deepseek.key`).
     ///
     /// # Errors
     ///
-    /// Returns [`CremlynError::Ai`] if no Gemini API key is configured.
+    /// Returns [`CremlynError::Ai`] if the required provider API key is missing.
     pub fn from_env(model_override: Option<&str>) -> Result<Self, CremlynError> {
         let explicit = model_override
             .map(str::trim)
@@ -245,19 +337,45 @@ impl GeminiGateway {
                     .filter(|s| !s.is_empty())
             });
 
-        let model = match explicit {
-            Some(req) => normalize_model(&req),
-            None => String::from(DEFAULT_GEMINI_MODEL),
+        let (model, provider) = match explicit {
+            Some(req) => {
+                let norm = normalize_model(&req);
+                let prov = provider_for_model(&norm);
+                (norm, prov)
+            }
+            None => {
+                let first_ready = [
+                    AiProvider::Gemini,
+                    AiProvider::OpenAi,
+                    AiProvider::Anthropic,
+                    AiProvider::DeepSeek,
+                ]
+                .into_iter()
+                .find(|&p| resolve_key_for_provider(p).is_some());
+                let prov = first_ready.unwrap_or(AiProvider::Gemini);
+                (String::from(prov.default_model()), prov)
+            }
         };
 
-        let api_key = resolve_api_key().ok_or_else(|| {
-            CremlynError::Ai(format!(
-                "missing Gemini API key for `{model}` — export GEMINI_API_KEY or save it to {}",
-                default_api_key_path().display()
-            ))
+        let api_key = resolve_key_for_provider(provider).ok_or_else(|| {
+            let env_hint = provider.key_env_vars().join(" / ");
+            let file_hint = provider_key_path(provider.key_filenames()[0]);
+            if explicit_missing_any_key(explicit_was_given(model_override)) {
+                CremlynError::Ai(format!(
+                    "no AI API key configured — export GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or DEEPSEEK_API_KEY (or save under {})",
+                    default_config_cremlyn_dir().display()
+                ))
+            } else {
+                CremlynError::Ai(format!(
+                    "missing {} API key for `{model}` — export {env_hint} or save it to {}",
+                    provider.label(),
+                    file_hint.display()
+                ))
+            }
         })?;
 
         Ok(Self {
+            provider,
             api_key,
             model,
             effort: AiEffort::default(),
@@ -363,14 +481,39 @@ impl GeminiGateway {
             context.text, prompt_clean.text
         );
 
-        self.drive_tool_loop(
-            json!(combined_input),
-            previous_interaction_id.map(ToString::to_string),
-            self.model.clone(),
-            Vec::new(),
-            redactions,
-            on_progress,
-        )
+        match self.provider {
+            AiProvider::Gemini => self.drive_tool_loop(
+                json!(combined_input),
+                previous_interaction_id.map(ToString::to_string),
+                self.model.clone(),
+                Vec::new(),
+                redactions,
+                on_progress,
+            ),
+            AiProvider::OpenAi | AiProvider::DeepSeek => {
+                let messages = vec![
+                    json!({ "role": "system", "content": SYSTEM_INSTRUCTION }),
+                    json!({ "role": "user", "content": combined_input }),
+                ];
+                self.drive_openai_tool_loop(
+                    messages,
+                    self.model.clone(),
+                    Vec::new(),
+                    redactions,
+                    on_progress,
+                )
+            }
+            AiProvider::Anthropic => {
+                let messages = vec![json!({ "role": "user", "content": combined_input })];
+                self.drive_anthropic_tool_loop(
+                    messages,
+                    self.model.clone(),
+                    Vec::new(),
+                    redactions,
+                    on_progress,
+                )
+            }
+        }
     }
 
     /// Resume a paused [`PendingToolApproval`] after the user presses Allow (`true`) or Deny (`false`).
@@ -451,22 +594,60 @@ impl GeminiGateway {
             )
         };
 
-        let continuation_input = json!([{
-            "type": "function_result",
-            "name": pending.tool_name,
-            "call_id": pending.call_id,
-            "is_error": is_error,
-            "result": [{ "type": "text", "text": result_json }]
-        }]);
+        match provider_for_model(&pending.model) {
+            AiProvider::Gemini => {
+                let continuation_input = json!([{
+                    "type": "function_result",
+                    "name": pending.tool_name,
+                    "call_id": pending.call_id,
+                    "is_error": is_error,
+                    "result": [{ "type": "text", "text": result_json }]
+                }]);
 
-        self.drive_tool_loop(
-            continuation_input,
-            Some(pending.interaction_id.clone()),
-            pending.model.clone(),
-            tools_used,
-            redactions,
-            on_progress,
-        )
+                self.drive_tool_loop(
+                    continuation_input,
+                    Some(pending.interaction_id.clone()),
+                    pending.model.clone(),
+                    tools_used,
+                    redactions,
+                    on_progress,
+                )
+            }
+            AiProvider::OpenAi | AiProvider::DeepSeek => {
+                let mut messages = pending.continuation_messages.clone().unwrap_or_default();
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": pending.call_id,
+                    "content": result_json,
+                }));
+                self.drive_openai_tool_loop(
+                    messages,
+                    pending.model.clone(),
+                    tools_used,
+                    redactions,
+                    on_progress,
+                )
+            }
+            AiProvider::Anthropic => {
+                let mut messages = pending.continuation_messages.clone().unwrap_or_default();
+                messages.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": pending.call_id,
+                        "content": result_json,
+                        "is_error": is_error,
+                    }]
+                }));
+                self.drive_anthropic_tool_loop(
+                    messages,
+                    pending.model.clone(),
+                    tools_used,
+                    redactions,
+                    on_progress,
+                )
+            }
+        }
     }
 
     fn drive_tool_loop(
@@ -540,6 +721,7 @@ impl GeminiGateway {
                         impact_preview,
                         tools_so_far: tools_used,
                         redactions_applied: redactions,
+                        continuation_messages: None,
                     }));
                 }
 
@@ -582,6 +764,425 @@ impl GeminiGateway {
             "agent reached maximum tool rounds without a final reply",
         )))
     }
+
+    fn drive_openai_tool_loop(
+        &self,
+        mut messages: Vec<Value>,
+        active_model: String,
+        mut tools_used: Vec<ToolExecutionLog>,
+        mut redactions: usize,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<AgentTurn, CremlynError> {
+        let endpoint = match self.provider {
+            AiProvider::DeepSeek => DEEPSEEK_CHAT_ENDPOINT,
+            _ => OPENAI_CHAT_ENDPOINT,
+        };
+        let agent = build_http_agent();
+        let tools_schema = openai_tools_schema();
+        let lower_model = active_model.to_ascii_lowercase();
+        let is_reasoning_o_series = lower_model.starts_with("o1")
+            || lower_model.starts_with("o3")
+            || lower_model.starts_with("o4");
+
+        for _round in 0..MAX_TOOL_ROUNDS {
+            let mut payload = json!({
+                "model": active_model,
+                "messages": messages,
+                "tools": tools_schema,
+            });
+            if is_reasoning_o_series && let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    String::from("reasoning_effort"),
+                    json!(self.effort.gemini_thinking_level()),
+                );
+            }
+
+            let response = agent
+                .post(endpoint)
+                .header("Authorization", &format!("Bearer {}", self.api_key))
+                .send_json(&payload)
+                .map_err(|err| CremlynError::Ai(format!("network request failed: {err}")));
+            let (status_code, body) = read_http_response(response?)?;
+            if !(200..300).contains(&status_code) {
+                return Err(format_provider_http_error(
+                    self.provider,
+                    status_code,
+                    &body,
+                ));
+            }
+
+            let parsed = parse_openai_response(&body)?;
+            if parsed.tool_calls.is_empty() {
+                return Ok(AgentTurn::Completed(AiReply {
+                    text: parsed.text,
+                    interaction_id: None,
+                    model: active_model,
+                    redactions_applied: redactions,
+                    tools_used,
+                }));
+            }
+
+            // Append the assistant message with its tool_calls before appending tool results.
+            messages.push(parsed.assistant_message);
+            let mut last_tool_note = String::new();
+
+            for call in parsed.tool_calls {
+                if is_mutating_tool(&call.name) {
+                    let (action_title, impact_preview) =
+                        preview_mutating_tool(&call.name, &call.arguments)?;
+                    return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
+                        interaction_id: String::new(),
+                        model: active_model,
+                        call_id: call.id,
+                        tool_name: call.name,
+                        arguments: call.arguments,
+                        action_title,
+                        impact_preview,
+                        tools_so_far: tools_used,
+                        redactions_applied: redactions,
+                        continuation_messages: Some(messages),
+                    }));
+                }
+
+                on_progress(&describe_tool_progress(&call.name, &call.arguments));
+                let (text_out, summary) =
+                    run_readonly_tool_safely(&call.name, &call.arguments, &mut redactions);
+                last_tool_note = format!("{} ({summary})", call.name);
+                tools_used.push(ToolExecutionLog {
+                    tool: call.name.clone(),
+                    summary,
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": text_out,
+                }));
+            }
+
+            on_progress(&format!(
+                "Synthesizing reply with {} from {last_tool_note}...",
+                short_model_name(&active_model)
+            ));
+        }
+
+        Err(CremlynError::Ai(String::from(
+            "agent reached maximum tool rounds without a final reply",
+        )))
+    }
+
+    fn drive_anthropic_tool_loop(
+        &self,
+        mut messages: Vec<Value>,
+        active_model: String,
+        mut tools_used: Vec<ToolExecutionLog>,
+        mut redactions: usize,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<AgentTurn, CremlynError> {
+        let agent = build_http_agent();
+        let tools_schema = anthropic_tools_schema();
+
+        for _round in 0..MAX_TOOL_ROUNDS {
+            let payload = json!({
+                "model": active_model,
+                "max_tokens": 4096,
+                "system": SYSTEM_INSTRUCTION,
+                "messages": messages,
+                "tools": tools_schema,
+            });
+
+            let response = agent
+                .post(ANTHROPIC_MESSAGES_ENDPOINT)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .send_json(&payload)
+                .map_err(|err| CremlynError::Ai(format!("network request failed: {err}")));
+            let (status_code, body) = read_http_response(response?)?;
+            if !(200..300).contains(&status_code) {
+                return Err(format_provider_http_error(
+                    self.provider,
+                    status_code,
+                    &body,
+                ));
+            }
+
+            let parsed = parse_anthropic_response(&body)?;
+            if parsed.tool_calls.is_empty() {
+                return Ok(AgentTurn::Completed(AiReply {
+                    text: parsed.text,
+                    interaction_id: None,
+                    model: active_model,
+                    redactions_applied: redactions,
+                    tools_used,
+                }));
+            }
+
+            messages.push(json!({
+                "role": "assistant",
+                "content": parsed.assistant_content,
+            }));
+
+            let mut tool_results = Vec::new();
+            let mut last_tool_note = String::new();
+
+            for call in parsed.tool_calls {
+                if is_mutating_tool(&call.name) {
+                    let (action_title, impact_preview) =
+                        preview_mutating_tool(&call.name, &call.arguments)?;
+                    return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
+                        interaction_id: String::new(),
+                        model: active_model,
+                        call_id: call.id,
+                        tool_name: call.name,
+                        arguments: call.arguments,
+                        action_title,
+                        impact_preview,
+                        tools_so_far: tools_used,
+                        redactions_applied: redactions,
+                        continuation_messages: Some(messages),
+                    }));
+                }
+
+                on_progress(&describe_tool_progress(&call.name, &call.arguments));
+                let (text_out, summary, is_error) =
+                    run_readonly_tool_with_status(&call.name, &call.arguments, &mut redactions);
+                last_tool_note = format!("{} ({summary})", call.name);
+                tools_used.push(ToolExecutionLog {
+                    tool: call.name.clone(),
+                    summary,
+                });
+                tool_results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": call.id,
+                    "content": text_out,
+                    "is_error": is_error,
+                }));
+            }
+
+            on_progress(&format!(
+                "Synthesizing reply with {} from {last_tool_note}...",
+                short_model_name(&active_model)
+            ));
+            messages.push(json!({
+                "role": "user",
+                "content": tool_results,
+            }));
+        }
+
+        Err(CremlynError::Ai(String::from(
+            "agent reached maximum tool rounds without a final reply",
+        )))
+    }
+}
+
+fn build_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(HTTP_TIMEOUT))
+        .http_status_as_error(false)
+        .build();
+    config.into()
+}
+
+fn read_http_response(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<(u16, String), CremlynError> {
+    let status_code = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| CremlynError::Ai(format!("failed to read response body: {err}")))?;
+    Ok((status_code, body))
+}
+
+fn format_provider_http_error(provider: AiProvider, status_code: u16, body: &str) -> CremlynError {
+    let detail =
+        extract_api_error(body).unwrap_or_else(|| body.chars().take(200).collect::<String>());
+    let env_name = provider.key_env_vars()[0];
+    let hint = match status_code {
+        401 | 403 => format!(" (check {env_name} permissions)"),
+        429 => String::from(" (rate limit reached — try again shortly)"),
+        _ => String::new(),
+    };
+    CremlynError::Ai(format!(
+        "{} HTTP {status_code}: {detail}{hint}",
+        provider.label()
+    ))
+}
+
+fn run_readonly_tool_safely(
+    name: &str,
+    arguments: &Value,
+    redactions: &mut usize,
+) -> (String, String) {
+    let (text, summary, _) = run_readonly_tool_with_status(name, arguments, redactions);
+    (text, summary)
+}
+
+fn run_readonly_tool_with_status(
+    name: &str,
+    arguments: &Value,
+    redactions: &mut usize,
+) -> (String, String, bool) {
+    match execute_readonly_tool(name, arguments) {
+        Ok((summary, raw_output)) => {
+            let clean = redact_secrets(&raw_output);
+            *redactions += clean.redactions;
+            (clean.text, summary, false)
+        }
+        Err(err) => (format!("Tool error: {err}"), format!("error: {err}"), true),
+    }
+}
+
+fn openai_tools_schema() -> Value {
+    let decls = tool_declarations();
+    let items: Vec<Value> = decls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.get("name").cloned().unwrap_or_else(|| json!("")),
+                    "description": tool.get("description").cloned().unwrap_or_else(|| json!("")),
+                    "parameters": tool.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                }
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+fn anthropic_tools_schema() -> Value {
+    let decls = tool_declarations();
+    let items: Vec<Value> = decls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            json!({
+                "name": tool.get("name").cloned().unwrap_or_else(|| json!("")),
+                "description": tool.get("description").cloned().unwrap_or_else(|| json!("")),
+                "input_schema": tool.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+struct OpenAiParsedTurn {
+    text: String,
+    assistant_message: Value,
+    tool_calls: Vec<ParsedFunctionCall>,
+}
+
+fn parse_openai_response(body: &str) -> Result<OpenAiParsedTurn, CremlynError> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|e| CremlynError::Ai(format!("invalid Chat Completions JSON response: {e}")))?;
+    let message = root
+        .pointer("/choices/0/message")
+        .cloned()
+        .ok_or_else(|| CremlynError::Ai(String::from("missing choices[0].message in response")))?;
+
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_1")
+                .to_string();
+            let raw_args = call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let arguments = serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+            tool_calls.push(ParsedFunctionCall {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+    }
+
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .map(|s| strip_emojis(s.trim()))
+        .unwrap_or_default();
+
+    if tool_calls.is_empty() && text.is_empty() {
+        return Err(CremlynError::Ai(String::from(
+            "model returned an empty message response",
+        )));
+    }
+
+    Ok(OpenAiParsedTurn {
+        text,
+        assistant_message: message,
+        tool_calls,
+    })
+}
+
+struct AnthropicParsedTurn {
+    text: String,
+    assistant_content: Value,
+    tool_calls: Vec<ParsedFunctionCall>,
+}
+
+fn parse_anthropic_response(body: &str) -> Result<AnthropicParsedTurn, CremlynError> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|e| CremlynError::Ai(format!("invalid Anthropic JSON response: {e}")))?;
+    let content = root.get("content").cloned().ok_or_else(|| {
+        CremlynError::Ai(String::from("missing content array in Claude response"))
+    })?;
+
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    if let Some(blocks) = content.as_array() {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_parts.push(t);
+                    }
+                }
+                Some("tool_use") => {
+                    if let Some(name) = block.get("name").and_then(Value::as_str) {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("toolu_1")
+                            .to_string();
+                        let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        tool_calls.push(ParsedFunctionCall {
+                            id,
+                            name: name.to_string(),
+                            arguments,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let text = strip_emojis(text_parts.join("").trim());
+    if tool_calls.is_empty() && text.is_empty() {
+        return Err(CremlynError::Ai(String::from(
+            "Claude returned an empty response",
+        )));
+    }
+
+    Ok(AnthropicParsedTurn {
+        text,
+        assistant_content: content,
+        tool_calls,
+    })
 }
 
 fn short_model_name(model: &str) -> &str {
@@ -1518,6 +2119,11 @@ fn is_blocked_secret_path(path: &Path) -> bool {
     if lower.starts_with("/etc/shadow")
         || lower.starts_with("/etc/gshadow")
         || lower.contains("/.config/cremlyn/gemini.key")
+        || lower.contains("/.config/cremlyn/openai.key")
+        || lower.contains("/.config/cremlyn/chatgpt.key")
+        || lower.contains("/.config/cremlyn/anthropic.key")
+        || lower.contains("/.config/cremlyn/claude.key")
+        || lower.contains("/.config/cremlyn/deepseek.key")
         || lower.contains("/.config/cremlyn/remotes.json")
         || lower.contains("/.config/filezilla/sitemanager.xml")
         || lower.contains("/.ssh/id_")
@@ -2426,25 +3032,39 @@ fn send_interaction(
     Ok((status_code, body))
 }
 
-/// Default XDG config path for storing a local Gemini API key (`~/.config/cremlyn/gemini.key`).
-pub fn default_api_key_path() -> PathBuf {
+fn explicit_was_given(model_override: Option<&str>) -> bool {
+    model_override.is_some_and(|s| !s.trim().is_empty())
+        || env::var("CREMLYN_AI_MODEL")
+            .or_else(|_| env::var("CREMLYN_GEMINI_MODEL"))
+            .is_ok_and(|s| !s.trim().is_empty())
+}
+
+fn explicit_missing_any_key(was_explicit: bool) -> bool {
+    !was_explicit
+        && resolve_key_for_provider(AiProvider::Gemini).is_none()
+        && resolve_key_for_provider(AiProvider::OpenAi).is_none()
+        && resolve_key_for_provider(AiProvider::Anthropic).is_none()
+        && resolve_key_for_provider(AiProvider::DeepSeek).is_none()
+}
+
+fn default_config_cremlyn_dir() -> PathBuf {
     if let Ok(xdg_cfg) = env::var("XDG_CONFIG_HOME")
         && !xdg_cfg.is_empty()
     {
-        return PathBuf::from(xdg_cfg).join("cremlyn").join("gemini.key");
+        return PathBuf::from(xdg_cfg).join("cremlyn");
     }
     if let Some(home) = env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("cremlyn")
-            .join("gemini.key");
+        return PathBuf::from(home).join(".config").join("cremlyn");
     }
-    PathBuf::from("gemini.key")
+    PathBuf::from(".")
 }
 
-/// Resolve the Gemini API key from environment variables or `~/.config/cremlyn/gemini.key`.
-pub fn resolve_api_key() -> Option<String> {
-    for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+fn provider_key_path(filename: &str) -> PathBuf {
+    default_config_cremlyn_dir().join(filename)
+}
+
+fn resolve_key_for_provider(provider: AiProvider) -> Option<String> {
+    for var in provider.key_env_vars() {
         if let Ok(val) = env::var(var) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
@@ -2452,27 +3072,188 @@ pub fn resolve_api_key() -> Option<String> {
             }
         }
     }
-    let key_path = default_api_key_path();
-    fs::read_to_string(key_path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    for file in provider.key_filenames() {
+        let key_path = provider_key_path(file);
+        if let Ok(raw) = fs::read_to_string(key_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
-/// Resolve the configured Gemini model name, upgrading deprecated models to [`DEFAULT_GEMINI_MODEL`].
+/// Default XDG config path for storing a local Gemini API key (`~/.config/cremlyn/gemini.key`).
+pub fn default_api_key_path() -> PathBuf {
+    provider_key_path("gemini.key")
+}
+
+/// Inspect configured API keys across Gemini, OpenAI (ChatGPT), Anthropic (Claude), and DeepSeek.
+///
+/// Never exposes plaintext secret values; returns only source metadata and masked previews.
+#[must_use]
+pub fn list_ai_provider_keys() -> Vec<AiProviderKeyStatus> {
+    [
+        ("gemini", AiProvider::Gemini),
+        ("openai", AiProvider::OpenAi),
+        ("anthropic", AiProvider::Anthropic),
+        ("deepseek", AiProvider::DeepSeek),
+    ]
+    .into_iter()
+    .map(|(id, provider)| {
+        let primary_file = provider_key_path(provider.key_filenames()[0]);
+        let mut source = None;
+        let mut preview = None;
+
+        for var in provider.key_env_vars() {
+            if let Ok(val) = env::var(var)
+                && !val.trim().is_empty()
+            {
+                source = Some(format!("env ({var})"));
+                preview = Some(mask_key_preview(val.trim()));
+                break;
+            }
+        }
+        if source.is_none() {
+            for fname in provider.key_filenames() {
+                let p = provider_key_path(fname);
+                if let Ok(raw) = fs::read_to_string(&p)
+                    && !raw.trim().is_empty()
+                {
+                    source = Some(String::from("saved (0600)"));
+                    preview = Some(mask_key_preview(raw.trim()));
+                    break;
+                }
+            }
+        }
+
+        AiProviderKeyStatus {
+            id,
+            label: provider.label(),
+            env_hint: provider.key_env_vars()[0],
+            file_path: primary_file,
+            source,
+            masked_preview: preview,
+        }
+    })
+    .collect()
+}
+
+/// Save a provider API key (`gemini`, `openai`, `anthropic`, `deepseek`) with `0600` file permissions.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Ai`] on unknown provider/empty key or [`CremlynError::Io`] on write failure.
+pub fn save_ai_provider_key(provider_id: &str, raw_key: &str) -> Result<PathBuf, CremlynError> {
+    save_ai_provider_key_in(&default_config_cremlyn_dir(), provider_id, raw_key)
+}
+
+fn save_ai_provider_key_in(
+    config_dir: &Path,
+    provider_id: &str,
+    raw_key: &str,
+) -> Result<PathBuf, CremlynError> {
+    let provider = parse_provider_id(provider_id)?;
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Err(CremlynError::Ai(String::from("API key cannot be empty")));
+    }
+    fs::create_dir_all(config_dir)?;
+    let target = config_dir.join(provider.key_filenames()[0]);
+    fs::write(&target, format!("{trimmed}\n"))?;
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(&target, perms)?;
+    Ok(target)
+}
+
+/// Remove a saved local `.key` file for `provider_id`, returning `true` if a file was deleted.
+///
+/// # Errors
+///
+/// Returns [`CremlynError::Ai`] on unknown provider or [`CremlynError::Io`] on delete failure.
+pub fn remove_ai_provider_key(provider_id: &str) -> Result<bool, CremlynError> {
+    remove_ai_provider_key_in(&default_config_cremlyn_dir(), provider_id)
+}
+
+fn remove_ai_provider_key_in(config_dir: &Path, provider_id: &str) -> Result<bool, CremlynError> {
+    let provider = parse_provider_id(provider_id)?;
+    let mut removed = false;
+    for fname in provider.key_filenames() {
+        let path = config_dir.join(fname);
+        if path.is_file() {
+            fs::remove_file(&path)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+fn parse_provider_id(raw: &str) -> Result<AiProvider, CremlynError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "google" => Ok(AiProvider::Gemini),
+        "openai" | "chatgpt" => Ok(AiProvider::OpenAi),
+        "anthropic" | "claude" => Ok(AiProvider::Anthropic),
+        "deepseek" => Ok(AiProvider::DeepSeek),
+        other => Err(CremlynError::Ai(format!("unknown AI provider `{other}`"))),
+    }
+}
+
+fn mask_key_preview(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return String::from("••••••••");
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+/// Resolve any configured AI API key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`).
+pub fn resolve_api_key() -> Option<String> {
+    [
+        AiProvider::Gemini,
+        AiProvider::OpenAi,
+        AiProvider::Anthropic,
+        AiProvider::DeepSeek,
+    ]
+    .into_iter()
+    .find_map(resolve_key_for_provider)
+}
+
+/// Normalize model IDs and shorthand aliases across Gemini, ChatGPT, Claude, and DeepSeek.
 pub fn normalize_model(requested: &str) -> String {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
         return String::from(DEFAULT_GEMINI_MODEL);
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("openai:")
+        .or_else(|| trimmed.strip_prefix("chatgpt:"))
+        .or_else(|| trimmed.strip_prefix("anthropic:"))
+        .or_else(|| trimmed.strip_prefix("claude:"))
+        .or_else(|| trimmed.strip_prefix("deepseek:"))
+        .or_else(|| trimmed.strip_prefix("gemini:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = stripped.to_ascii_lowercase();
+    match lower.as_str() {
+        "gemini" => return String::from(DEFAULT_GEMINI_MODEL),
+        "chatgpt" | "openai" | "gpt" | "gpt-4" => return String::from("gpt-4.1-mini"),
+        "claude" | "anthropic" | "sonnet" => return String::from("claude-sonnet-4-20250514"),
+        "haiku" => return String::from("claude-3-5-haiku-latest"),
+        "opus" => return String::from("claude-opus-4-20250514"),
+        "deepseek" | "ds" => return String::from("deepseek-chat"),
+        "deepseek-r1" | "r1" => return String::from("deepseek-reasoner"),
+        _ => {}
+    }
     if lower.starts_with("gemini-1.5")
         || lower.starts_with("gemini-2.0")
         || lower.starts_with("gemini-2.5")
     {
         return String::from(DEFAULT_GEMINI_MODEL);
     }
-    trimmed.to_string()
+    stripped.to_string()
 }
 
 /// Build a concise, curated, secret-redacted diagnostic bundle from live vitals & SQLite history.
@@ -2658,7 +3439,9 @@ fn redact_token(token: &str) -> (String, usize) {
     if let Some((sep_idx, sep_ch)) = find_secret_kv_separator(&current) {
         let key = &current[..sep_idx];
         let val = &current[sep_idx + 1..];
-        if !val.is_empty() && is_sensitive_key(key) {
+        let val_trimmed =
+            val.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if !val.is_empty() && (is_sensitive_key(key) || looks_like_api_key(val_trimmed)) {
             return (format!("{key}{sep_ch}[REDACTED]"), 1);
         }
     }
@@ -3016,6 +3799,16 @@ safe CPU 12.4% port :5432
         assert_eq!(normalize_model("gemini-2.5-flash"), DEFAULT_GEMINI_MODEL);
         assert_eq!(normalize_model("gemini-1.5-pro"), DEFAULT_GEMINI_MODEL);
         assert_eq!(normalize_model("gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(normalize_model("chatgpt"), "gpt-4.1-mini");
+        assert_eq!(normalize_model("claude"), "claude-sonnet-4-20250514");
+        assert_eq!(normalize_model("deepseek"), "deepseek-chat");
+        assert_eq!(provider_for_model("gpt-4.1-mini"), AiProvider::OpenAi);
+        assert_eq!(
+            provider_for_model("claude-sonnet-4-20250514"),
+            AiProvider::Anthropic
+        );
+        assert_eq!(provider_for_model("deepseek-chat"), AiProvider::DeepSeek);
+        assert_eq!(provider_for_model(DEFAULT_GEMINI_MODEL), AiProvider::Gemini);
         assert_eq!(
             strip_emojis("🚀 Build passed! ✅ Check ⚠️ warnings 🎉"),
             "Build passed! Check warnings"
@@ -3074,6 +3867,15 @@ safe CPU 12.4% port :5432
             "/home/u/.config/cremlyn/gemini.key"
         )));
         assert!(is_blocked_secret_path(Path::new(
+            "/home/u/.config/cremlyn/openai.key"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/u/.config/cremlyn/anthropic.key"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/u/.config/cremlyn/deepseek.key"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
             "/home/u/.config/cremlyn/remotes.json"
         )));
         assert!(is_blocked_secret_path(Path::new(
@@ -3114,5 +3916,47 @@ safe CPU 12.4% port :5432
         assert_eq!(parsed[0].0, "Ponytail Skill");
         assert_eq!(parsed[0].1, "https://github.com/foo/ponytail");
         assert!(parsed[0].2.contains("Minimalist coding skill"));
+    }
+
+    #[test]
+    fn openai_deepseek_and_anthropic_parsers_handle_text_tool_calls_and_secret_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // OpenAI / DeepSeek response with tool_call
+        let oai_tool = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_9","type":"function","function":{"name":"list_projects","arguments":"{}"}}]}}]}"#;
+        let oai_parsed = parse_openai_response(oai_tool)?;
+        assert_eq!(oai_parsed.tool_calls.len(), 1);
+        assert_eq!(oai_parsed.tool_calls[0].name, "list_projects");
+
+        // Anthropic response with tool_use block
+        let claude_tool = r#"{"content":[{"type":"text","text":"Checking system..."},{"type":"tool_use","id":"toolu_1","name":"check_system_updates","input":{}}]}"#;
+        let claude_parsed = parse_anthropic_response(claude_tool)?;
+        assert_eq!(claude_parsed.tool_calls.len(), 1);
+        assert_eq!(claude_parsed.tool_calls[0].id, "toolu_1");
+        assert_eq!(claude_parsed.tool_calls[0].name, "check_system_updates");
+
+        // Secret scrubbing covers OpenAI sk-proj-, Anthropic sk-ant-, and DeepSeek sk- tokens
+        let scrubbed = redact_secrets(
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnop claude=sk-ant-api03-1234567890abcd ds=sk-1234567890abcdef12",
+        );
+        assert!(!scrubbed.text.contains("abcdefghijklmnop"));
+        assert!(!scrubbed.text.contains("1234567890abcd"));
+        assert!(!scrubbed.text.contains("1234567890abcdef12"));
+
+        // Save + 0600 chmod + mask + remove AI provider key helpers
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let cfg_dir = env::temp_dir().join(format!("cremlyn-aikeys-{nanos}"));
+        let saved_path = save_ai_provider_key_in(&cfg_dir, "openai", "sk-proj-testkey1234567890")?;
+        let mode = fs::metadata(&saved_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            mask_key_preview("sk-proj-testkey1234567890"),
+            "sk-p••••7890"
+        );
+        assert!(remove_ai_provider_key_in(&cfg_dir, "openai")?);
+        assert!(!saved_path.exists());
+        let _ = fs::remove_dir_all(&cfg_dir);
+        Ok(())
     }
 }

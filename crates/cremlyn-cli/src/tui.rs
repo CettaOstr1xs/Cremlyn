@@ -8,30 +8,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use cremlyn_core::{
-    AgentTurn, AiEffort, AiModelPreset, AlertConfig, AlertFinding, AutoSnapshotOutcome,
-    BloatCleanReport, BloatScan, BottleneckKind, BottleneckReport, ChatSessionSummary,
-    ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, DbCheckResult, GeminiGateway,
-    GitActionReport, GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot,
-    HistoryReport, HistoryStore, ListeningPort, LiveCollector, LocalhostPreset, ManagedDevServer,
-    PendingToolApproval, ProcessDetail, ProcessInfo, ProjectDbConfig, ProjectInfo, PullReport,
-    RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource,
-    RemoteTarget, ResolvedRemote, SavedDbProfile, SavedLocalhostProfile, SyncActivityKind,
-    SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus, UploadReport,
-    add_remote_ignore_pattern, apply_db_config_to_env, build_diagnostic_context, clean_bloat,
-    curated_ai_models, default_api_key_path, default_db_path, default_systemd_user_dir,
-    default_workspace_root, default_workspaces_config_path, detect_localhost_presets,
-    detect_project_db_config, diagnose_bottleneck, diff_git_repo, diff_remote,
-    discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh, expand_tilde,
-    git_commit_paths, git_pull_repo, git_push_repo, infer_port_from_args, inspect_process,
-    list_subdirectories, load_alert_config, load_db_profiles, load_localhost_profiles,
-    load_theme_name, load_workspace_roots, matches_remote_ignore, new_chat_session_id,
-    normalize_model, open_url_in_browser, parse_command_tokens, plan_refresh,
-    preview_git_file_diff, preview_remote_file_diff, pull_remote_changes, read_podman_logs,
-    read_unit_journal_logs, reset_failed_user_unit, resolve_api_key, restart_user_unit,
-    save_alert_config, save_db_profile, save_localhost_profile, save_remote_link, save_theme_name,
-    save_workspace_roots, scan_bloat, scan_workspaces, send_desktop_notification,
-    stop_podman_container, terminate_process, test_db_connection, throttle_process, timer_status,
-    upload_pending,
+    AgentTurn, AiEffort, AiModelPreset, AiProviderKeyStatus, AlertConfig, AlertFinding,
+    AutoSnapshotOutcome, BloatCleanReport, BloatScan, BottleneckKind, BottleneckReport,
+    ChatSessionSummary, ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, DbCheckResult,
+    GeminiGateway, GitActionReport, GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector,
+    GpuSnapshot, HistoryReport, HistoryStore, ListeningPort, LiveCollector, LocalhostPreset,
+    ManagedDevServer, PendingToolApproval, ProcessDetail, ProcessInfo, ProjectDbConfig,
+    ProjectInfo, PullReport, RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth,
+    RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote, SavedDbProfile,
+    SavedLocalhostProfile, SyncActivityKind, SyncActivityRecord, SyncDiffReport, SyncItem,
+    SyncItemKind, SystemStatus, UploadReport, add_remote_ignore_pattern, apply_db_config_to_env,
+    build_diagnostic_context, clean_bloat, curated_ai_models, default_api_key_path,
+    default_db_path, default_systemd_user_dir, default_workspace_root,
+    default_workspaces_config_path, detect_localhost_presets, detect_project_db_config,
+    diagnose_bottleneck, diff_git_repo, diff_remote, discover_all_remotes, discover_project_remote,
+    evaluate_alerts, execute_refresh, expand_tilde, git_commit_paths, git_pull_repo, git_push_repo,
+    infer_port_from_args, inspect_process, list_ai_provider_keys, list_subdirectories,
+    load_alert_config, load_db_profiles, load_localhost_profiles, load_theme_name,
+    load_workspace_roots, matches_remote_ignore, new_chat_session_id, normalize_model,
+    open_url_in_browser, parse_command_tokens, plan_refresh, preview_git_file_diff,
+    preview_remote_file_diff, pull_remote_changes, read_podman_logs, read_unit_journal_logs,
+    remove_ai_provider_key, reset_failed_user_unit, resolve_api_key, restart_user_unit,
+    save_ai_provider_key, save_alert_config, save_db_profile, save_localhost_profile,
+    save_remote_link, save_theme_name, save_workspace_roots, scan_bloat, scan_workspaces,
+    send_desktop_notification, stop_podman_container, terminate_process, test_db_connection,
+    throttle_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -700,6 +701,12 @@ enum Overlay {
         editing: bool,
         pending_env_confirm: bool,
     },
+    AiKeys {
+        providers: Vec<AiProviderKeyStatus>,
+        selected: usize,
+        key_input: Option<String>,
+        return_to_settings: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -777,6 +784,7 @@ enum PaletteTarget {
     OpenFlightRecorder,
     OpenHelp,
     OpenWorkspaces,
+    OpenAiKeys,
     OpenLocalhostCurrent,
     OpenDatabaseCurrent,
     AiSlash(&'static str),
@@ -2010,6 +2018,7 @@ impl App {
             PaletteTarget::OpenFlightRecorder => self.open_flight_recorder(),
             PaletteTarget::OpenHelp => self.overlay = Overlay::Help,
             PaletteTarget::OpenWorkspaces => self.open_workspace_picker(),
+            PaletteTarget::OpenAiKeys => self.open_ai_keys_overlay(false),
             PaletteTarget::AiSlash(cmd) => {
                 self.switch_right_tab(RightTab::AiChat, store);
                 self.chat_input = cmd.to_string();
@@ -3466,6 +3475,20 @@ impl App {
         };
     }
 
+    fn open_ai_keys_overlay(&mut self, return_to_settings: bool) {
+        self.overlay = Overlay::AiKeys {
+            providers: list_ai_provider_keys(),
+            selected: 0,
+            key_input: None,
+            return_to_settings,
+        };
+    }
+
+    fn refresh_chat_key_status(&mut self) {
+        self.chat_has_key =
+            GeminiGateway::from_env(Some(&self.chat_model)).is_ok() || resolve_api_key().is_some();
+    }
+
     fn apply_model_selection(&mut self, raw: &str) {
         let chosen = normalize_model(raw);
         self.chat_model = chosen.clone();
@@ -3651,7 +3674,7 @@ impl App {
 
         let prompt = if raw.eq_ignore_ascii_case("/diag") {
             String::from(
-                "Diagnose my Fedora workstation health right now. Highlight any memory, swap, \
+                "Diagnose my Linux workstation health right now. Highlight any memory, swap, \
                  CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
             )
         } else {
@@ -6209,14 +6232,14 @@ fn handle_key(
                 }
                 _ => match cur_tab {
                     SettingsTab::General => {
-                        let mut row = (*selected_row).min(7);
+                        let mut row = (*selected_row).min(8);
                         match code {
                             KeyCode::Up | KeyCode::Char('k') => {
                                 row = row.saturating_sub(1);
                                 *selected_row = row;
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
-                                row = (row + 1).min(7);
+                                row = (row + 1).min(8);
                                 *selected_row = row;
                             }
                             KeyCode::Left
@@ -6262,12 +6285,15 @@ fn handle_key(
                                         app.open_model_picker();
                                     }
                                     5 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                                        app.open_alerts_overlay();
+                                        app.open_ai_keys_overlay(true);
                                     }
                                     6 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                                        app.open_alerts_overlay();
+                                    }
+                                    7 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
                                         app.open_workspace_picker();
                                     }
-                                    7 => {
+                                    8 => {
                                         *tab = SettingsTab::Appearance;
                                         let preview =
                                             ThemeId::ALL[(*theme_idx) % ThemeId::ALL.len()];
@@ -6569,6 +6595,99 @@ fn handle_key(
                         app.set_toast("✓ Reloaded auto-detected project DB config", false);
                     } else {
                         app.set_toast("No .env / PHP DB config found to reload", false);
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        Overlay::AiKeys {
+            providers,
+            selected,
+            key_input,
+            return_to_settings,
+        } => {
+            if let Some(buf) = key_input.as_mut() {
+                match code {
+                    KeyCode::Esc => {
+                        *key_input = None;
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Enter => {
+                        if let Some(prov) = providers.get(*selected) {
+                            let id = prov.id;
+                            let label = prov.label;
+                            let trimmed = buf.trim().to_string();
+                            match save_ai_provider_key(id, &trimmed) {
+                                Ok(saved_path) => {
+                                    *key_input = None;
+                                    *providers = list_ai_provider_keys();
+                                    app.refresh_chat_key_status();
+                                    app.set_toast(
+                                        format!(
+                                            "✓ Saved {label} API key to {}",
+                                            compact_home_path(&saved_path)
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_toast(format!("▲ {err}"), true);
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        buf.push(ch);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            let len = providers.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if *return_to_settings {
+                        app.overlay = Overlay::Settings {
+                            tab: SettingsTab::General,
+                            selected_row: 5,
+                            theme_idx: app.saved_theme.index(),
+                        };
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    *selected = (*selected + 1).min(len - 1);
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char(' ') => {
+                    *key_input = Some(String::new());
+                }
+                KeyCode::Char('x') => {
+                    if let Some(prov) = providers.get(*selected) {
+                        let id = prov.id;
+                        let label = prov.label;
+                        match remove_ai_provider_key(id) {
+                            Ok(true) => {
+                                *providers = list_ai_provider_keys();
+                                app.refresh_chat_key_status();
+                                app.set_toast(format!("✓ Removed saved {label} key file"), false);
+                            }
+                            Ok(false) => {
+                                app.set_toast(
+                                    format!("No saved {label} key file to remove"),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                app.set_toast(format!("▲ {err}"), true);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -7065,6 +7184,16 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             editing,
             pending_env_confirm,
         );
+    } else if let Overlay::AiKeys {
+        ref providers,
+        selected,
+        ref key_input,
+        ..
+    } = app.overlay
+    {
+        let providers = providers.clone();
+        let key_input = key_input.clone();
+        draw_ai_keys_overlay(frame, area, &providers, selected, key_input.as_deref());
     } else {
         match &mut app.overlay {
             Overlay::None => {}
@@ -7283,7 +7412,8 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
             Overlay::PauseMenu { .. }
             | Overlay::Settings { .. }
             | Overlay::Localhost { .. }
-            | Overlay::DatabaseConfig { .. } => {}
+            | Overlay::DatabaseConfig { .. }
+            | Overlay::AiKeys { .. } => {}
         }
     }
 
@@ -10112,7 +10242,7 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " — web, code, files & Fedora.",
+                " — web, code, files & Linux.",
                 Style::default().fg(palette().sage),
             ),
         ]));
@@ -10186,21 +10316,26 @@ fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
             lines.push(Line::raw(""));
             lines.push(Line::from(vec![
                 Span::styled(
-                    "  ▲ No Gemini API key detected: ",
+                    "  ▲ No AI API key detected: ",
                     Style::default().fg(palette().amber),
                 ),
                 Span::styled(
-                    "export GEMINI_API_KEY=...",
+                    "export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY",
                     Style::default().fg(palette().butter),
                 ),
             ]));
             lines.push(Line::from(vec![
+                Span::styled("    or save keys to ", Style::default().fg(palette().sage)),
                 Span::styled(
-                    "    or save your key to ",
-                    Style::default().fg(palette().sage),
-                ),
-                Span::styled(
-                    default_api_key_path().display().to_string(),
+                    default_api_key_path().parent().map_or_else(
+                        || String::from("~/.config/cremlyn/{gemini,openai,anthropic,deepseek}.key"),
+                        |dir| {
+                            format!(
+                                "{}/{{gemini,openai,anthropic,deepseek}}.key",
+                                compact_home_path(dir)
+                            )
+                        },
+                    ),
                     Style::default().fg(palette().butter),
                 ),
             ]));
@@ -13719,7 +13854,11 @@ fn draw_settings_overlay(
                 SortMode::Cpu => "CPU",
                 SortMode::Io => "Disk IO",
             };
-            let rows: [(&str, String, &str); 8] = [
+            let configured_keys = list_ai_provider_keys()
+                .iter()
+                .filter(|k| k.source.is_some())
+                .count();
+            let rows: [(&str, String, &str); 9] = [
                 (
                     "Refresh Interval",
                     format!("◀ {}ms ▶", SPEED_PRESETS_MS[app.speed_idx]),
@@ -13742,12 +13881,17 @@ fn draw_settings_overlay(
                 (
                     "AI Reasoning Effort",
                     format!("◀ {} ▶", app.chat_effort.label()),
-                    "Thinking budget for Gemini workstation diagnostics in the AI Chat tab.",
+                    "Thinking budget for workstation diagnostics in the AI Chat tab.",
                 ),
                 (
                     "AI Model",
                     format!("{}  [Enter]", app.chat_model),
-                    "Choose a curated Gemini model preset or enter a custom model ID.",
+                    "Choose a Gemini preset or enter any Gemini / ChatGPT / Claude / DeepSeek model ID.",
+                ),
+                (
+                    "Set Up AI API Keys",
+                    format!("{configured_keys}/4 ready  [Enter]"),
+                    "Save or remove Gemini, ChatGPT (OpenAI), Claude (Anthropic), and DeepSeek API keys (0600).",
                 ),
                 (
                     "Threshold Alerts",
@@ -14178,7 +14322,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         section("AI CHAT (4)"),
         row("/diag", "Analyze live system state"),
         row("/preview", "Inspect redacted payload"),
-        row("/model", "Switch Gemini model"),
+        row("/model", "Switch AI model"),
         row("/effort", "Set reasoning effort"),
         row("/new", "Start fresh thread"),
         row("/history", "Browse saved threads"),
@@ -14932,6 +15076,14 @@ fn build_filtered_palette_items(
             label: String::from("Manage Watched Project Folders"),
             hint: "f",
             target: PaletteTarget::OpenWorkspaces,
+        },
+        PaletteItem {
+            category: "AI",
+            label: String::from(
+                "Settings: Set Up AI API Keys (Gemini / ChatGPT / Claude / DeepSeek)",
+            ),
+            hint: "Esc",
+            target: PaletteTarget::OpenAiKeys,
         },
         PaletteItem {
             category: "AI",
@@ -16047,6 +16199,140 @@ fn draw_link_remote_overlay(
     frame.render_stateful_widget(table, popup, state);
 }
 
+fn draw_ai_keys_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    providers: &[AiProviderKeyStatus],
+    selected: usize,
+    key_input: Option<&str>,
+) {
+    let popup = centered_fixed_rect(92, 16, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![Span::styled(
+        " ◆ AI API KEYS SETUP ",
+        Style::default()
+            .fg(palette().forest)
+            .bg(palette().butter)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let footer_text = if key_input.is_some() {
+        " [Enter] save key (0600) · [Esc] cancel "
+    } else {
+        " [↑↓] provider · [Enter/e] set key · [x] remove saved .key · [Esc] back "
+    };
+    let block = card_block(title)
+        .border_style(Style::default().fg(palette().butter))
+        .title_bottom(
+            Line::from(Span::styled(
+                footer_text,
+                Style::default().fg(palette().sage),
+            ))
+            .alignment(Alignment::Right),
+        );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(3),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("  Providers: ", Style::default().fg(palette().sage)),
+            Span::styled(
+                "Gemini · ChatGPT (OpenAI) · Claude (Anthropic) · DeepSeek  (keys stored 0600 under ~/.config/cremlyn/)",
+                Style::default().fg(palette().butter),
+            ),
+        ])),
+        sections[0],
+    );
+
+    let mut rows_lines = Vec::with_capacity(providers.len());
+    for (idx, prov) in providers.iter().enumerate() {
+        let is_sel = idx == selected;
+        let marker = if is_sel { "▸" } else { " " };
+        let (status_badge, status_color) = match (&prov.source, &prov.masked_preview) {
+            (Some(src), Some(preview)) => (format!("✓ {src} · {preview}"), palette().mint),
+            (Some(src), None) => (format!("✓ {src}"), palette().mint),
+            (None, _) => (String::from("○ not set"), palette().amber),
+        };
+        let label_style = if is_sel {
+            Style::default()
+                .fg(palette().butter)
+                .bg(palette().forest)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette().mint)
+        };
+        rows_lines.push(Line::from(vec![
+            Span::styled(format!(" {marker} {:<18}", prov.label), label_style),
+            Span::styled(
+                format!(" {:<28}", status_badge),
+                Style::default().fg(status_color),
+            ),
+            Span::styled(
+                format!(
+                    " {} | {}",
+                    prov.env_hint,
+                    compact_home_path(&prov.file_path)
+                ),
+                Style::default().fg(palette().sage),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows_lines), sections[1]);
+
+    if let Some(buf) = key_input {
+        let active_label = providers.get(selected).map_or("Provider", |p| p.label);
+        let masked: String = "•".repeat(buf.chars().count().min(48));
+        let input_box = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette().amber))
+            .title(Span::styled(
+                format!(" PASTE / TYPE {active_label} KEY (input masked) "),
+                Style::default()
+                    .fg(palette().amber)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let input_inner = input_box.inner(sections[2]);
+        frame.render_widget(input_box, sections[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("  key: ", Style::default().fg(palette().sage)),
+                Span::styled(
+                    format!("{masked}█"),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            input_inner,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "  Tip: After setting an OpenAI/Claude/DeepSeek key, enter any model ID via `/model` -> [c].",
+                    Style::default().fg(palette().sage),
+                )),
+                Line::from(Span::styled(
+                    "  Press [Enter] on any provider row to enter or update its local `.key` file.",
+                    Style::default().fg(palette().sage),
+                )),
+            ]),
+            sections[2],
+        );
+    }
+}
+
 fn draw_model_picker_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -16084,10 +16370,13 @@ fn draw_model_picker_overlay(
             Line::raw(""),
             Line::from(vec![
                 Span::styled(
-                    "  Enter any Google Gemini model ID ",
+                    "  Enter any Gemini, ChatGPT, Claude, or DeepSeek model ID ",
                     Style::default().fg(palette().sage),
                 ),
-                Span::styled("(e.g. gemini-4-neon)", Style::default().fg(palette().mint)),
+                Span::styled(
+                    "(e.g. gpt-4.1, claude-sonnet-4-20250514, deepseek-chat)",
+                    Style::default().fg(palette().mint),
+                ),
             ]),
             Line::raw(""),
             Line::from(vec![
@@ -17428,6 +17717,7 @@ mod tests {
             impact_preview: String::from("Delete 1 build artifact dir (899 MiB)"),
             tools_so_far: Vec::new(),
             redactions_applied: 0,
+            continuation_messages: None,
         });
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let approve_rendered: String = terminal
@@ -19244,6 +19534,79 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_ai_keys_overlay_and_clean_model_picker_work() -> Result<()> {
+        let mut app = App::new(sample_status(), 2);
+        app.right_tab = RightTab::AiChat;
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        let mut req_refresh = false;
+
+        // 1. `/model` picker stays clean (only 4 Gemini presets; no unconfigured OpenAI/Claude/DeepSeek dummy list)
+        app.open_model_picker();
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let picker_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(picker_buf.contains("gemini-3.5-flash-lite"));
+        assert!(!picker_buf.contains("claude-sonnet-4-20250514"));
+        assert!(!picker_buf.contains("deepseek-reasoner"));
+
+        // 2. Settings General has `Set Up AI API Keys` row (`row 5`) opening `Overlay::AiKeys`
+        app.overlay = Overlay::Settings {
+            tab: SettingsTab::General,
+            selected_row: 5,
+            theme_idx: 0,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let settings_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(settings_buf.contains("Set Up AI API Keys"));
+
+        handle_key(&mut app, None, KeyCode::Enter, &mut req_refresh);
+        assert!(matches!(
+            app.overlay,
+            Overlay::AiKeys {
+                return_to_settings: true,
+                ..
+            }
+        ));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let keys_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(keys_buf.contains("AI API KEYS SETUP"));
+        assert!(keys_buf.contains("Google Gemini"));
+        assert!(keys_buf.contains("OpenAI ChatGPT"));
+        assert!(keys_buf.contains("Anthropic Claude"));
+        assert!(keys_buf.contains("DeepSeek"));
+
+        // Pressing Esc closes AiKeys back to Settings General
+        handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Settings {
+                tab: SettingsTab::General,
+                selected_row: 5,
+                ..
+            }
+        ));
         Ok(())
     }
 }

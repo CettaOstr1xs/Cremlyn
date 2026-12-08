@@ -68,7 +68,7 @@ enum Command {
     History(HistoryArgs),
     /// Manage the non-root systemd --user timer for automatic periodic snapshots.
     Timer(TimerArgs),
-    /// Ask Cremlyn AI (Gemini) about your workstation using redacted live vitals & 24h history.
+    /// Ask Cremlyn AI about your workstation using redacted live vitals & 24h history.
     Ask(AskArgs),
 }
 
@@ -182,7 +182,7 @@ enum SyncAction {
 
 #[derive(Debug, Args)]
 struct SnapshotArgs {
-    /// Optional note attached to this snapshot (e.g. "before dnf upgrade").
+    /// Optional note attached to this snapshot (e.g. "before system upgrade").
     #[arg(long)]
     note: Option<String>,
 
@@ -1033,7 +1033,7 @@ fn run_ask(args: &AskArgs, json: bool, palette: Palette) -> Result<()> {
 
     let prompt = if args.prompt.is_empty() {
         String::from(
-            "Diagnose my Fedora workstation health right now. Highlight any memory, swap, \
+            "Diagnose my Linux workstation health right now. Highlight any memory, swap, \
              CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
         )
     } else {

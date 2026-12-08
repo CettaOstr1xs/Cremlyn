@@ -15,9 +15,10 @@ pub mod store;
 pub mod timer;
 
 pub use ai::{
-    AgentTurn, AiEffort, AiModelPreset, AiReply, DEFAULT_GEMINI_MODEL, GeminiGateway,
-    PendingToolApproval, RedactionResult, ToolExecutionLog, build_diagnostic_context,
-    curated_ai_models, default_api_key_path, normalize_model, redact_secrets, resolve_api_key,
+    AgentTurn, AiEffort, AiModelPreset, AiProviderKeyStatus, AiReply, DEFAULT_GEMINI_MODEL,
+    GeminiGateway, PendingToolApproval, RedactionResult, ToolExecutionLog,
+    build_diagnostic_context, curated_ai_models, default_api_key_path, list_ai_provider_keys,
+    normalize_model, redact_secrets, remove_ai_provider_key, resolve_api_key, save_ai_provider_key,
 };
 pub use bloat::{
     BloatCleanReport, BloatEntry, BloatKind, BloatScan, DEFAULT_MIN_BLOAT_MIB, clean_bloat,

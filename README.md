@@ -11,7 +11,7 @@
   <img src="docs/screenshots/dashboard.png" alt="Cremlyn interactive TUI dashboard" width="100%" />
 </p>
 
-Cremlyn pairs a high-craft interactive TUI (`cremlyn`) with scriptable `--json` subcommands—combining real-time telemetry, kernel PSI bottleneck detection, an in-memory "Why Did It Freeze?" flight recorder, project/container awareness, SFTP/FTPS/Git sync, build-artifact cleanup, local SQLite history, and secret-redacted Gemini diagnostics in a single binary.
+Cremlyn pairs a high-craft interactive TUI (`cremlyn`) with scriptable `--json` subcommands—combining real-time telemetry, kernel PSI bottleneck detection, an in-memory "Why Did It Freeze?" flight recorder, project/container awareness, SFTP/FTPS/Git sync, build-artifact cleanup, local SQLite history, and secret-redacted AI diagnostics in a single binary.
 
 ---
 
@@ -23,7 +23,7 @@ Cremlyn pairs a high-craft interactive TUI (`cremlyn`) with scriptable `--json` 
 - **Workspace Hub, Localhost Runner & Database Config:** Scans local projects, Git dirty/ahead/behind status, VS Code SFTP & FileZilla remotes, listening dev ports (`:8080`, `:3000`, etc.), Podman & Docker containers, failed `systemd --user` services (`o`), one-tap localhost dev servers (`l` / `L` across Laravel, Yii2/Yii3, cPanel mirrors, Node, Python, Rust, Go), and a separated Database Configuration panel (`d` / `t` for PostgreSQL, MySQL, MariaDB, SQLite, Firebase, Supabase).
 - **Bloat & Maintenance Safety:** Marker-verified scanning/cleanup for regenerable artifacts (`target`, `node_modules`, `.venv`, `.next`, `build` via `B` / `cremlyn bloat`) and dry-run workstation cleanup previews (`M` / `cremlyn refresh`) requiring explicit confirmation or `--yes`.
 - **14 Color Appearances + Pixel Transitions:** Press `Esc` for the minimalist pixel-art pause menu -> **Settings** (`1 GENERAL` | `2 APPEARANCE` sidebar) to preview and save themes (including `Cremlyn Forest`, `Wine & Sand`, `Cool Teal & Ice`, `Black & Lime`, `Obsidian & Sunburst`, `Espresso & Mango`, and an animated 20 FPS `Prism Rainbow`), stored in `~/.config/cremlyn/theme.txt`.
-- **Redacted Gemini AI Assistant:** Built-in `4 AI CHAT` tab and `cremlyn ask` CLI command supporting payload preview (`--preview` / `/preview`), adjustable reasoning effort (`low`/`medium`/`high`), SQLite-backed conversation history, and automatic scrubbing of keys, tokens, URLs, credentials, and home paths before anything leaves your machine.
+- **Redacted Multi-Provider AI Assistant:** Built-in `4 AI CHAT` tab and `cremlyn ask` CLI command supporting **Google Gemini**, **ChatGPT (OpenAI)**, **Claude (Anthropic)**, and **DeepSeek** (`/model` to switch), payload preview (`--preview` / `/preview`), adjustable reasoning effort (`low`/`medium`/`high`), SQLite-backed conversation history, and automatic scrubbing of keys, tokens, URLs, credentials, and home paths before anything leaves your machine.
 
 ---
 
@@ -95,30 +95,34 @@ cremlyn ask "Why is swap pressure elevated?"
 
 ## Installation
 
-### Requirements
-- **Supported Linux Distros (`x86_64` or `aarch64`, `systemd`):**
-  - **Fedora Workstation** (`dnf5` / `dnf`, `podman`)
-  - **CachyOS / Arch Linux / EndeavourOS** (`checkupdates` from `pacman-contrib`, `pacman`, optional `paru`/`yay`, `podman` or `docker`)
-  - **Ubuntu / Debian** (`apt`, `docker` or `podman`)
-- **Build Toolchain:** Rust `1.85+` (Rust **2024 edition**) and C linker (`gcc` / `clang` / `base-devel` / `build-essential`).
-  - Note: SQLite (`rusqlite` bundled) and TLS (`rustls` + `webpki-roots`) are statically bundled—no external `sqlite3-devel` or `openssl-devel` runtime libraries required.
-- **Optional Runtime Tools** (detected automatically when installed):
-  - `git`, `podman` or `docker`, `systemctl` / `journalctl` (user units), `ip` (`iproute2`), `ss`, `nvidia-smi`, `notify-send`, `xdg-open`, `renice` / `ionice`.
+**Supported Linux Distros (`x86_64` & `aarch64`, `systemd`):** Fedora Workstation, CachyOS / Arch Linux / EndeavourOS, and Ubuntu / Debian. SQLite and TLS are statically bundled inside `cremlyn`.
 
-#### Per-Distro Prerequisites
+### One-Line Install (Prebuilt Binary — Recommended)
+
 ```bash
-# CachyOS / Arch Linux / EndeavourOS
-sudo pacman -S --needed rust base-devel git iproute2 pacman-contrib libnotify xdg-utils
-
-# Ubuntu / Debian
-sudo apt update && sudo apt install -y build-essential git iproute2 libnotify-bin xdg-utils curl
-
-# Fedora Workstation
-sudo dnf install -y gcc git iproute libnotify xdg-utils
+curl -fsSL https://raw.githubusercontent.com/CettaOstr1xs/Cremlyn/main/install.sh | sh
 ```
-*(If your distro repo ships an older `rustc`, install Rust `1.85+` via `rustup` before running `cargo install`.)*
 
-### Build & Install from Source
+### Package Managers & Cargo
+
+```bash
+# Fedora (install .rpm from GitHub Releases)
+sudo dnf install -y https://github.com/CettaOstr1xs/Cremlyn/releases/latest/download/cremlyn-x86_64.rpm
+
+# Ubuntu / Debian (install .deb from GitHub Releases)
+curl -fsSLO https://github.com/CettaOstr1xs/Cremlyn/releases/latest/download/cremlyn-amd64.deb && sudo apt install -y ./cremlyn-amd64.deb
+
+# CachyOS / Arch Linux / EndeavourOS (AUR PKGBUILD in packaging/aur/PKGBUILD)
+paru -S cremlyn   # or: yay -S cremlyn
+
+# From source via Cargo (requires Rust 1.85+ and a C linker)
+cargo install --git https://github.com/CettaOstr1xs/Cremlyn cremlyn-cli
+```
+
+*(Prebuilt release tarballs, `.rpm`, and `.deb` packages are published by `.github/workflows/release.yml` on `v*` git tags; `paru -S cremlyn` applies once `packaging/aur/PKGBUILD` is pushed to the AUR, and `packaging/rpm/cremlyn.spec` is ready for Fedora COPR. Until a release tag is pushed, use `cargo install --git` or build locally below.)*
+
+<details>
+<summary>Manual source build (git clone)</summary>
 
 ```bash
 git clone https://github.com/CettaOstr1xs/Cremlyn.git
@@ -126,16 +130,24 @@ cd Cremlyn
 cargo install --locked --path crates/cremlyn-cli
 ```
 
-Make sure `~/.cargo/bin` is in your `PATH`, then run `cremlyn`.
+</details>
 
-### Configuring Gemini AI (Optional)
+### Configuring AI Chat (Gemini, ChatGPT, Claude, DeepSeek — Optional)
 
-Provide an API key via environment variable or local key file (`chmod 600`):
+Provide any supported provider key via environment variable or local key file (`chmod 600`), then switch models anytime with `/model` or `cremlyn ask --model <id>`:
 
 ```bash
-export GEMINI_API_KEY="your-key-here"
-# or
-mkdir -p ~/.config/cremlyn && printf '%s\n' "your-key-here" > ~/.config/cremlyn/gemini.key
+# Google Gemini (default: gemini-3.5-flash-lite)
+export GEMINI_API_KEY="your-gemini-key"        # or ~/.config/cremlyn/gemini.key
+
+# OpenAI ChatGPT (gpt-4.1-mini, gpt-4.1, o4-mini)
+export OPENAI_API_KEY="your-openai-key"        # or ~/.config/cremlyn/openai.key
+
+# Anthropic Claude (claude-sonnet-4-20250514, claude-3-5-haiku-latest, claude-opus-4-20250514)
+export ANTHROPIC_API_KEY="your-claude-key"     # or ~/.config/cremlyn/anthropic.key
+
+# DeepSeek (deepseek-chat, deepseek-reasoner)
+export DEEPSEEK_API_KEY="your-deepseek-key"    # or ~/.config/cremlyn/deepseek.key
 ```
 
 Before sending anything externally, inspect the scrubbed diagnostic bundle with `cremlyn ask --preview` (or `/preview` inside `4 AI CHAT`).
@@ -151,14 +163,14 @@ Cremlyn follows XDG base directories:
 - `~/.config/cremlyn/remotes.json` — Linked SFTP/FTP remote targets (`0600` permissions).
 - `~/.config/cremlyn/localhost.json` — Saved per-project localhost runner commands & custom presets.
 - `~/.config/cremlyn/databases.json` — Saved per-project non-secret database connection overrides.
-- `~/.config/cremlyn/gemini.key` — Optional local Gemini API key.
+- `~/.config/cremlyn/gemini.key` (plus `openai.key`, `anthropic.key`, `claude.key`, `deepseek.key`) — Optional local AI provider API keys.
 - `~/.local/share/cremlyn/cremlyn.db` — Local SQLite database for telemetry snapshots, sync logs, and saved AI chat sessions.
 
 ---
 
 ## Architecture
 
-- [`crates/cremlyn-core`](crates/cremlyn-core) — System telemetry collection (`/proc`, PSI, DRM/NVIDIA GPU, sockets), SQLite persistence (`HistoryStore`), project/remote/git sync engines, bloat & refresh planners, `systemd --user` timer management, and the Gemini AI gateway with payload redaction. Uses `thiserror` and emits no terminal UI directly.
+- [`crates/cremlyn-core`](crates/cremlyn-core) — System telemetry collection (`/proc`, PSI, DRM/NVIDIA GPU, sockets), SQLite persistence (`HistoryStore`), project/remote/git/localhost/database managers, bloat & refresh planners, `systemd --user` timer management, and the multi-provider AI gateway (Gemini, ChatGPT, Claude, DeepSeek) with payload redaction. Uses `thiserror` and emits no terminal UI directly.
 - [`crates/cremlyn-cli`](crates/cremlyn-cli) — Thin `clap` CLI & `ratatui`/`crossterm` TUI binary (`cremlyn`) rendering interactive views, `--json` output, and ANSI/plain terminal summaries. Uses `anyhow` and forbids `unsafe` code and `.unwrap()` in production paths workspace-wide.
 
 ---

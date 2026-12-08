@@ -1,0 +1,47 @@
+# Maintainer: Cetta Ostrixs <https://github.com/CettaOstr1xs/Cremlyn>
+pkgname=cremlyn
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="CLI-first Linux System Observatory and Personal Dev Environment Manager"
+arch=('x86_64' 'aarch64')
+url="https://github.com/CettaOstr1xs/Cremlyn"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+optdepends=(
+    'git: project git status and git sync workflows'
+    'podman: container status and toolbox detection'
+    'docker: container status fallback'
+    'iproute2: network interface and listening socket details'
+    'pacman-contrib: pending package update checks via checkupdates'
+    'libnotify: desktop alert notifications via notify-send'
+    'xdg-utils: opening project urls via xdg-open'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "Cremlyn-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "Cremlyn-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --bin cremlyn
+}
+
+check() {
+    cd "Cremlyn-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen --workspace
+}
+
+package() {
+    cd "Cremlyn-${pkgver}"
+    install -Dm755 "target/release/cremlyn" "${pkgdir}/usr/bin/cremlyn"
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
