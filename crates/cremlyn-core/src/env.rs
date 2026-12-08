@@ -357,7 +357,93 @@ fn match_active_ports(project_path: &Path, port_cwds: &[(PathBuf, u16)]) -> Vec<
     matched.into_iter().collect()
 }
 
+pub(crate) fn is_non_app_mirror_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "etc"
+                | "logs"
+                | "mail"
+                | "ssl"
+                | "tmp"
+                | "public_ftp"
+                | "public_html"
+                | "htdocs"
+                | "cgi-bin"
+                | "vendor"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | "target"
+                | "dist"
+                | "build"
+                | "docs"
+                | "assets"
+                | "images"
+                | "css"
+                | "js"
+                | "fonts"
+                | "videos"
+                | "sections"
+                | "scratch"
+                | "skills"
+                | "environments"
+                | "common"
+                | "console"
+                | "runtime"
+                | "storage"
+                | "bootstrap"
+                | "config"
+                | "database"
+                | "resources"
+                | "routes"
+                | "migrations"
+                | "fixtures"
+                | "tests"
+                | "vagrant"
+                | "docker"
+                | "session"
+                | "report"
+                | "Report"
+                | "__pycache__"
+        )
+}
+
 fn detect_stacks(dir: &Path) -> Vec<String> {
+    let mut stacks = detect_stacks_direct(dir);
+    let is_hosting_mirror = dir.join(".cpanel").is_dir()
+        || dir.join("public_html").is_dir()
+        || dir.join("htdocs").is_dir();
+    if is_hosting_mirror {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let path = e.path();
+                    (!is_non_app_mirror_dir(&name) && path.is_dir()).then_some(path)
+                })
+                .collect();
+            subdirs.sort();
+            for sub in subdirs.into_iter().take(24) {
+                for stack in detect_stacks_direct(&sub) {
+                    if !stacks.contains(&stack) {
+                        stacks.push(stack);
+                    }
+                }
+            }
+        }
+        if stacks.is_empty()
+            && (dir.join("public_html/index.html").is_file()
+                || dir.join("htdocs/index.html").is_file())
+        {
+            stacks.push(String::from("Web"));
+        }
+    }
+    stacks
+}
+
+fn detect_stacks_direct(dir: &Path) -> Vec<String> {
     let mut stacks = Vec::new();
     if dir.join("Cargo.toml").is_file() {
         stacks.push(String::from("Rust"));
@@ -384,9 +470,18 @@ fn detect_stacks(dir: &Path) -> Vec<String> {
     {
         stacks.push(String::from("Java"));
     }
+    if dir.join("artisan").is_file() {
+        stacks.push(String::from("Laravel"));
+    }
+    if is_yii_project(dir) {
+        stacks.push(String::from("Yii"));
+    }
     if dir.join("composer.json").is_file()
         || dir.join("index.php").is_file()
         || dir.join("artisan").is_file()
+        || dir.join("yii").is_file()
+        || dir.join("public_html/index.php").is_file()
+        || dir.join("htdocs/index.php").is_file()
     {
         stacks.push(String::from("PHP"));
     }
@@ -407,6 +502,17 @@ fn detect_stacks(dir: &Path) -> Vec<String> {
         stacks.push(String::from("Container"));
     }
     stacks
+}
+
+fn is_yii_project(dir: &Path) -> bool {
+    if dir.join("yii").is_file() {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(dir.join("composer.json")) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("yiisoft/yii2") || lower.contains("yiisoft/yii") || lower.contains("yiisoft/app")
 }
 
 fn detect_artifact_dirs(dir: &Path) -> Vec<String> {
@@ -584,6 +690,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn scans_cpanel_mirror_stacks_from_public_html_and_nested_app_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = make_temp_root("cpanel")?;
+        let mirror = root.join("hwp (cPanel)");
+        fs::create_dir_all(mirror.join(".cpanel"))?;
+        fs::create_dir_all(mirror.join("etc"))?;
+        fs::create_dir_all(mirror.join("public_html"))?;
+        fs::write(mirror.join("public_html/index.php"), "<?php\n")?;
+        fs::create_dir_all(mirror.join("hwp"))?;
+        fs::write(mirror.join("hwp/yii"), "#!/usr/bin/env php\n")?;
+        fs::write(
+            mirror.join("hwp/composer.json"),
+            r#"{"require":{"yiisoft/yii2":"~2.0.50"}}"#,
+        )?;
+
+        let stacks = detect_stacks(&mirror);
+        assert!(stacks.contains(&String::from("PHP")));
+        assert!(stacks.contains(&String::from("Yii")));
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

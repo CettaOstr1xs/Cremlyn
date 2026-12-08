@@ -6,6 +6,7 @@ pub mod env;
 pub mod error;
 pub mod git_sync;
 pub mod gpu;
+pub mod localhost;
 pub mod refresh;
 pub mod remote;
 pub mod status;
@@ -32,6 +33,12 @@ pub use git_sync::{
     git_commit_paths, git_pull_repo, git_push_repo, preview_git_file_diff,
 };
 pub use gpu::{GpuCollector, GpuDisplayInfo, GpuProcessInfo, GpuSnapshot, collect_gpu_snapshots};
+pub use localhost::{
+    LocalhostPreset, ManagedDevServer, SavedLocalhostProfile, default_localhost_config_path,
+    detect_localhost_presets, infer_port_from_args, load_localhost_profiles,
+    load_localhost_profiles_from, open_url_in_browser, parse_command_tokens,
+    save_localhost_profile, save_localhost_profile_to,
+};
 pub use refresh::{
     PlannedAction, RefreshOptions, RefreshPlan, RefreshReport, execute_refresh, plan_refresh,
     read_unit_journal_logs, reset_failed_user_unit, restart_user_unit,

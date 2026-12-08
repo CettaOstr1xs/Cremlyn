@@ -21,5 +21,6 @@ gemini.key
 
 # Local tooling / OS metadata
 /.agents
+AGENTS.md
 .vscode/
 .DS_Store

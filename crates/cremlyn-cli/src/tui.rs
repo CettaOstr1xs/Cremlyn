@@ -1,6 +1,6 @@
 //! Full-screen interactive Butter (`#FFEFB3`) & Deep Forest Green (`#013E37`) TUI.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -12,22 +12,24 @@ use cremlyn_core::{
     BloatCleanReport, BloatScan, BottleneckKind, BottleneckReport, ChatSessionSummary,
     ContainerInfo, DEFAULT_GEMINI_MODEL, DEFAULT_RETENTION_DAYS, GeminiGateway, GitActionReport,
     GitSyncItem, GitSyncItemKind, GitSyncReport, GpuCollector, GpuSnapshot, HistoryReport,
-    HistoryStore, ListeningPort, LiveCollector, PendingToolApproval, ProcessDetail, ProcessInfo,
-    ProjectInfo, PullReport, RefreshOptions, RefreshPlan, RefreshReport, RemoteAuth,
-    RemoteProtocol, RemoteSource, RemoteTarget, ResolvedRemote, SyncActivityKind,
-    SyncActivityRecord, SyncDiffReport, SyncItem, SyncItemKind, SystemStatus, UploadReport,
-    add_remote_ignore_pattern, build_diagnostic_context, clean_bloat, curated_ai_models,
-    default_api_key_path, default_db_path, default_systemd_user_dir, default_workspace_root,
-    default_workspaces_config_path, diagnose_bottleneck, diff_git_repo, diff_remote,
-    discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh, expand_tilde,
-    git_commit_paths, git_pull_repo, git_push_repo, inspect_process, list_subdirectories,
-    load_alert_config, load_theme_name, load_workspace_roots, matches_remote_ignore,
-    new_chat_session_id, normalize_model, plan_refresh, preview_git_file_diff,
-    preview_remote_file_diff, pull_remote_changes, read_podman_logs, read_unit_journal_logs,
-    reset_failed_user_unit, resolve_api_key, restart_user_unit, save_alert_config,
-    save_remote_link, save_theme_name, save_workspace_roots, scan_bloat, scan_workspaces,
-    send_desktop_notification, stop_podman_container, terminate_process, throttle_process,
-    timer_status, upload_pending,
+    HistoryStore, ListeningPort, LiveCollector, LocalhostPreset, ManagedDevServer,
+    PendingToolApproval, ProcessDetail, ProcessInfo, ProjectInfo, PullReport, RefreshOptions,
+    RefreshPlan, RefreshReport, RemoteAuth, RemoteProtocol, RemoteSource, RemoteTarget,
+    ResolvedRemote, SavedLocalhostProfile, SyncActivityKind, SyncActivityRecord, SyncDiffReport,
+    SyncItem, SyncItemKind, SystemStatus, UploadReport, add_remote_ignore_pattern,
+    build_diagnostic_context, clean_bloat, curated_ai_models, default_api_key_path,
+    default_db_path, default_systemd_user_dir, default_workspace_root,
+    default_workspaces_config_path, detect_localhost_presets, diagnose_bottleneck, diff_git_repo,
+    diff_remote, discover_all_remotes, discover_project_remote, evaluate_alerts, execute_refresh,
+    expand_tilde, git_commit_paths, git_pull_repo, git_push_repo, infer_port_from_args,
+    inspect_process, list_subdirectories, load_alert_config, load_localhost_profiles,
+    load_theme_name, load_workspace_roots, matches_remote_ignore, new_chat_session_id,
+    normalize_model, open_url_in_browser, parse_command_tokens, plan_refresh,
+    preview_git_file_diff, preview_remote_file_diff, pull_remote_changes, read_podman_logs,
+    read_unit_journal_logs, reset_failed_user_unit, resolve_api_key, restart_user_unit,
+    save_alert_config, save_localhost_profile, save_remote_link, save_theme_name,
+    save_workspace_roots, scan_bloat, scan_workspaces, send_desktop_notification,
+    stop_podman_container, terminate_process, throttle_process, timer_status, upload_pending,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -679,6 +681,14 @@ enum Overlay {
         selected_row: usize,
         theme_idx: usize,
     },
+    Localhost {
+        project_name: String,
+        project_path: PathBuf,
+        stacks: Vec<String>,
+        presets: Vec<LocalhostPreset>,
+        selected: usize,
+        custom_input: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,9 +766,11 @@ enum PaletteTarget {
     OpenFlightRecorder,
     OpenHelp,
     OpenWorkspaces,
+    OpenLocalhostCurrent,
     AiSlash(&'static str),
     GitSyncProject(usize),
     RemoteSyncProject(usize),
+    LocalhostProject(usize),
     BloatScanProject(usize),
     SortRam,
     SortCpu,
@@ -941,6 +953,8 @@ struct App {
     last_overlay_cells: Vec<(u16, u16, ratatui::buffer::Cell)>,
     last_overlay_kind: Option<std::mem::Discriminant<Overlay>>,
     saved_theme: ThemeId,
+    localhost_profiles: BTreeMap<PathBuf, SavedLocalhostProfile>,
+    dev_servers: HashMap<PathBuf, ManagedDevServer>,
 }
 
 impl App {
@@ -1057,6 +1071,8 @@ impl App {
             last_overlay_cells: Vec::new(),
             last_overlay_kind: None,
             saved_theme: active_theme(),
+            localhost_profiles: BTreeMap::new(),
+            dev_servers: HashMap::new(),
         };
         app.refresh_alerts(false);
         app.record_history();
@@ -1939,6 +1955,14 @@ impl App {
                     self.open_bloat_cleaner(compact_home_path(&root), root);
                 }
             }
+            PaletteTarget::OpenLocalhostCurrent => {
+                if let Some(proj) = self.selected_project() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.open_localhost_overlay(&proj);
+                } else {
+                    self.set_toast("▲ Select a project in tab [3] first", true);
+                }
+            }
             PaletteTarget::OpenBloatWorkspace => {
                 let root = self
                     .workspace_roots
@@ -1969,6 +1993,12 @@ impl App {
                 if let Some(proj) = self.projects.get(idx).cloned() {
                     self.switch_right_tab(RightTab::Projects, store);
                     self.trigger_project_sync(&proj);
+                }
+            }
+            PaletteTarget::LocalhostProject(idx) => {
+                if let Some(proj) = self.projects.get(idx).cloned() {
+                    self.switch_right_tab(RightTab::Projects, store);
+                    self.open_localhost_overlay(&proj);
                 }
             }
             PaletteTarget::BloatScanProject(idx) => {
@@ -2654,6 +2684,152 @@ impl App {
             Some(ProjectListRow::Project(p)) => Some((*p).clone()),
             _ => None,
         }
+    }
+
+    fn load_saved_localhost_profiles(&mut self) {
+        self.localhost_profiles = load_localhost_profiles();
+    }
+
+    fn open_localhost_overlay(&mut self, project: &ProjectInfo) {
+        let mut presets = Vec::new();
+        if let Some(saved) = self.localhost_profiles.get(&project.path) {
+            presets.push(saved.to_preset());
+        }
+        for preset in detect_localhost_presets(&project.path) {
+            let duplicate = presets
+                .iter()
+                .any(|p| p.program == preset.program && p.args == preset.args);
+            if !duplicate {
+                presets.push(preset);
+            }
+        }
+        self.overlay = Overlay::Localhost {
+            project_name: project.name.clone(),
+            project_path: project.path.clone(),
+            stacks: project.stacks.clone(),
+            presets,
+            selected: 0,
+            custom_input: None,
+        };
+    }
+
+    fn start_localhost_preset(
+        &mut self,
+        project_path: &Path,
+        preset: &LocalhostPreset,
+        save_profile: bool,
+    ) {
+        if let Some(mut existing) = self.dev_servers.remove(project_path) {
+            existing.stop();
+        }
+        let spawn_dir = preset.working_dir.as_deref().unwrap_or(project_path);
+        match ManagedDevServer::spawn(
+            spawn_dir,
+            preset.label.clone(),
+            &preset.program,
+            &preset.args,
+            preset.default_port,
+            preset.url.clone(),
+        ) {
+            Ok(server) => {
+                let port_hint = server.port.map(|p| format!(" on :{p}")).unwrap_or_default();
+                let url_hint = server
+                    .url
+                    .as_ref()
+                    .map(|u| format!(" · {u}"))
+                    .unwrap_or_default();
+                self.dev_servers.insert(project_path.to_path_buf(), server);
+                if save_profile {
+                    let profile = SavedLocalhostProfile {
+                        label: preset.label.clone(),
+                        program: preset.program.clone(),
+                        args: preset.args.clone(),
+                        port: preset.default_port,
+                        working_dir: preset.working_dir.clone(),
+                    };
+                    self.localhost_profiles
+                        .insert(project_path.to_path_buf(), profile.clone());
+                    if let Err(err) = save_localhost_profile(project_path, &profile) {
+                        self.set_toast(
+                            format!(
+                                "✓ Started {}{port_hint} (save skipped: {err})",
+                                preset.label
+                            ),
+                            false,
+                        );
+                        return;
+                    }
+                }
+                self.set_toast(
+                    format!("✓ Localhost started: {}{port_hint}{url_hint}", preset.label),
+                    false,
+                );
+            }
+            Err(err) => {
+                self.set_toast(format!("▲ Failed to start {}: {err}", preset.label), true);
+            }
+        }
+    }
+
+    fn quick_toggle_localhost(&mut self, project: &ProjectInfo) {
+        if let Some(mut existing) = self.dev_servers.remove(&project.path) {
+            let label = existing.label.clone();
+            existing.stop();
+            self.set_toast(
+                format!("■ Stopped localhost: {} ({label})", project.name),
+                false,
+            );
+            return;
+        }
+        let chosen = self
+            .localhost_profiles
+            .get(&project.path)
+            .map(SavedLocalhostProfile::to_preset)
+            .or_else(|| detect_localhost_presets(&project.path).into_iter().next());
+        if let Some(preset) = chosen {
+            self.start_localhost_preset(&project.path, &preset, false);
+        } else {
+            self.open_localhost_overlay(project);
+        }
+    }
+
+    fn stop_localhost_server(&mut self, project_path: &Path) {
+        if let Some(mut existing) = self.dev_servers.remove(project_path) {
+            let label = existing.label.clone();
+            existing.stop();
+            self.set_toast(format!("■ Stopped localhost ({label})"), false);
+        } else {
+            self.set_toast(
+                "No managed localhost server running for this project",
+                false,
+            );
+        }
+    }
+
+    fn stop_all_dev_servers(&mut self) {
+        for (_, mut server) in self.dev_servers.drain() {
+            server.stop();
+        }
+    }
+
+    fn poll_dev_servers(&mut self) -> bool {
+        let keys: Vec<PathBuf> = self.dev_servers.keys().cloned().collect();
+        let mut exited = Vec::new();
+        for path in keys {
+            if let Some(server) = self.dev_servers.get_mut(&path)
+                && let Some(status) = server.poll_exit()
+            {
+                let status_text = status.to_string();
+                exited.push((path, server.label.clone(), status_text));
+            }
+        }
+        let changed = !exited.is_empty();
+        for (path, label, status) in exited {
+            self.dev_servers.remove(&path);
+            self.set_toast(format!("▲ Localhost exited ({label}): {status}"), true);
+        }
+        changed
+            || (matches!(self.overlay, Overlay::Localhost { .. }) && !self.dev_servers.is_empty())
     }
 
     fn clamp_project_selection(&mut self) {
@@ -3906,6 +4082,7 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
     let store = HistoryStore::open(&default_db_path()).ok();
     record_auto_snapshot_if_due(store.as_ref(), &mut app);
     app.refresh_observatory_summary(store.as_ref());
+    app.load_saved_localhost_profiles();
     app.ensure_projects_loaded();
 
     // Move ongoing telemetry sampling (`LiveCollector`, `GpuCollector`, auto-snapshots, systemd timer)
@@ -3949,6 +4126,7 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
     });
 
     let run_result = event_loop(&mut terminal, &cmd_tx, &upd_rx, store.as_ref(), &mut app);
+    app.stop_all_dev_servers();
     let _ = cmd_tx.send(TelemetryCmd::Shutdown);
     if run_result.is_ok() {
         let _ = play_exit_dissolve(&mut terminal, &mut app);
@@ -4419,6 +4597,9 @@ fn event_loop(
         if app.poll_project_scan() {
             needs_redraw = true;
         }
+        if app.poll_dev_servers() {
+            needs_redraw = true;
+        }
         app.tick_typing();
         app.refresh_animations();
         if app.tick_visuals() {
@@ -4589,9 +4770,16 @@ fn handle_key(
             }
             return false;
         }
-        Overlay::InspectProject(_) => {
-            if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                app.overlay = Overlay::None;
+        Overlay::InspectProject(project) => {
+            match code {
+                KeyCode::Char('l') => {
+                    let p = project.clone();
+                    app.open_localhost_overlay(&p);
+                }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                _ => {}
             }
             return false;
         }
@@ -5992,6 +6180,127 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::Localhost {
+            project_name,
+            project_path,
+            presets,
+            selected,
+            custom_input,
+            ..
+        } => {
+            if let Some(buf) = custom_input.as_mut() {
+                match code {
+                    KeyCode::Esc => {
+                        *custom_input = None;
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Enter => {
+                        let raw = buf.trim().to_string();
+                        match parse_command_tokens(&raw) {
+                            Ok((program, args)) => {
+                                let port = infer_port_from_args(&args);
+                                let url = port.map(|p| format!("http://127.0.0.1:{p}"));
+                                let preset = LocalhostPreset {
+                                    label: format!("Custom ({program})"),
+                                    framework: String::from("Custom"),
+                                    program,
+                                    args,
+                                    default_port: port,
+                                    url,
+                                    working_dir: None,
+                                };
+                                presets.retain(|p| p.framework != "Custom");
+                                presets.insert(0, preset.clone());
+                                *selected = 0;
+                                *custom_input = None;
+                                let path = project_path.clone();
+                                app.start_localhost_preset(&path, &preset, true);
+                            }
+                            Err(err) => {
+                                app.set_toast(format!("▲ {err}"), true);
+                            }
+                        }
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        buf.push(ch);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if !presets.is_empty() => {
+                    *selected = (*selected + 1).min(presets.len() - 1);
+                }
+                KeyCode::Up | KeyCode::Char('k') if !presets.is_empty() => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(preset) = presets.get(*selected).cloned() {
+                        let path = project_path.clone();
+                        app.start_localhost_preset(&path, &preset, true);
+                    } else {
+                        *custom_input = Some(String::new());
+                    }
+                }
+                KeyCode::Char('e') => {
+                    let initial = presets
+                        .get(*selected)
+                        .map(LocalhostPreset::command_display)
+                        .unwrap_or_default();
+                    *custom_input = Some(initial);
+                }
+                KeyCode::Char('x') => {
+                    let path = project_path.clone();
+                    app.stop_localhost_server(&path);
+                }
+                KeyCode::Char('o') => {
+                    let url = app
+                        .dev_servers
+                        .get(project_path.as_path())
+                        .and_then(|s| s.url.clone())
+                        .or_else(|| presets.get(*selected).and_then(|p| p.url.clone()))
+                        .or_else(|| {
+                            app.dev_servers
+                                .get(project_path.as_path())
+                                .and_then(|s| s.port)
+                                .map(|p| format!("http://127.0.0.1:{p}"))
+                        });
+                    if let Some(target_url) = url {
+                        match open_url_in_browser(&target_url) {
+                            Ok(()) => app.set_toast(format!("✓ Opened {target_url}"), false),
+                            Err(err) => app.set_toast(format!("▲ {err}"), true),
+                        }
+                    } else {
+                        app.set_toast("No browser URL associated with this preset", false);
+                    }
+                }
+                KeyCode::Char('v') => {
+                    if let Some(server) = app.dev_servers.get(project_path.as_path()) {
+                        let lines = server.recent_logs();
+                        let title = format!("{} · {}", project_name, server.label);
+                        let subtitle = server.command_line.clone();
+                        let max_scroll = lines.len().saturating_sub(1) as u16;
+                        app.overlay = Overlay::LogView {
+                            title,
+                            subtitle,
+                            lines,
+                            scroll: max_scroll,
+                            return_to: Box::new(app.overlay.clone()),
+                        };
+                    } else {
+                        app.set_toast("Start the server first to inspect live logs", false);
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::None => {}
     }
 
@@ -6255,6 +6564,16 @@ fn handle_key(
                 app.trigger_git_sync(&project);
             }
         }
+        KeyCode::Char('l') if app.right_tab == RightTab::Projects => {
+            if let Some(project) = app.selected_project() {
+                app.open_localhost_overlay(&project);
+            }
+        }
+        KeyCode::Char('L') if app.right_tab == RightTab::Projects => {
+            if let Some(project) = app.selected_project() {
+                app.quick_toggle_localhost(&project);
+            }
+        }
         KeyCode::Down | KeyCode::Char('j') => match app.right_tab {
             RightTab::Processes => app.move_selection(1),
             RightTab::Projects => app.move_project_selection(1),
@@ -6410,6 +6729,31 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         draw_settings_overlay(frame, area, app, tab, selected_row, theme_idx);
     } else if let Overlay::PauseMenu { selected } = app.overlay {
         draw_pause_menu_overlay(frame, area, app, selected);
+    } else if let Overlay::Localhost {
+        ref project_name,
+        ref project_path,
+        ref stacks,
+        ref presets,
+        selected,
+        ref custom_input,
+    } = app.overlay
+    {
+        let project_name = project_name.clone();
+        let project_path = project_path.clone();
+        let stacks = stacks.clone();
+        let presets = presets.clone();
+        let custom_input = custom_input.clone();
+        draw_localhost_overlay(
+            frame,
+            area,
+            app,
+            &project_name,
+            &project_path,
+            &stacks,
+            &presets,
+            selected,
+            custom_input.as_deref(),
+        );
     } else {
         match &mut app.overlay {
             Overlay::None => {}
@@ -6625,7 +6969,7 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
                     *show_peak,
                 );
             }
-            Overlay::PauseMenu { .. } | Overlay::Settings { .. } => {}
+            Overlay::PauseMenu { .. } | Overlay::Settings { .. } | Overlay::Localhost { .. } => {}
         }
     }
 
@@ -8979,15 +9323,25 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         None => (String::from("—"), palette().sage),
                     },
                 };
-                let ports_text = if p.active_ports.is_empty() {
-                    String::from("—")
-                } else {
-                    p.active_ports
+                let (ports_text, ports_color) = if let Some(srv) = app.dev_servers.get(&p.path) {
+                    let label = match srv.port {
+                        Some(port) => format!("● :{port}"),
+                        None => String::from("● LIVE"),
+                    };
+                    (label, palette().mint)
+                } else if !p.active_ports.is_empty() {
+                    let label = p
+                        .active_ports
                         .iter()
                         .take(2)
                         .map(|port| format!(":{port}"))
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" ");
+                    (label, palette().butter)
+                } else if app.localhost_profiles.contains_key(&p.path) {
+                    (String::from("◆ saved"), palette().sage)
+                } else {
+                    (String::from("—"), palette().sage)
                 };
                 let cache_text = if p.artifact_dirs.is_empty() {
                     String::from("clean")
@@ -9023,11 +9377,11 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     Cell::from(stack_text).style(Style::default().fg(palette().mint)),
                     Cell::from(git_text).style(Style::default().fg(git_color)),
                     Cell::from(remote_text).style(Style::default().fg(remote_color)),
-                    Cell::from(ports_text).style(Style::default().fg(
-                        if p.active_ports.is_empty() {
-                            palette().sage
+                    Cell::from(ports_text).style(Style::default().fg(ports_color).add_modifier(
+                        if app.dev_servers.contains_key(&p.path) {
+                            Modifier::BOLD
                         } else {
-                            palette().butter
+                            Modifier::empty()
                         },
                     )),
                     Cell::from(cache_text).style(Style::default().fg(palette().sage)),
@@ -9439,6 +9793,29 @@ fn draw_footer_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
+    if app.right_tab == RightTab::Projects {
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(palette().forest)),
+            key("l"),
+            desc("localhost"),
+            key("L"),
+            desc("quick run/stop"),
+            key("g"),
+            desc("git"),
+            key("s"),
+            desc("remote"),
+            key("b"),
+            desc("bloat"),
+            key("?"),
+            desc("help"),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(palette().forest)),
+            area,
+        );
+        return;
+    }
+
     let line = Line::from(vec![
         Span::styled(" ", Style::default().bg(palette().forest)),
         key("Esc"),
@@ -9695,7 +10072,7 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
-        " [Esc / Enter] close ",
+        " [l] localhost · [Esc / Enter] close ",
         Style::default().fg(palette().sage),
     )]);
 
@@ -9794,6 +10171,273 @@ fn draw_inspect_project_overlay(frame: &mut Frame<'_>, area: Rect, project: &Pro
     ];
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_localhost_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    project_name: &str,
+    project_path: &Path,
+    stacks: &[String],
+    presets: &[LocalhostPreset],
+    selected: usize,
+    custom_input: Option<&str>,
+) {
+    let popup = centered_fixed_rect(90, 26, area);
+    frame.render_widget(Clear, popup);
+
+    let running = app.dev_servers.get(project_path);
+    let saved_profile = app.localhost_profiles.get(project_path);
+    let accent = if running.is_some() {
+        palette().mint
+    } else {
+        palette().butter
+    };
+    let status_tag = match running {
+        Some(srv) => match srv.port {
+            Some(port) => format!(" ● LIVE :{port} "),
+            None => String::from(" ● LIVE "),
+        },
+        None => String::from(" ○ READY "),
+    };
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" ◆ LOCALHOST · {} ", truncate(project_name, 26)),
+            Style::default()
+                .fg(palette().forest)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            status_tag,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let footer_text = if custom_input.is_some() {
+        " [Enter] save & run · [Esc] cancel "
+    } else if running.is_some() {
+        " [Enter] restart · [x] stop · [e] edit · [o] browser · [v] full logs · [Esc] close "
+    } else {
+        " [Enter] start · [e] custom cmd · [o] browser · [Esc] close "
+    };
+    let footer = Line::from(Span::styled(
+        footer_text,
+        Style::default().fg(palette().sage),
+    ));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(palette().canvas))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(9),
+            Constraint::Length(if custom_input.is_some() { 3 } else { 0 }),
+            Constraint::Min(5),
+        ])
+        .split(inner);
+
+    let stack_label = if stacks.is_empty() {
+        String::from("Auto / Custom")
+    } else {
+        stacks.join(", ")
+    };
+    let status_line = match running {
+        Some(srv) => Line::from(vec![
+            Span::styled("STATUS  ", Style::default().fg(palette().sage)),
+            Span::styled(
+                format!(
+                    "Running pid={} · {}{}",
+                    srv.pid,
+                    srv.command_line,
+                    srv.url
+                        .as_deref()
+                        .map(|u| format!(" · {u}"))
+                        .unwrap_or_default()
+                ),
+                Style::default()
+                    .fg(palette().mint)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        None => Line::from(vec![
+            Span::styled("STACK   ", Style::default().fg(palette().sage)),
+            Span::styled(
+                format!("{stack_label}  ·  One-tap key: [L] in Projects tab"),
+                Style::default().fg(palette().butter),
+            ),
+        ]),
+    };
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("PATH    ", Style::default().fg(palette().sage)),
+            Span::styled(
+                truncate(&project_path.display().to_string(), 74),
+                Style::default().fg(palette().butter),
+            ),
+        ]),
+        status_line,
+    ];
+    frame.render_widget(Paragraph::new(header_lines), sections[0]);
+
+    let mut preset_lines = Vec::new();
+    if presets.is_empty() {
+        preset_lines.push(Line::from(Span::styled(
+            "  No framework start command auto-detected in this directory.",
+            Style::default().fg(palette().amber),
+        )));
+        preset_lines.push(Line::from(Span::styled(
+            "  Press [e] or [Enter] to define a custom localhost command (saved per project).",
+            Style::default().fg(palette().sage),
+        )));
+    } else {
+        for (idx, preset) in presets.iter().take(7).enumerate() {
+            let is_sel = idx == selected;
+            let is_saved =
+                saved_profile.is_some_and(|s| s.program == preset.program && s.args == preset.args);
+            let is_active = running.is_some_and(|r| r.command_line == preset.command_display());
+            let marker = if is_sel { "▸" } else { " " };
+            let badge = if is_active {
+                " [LIVE]"
+            } else if is_saved {
+                " [SAVED]"
+            } else {
+                ""
+            };
+            let port_str = preset
+                .default_port
+                .map(|p| format!(":{p} "))
+                .unwrap_or_default();
+            let row_style = if is_sel {
+                Style::default()
+                    .fg(palette().butter)
+                    .bg(palette().forest)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette().mint)
+            };
+            preset_lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} [{}] ", preset.framework), row_style),
+                Span::styled(
+                    format!("{}{} ", truncate(&preset.label, 34), badge),
+                    row_style,
+                ),
+                Span::styled(
+                    format!("{port_str}$ {}", truncate(&preset.command_display(), 32)),
+                    Style::default().fg(palette().sage),
+                ),
+            ]));
+        }
+    }
+    let presets_box = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(palette().forest))
+        .title(Span::styled(
+            " DETECTED & SAVED PRESETS (↑/↓ choose · Enter start) ",
+            Style::default().fg(palette().sage),
+        ));
+    let presets_inner = presets_box.inner(sections[1]);
+    frame.render_widget(presets_box, sections[1]);
+    frame.render_widget(Paragraph::new(preset_lines), presets_inner);
+
+    if let Some(buf) = custom_input {
+        let input_box = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette().amber))
+            .title(Span::styled(
+                " CUSTOM COMMAND (no shell operators; saved per project) ",
+                Style::default()
+                    .fg(palette().amber)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let input_inner = input_box.inner(sections[2]);
+        frame.render_widget(input_box, sections[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("$ ", Style::default().fg(palette().mint)),
+                Span::styled(
+                    format!("{buf}█"),
+                    Style::default()
+                        .fg(palette().butter)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            input_inner,
+        );
+    }
+
+    let log_title = if running.is_some() {
+        " LIVE OUTPUT TAIL ([v] full scrollback) "
+    } else {
+        " SUPPORTED FRAMEWORKS & NOTES "
+    };
+    let log_box = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(palette().forest))
+        .title(Span::styled(log_title, Style::default().fg(palette().sage)));
+    let log_inner = log_box.inner(sections[3]);
+    frame.render_widget(log_box, sections[3]);
+
+    let tail_lines: Vec<Line<'_>> = if let Some(srv) = running {
+        let logs = srv.recent_logs();
+        if logs.is_empty() {
+            vec![Line::from(Span::styled(
+                "  Waiting for server output on stdout/stderr...",
+                Style::default().fg(palette().sage),
+            ))]
+        } else {
+            let cap = log_inner.height.max(1) as usize;
+            let skip = logs.len().saturating_sub(cap);
+            logs.into_iter()
+                .skip(skip)
+                .map(|line| {
+                    let color = if line.starts_with("[err]") {
+                        palette().coral
+                    } else {
+                        palette().butter
+                    };
+                    Line::from(Span::styled(
+                        format!(
+                            "  {}",
+                            truncate(&line, log_inner.width.saturating_sub(3) as usize)
+                        ),
+                        Style::default().fg(color),
+                    ))
+                })
+                .collect()
+        }
+    } else {
+        vec![
+            Line::from(Span::styled(
+                "  Laravel (`artisan serve` / `octane`), Yii2 (`yii serve` / `frontend` / `backend`),",
+                Style::default().fg(palette().sage),
+            )),
+            Line::from(Span::styled(
+                "  Yii3 (`public/`), Node/Vite/Next/Bun, Python (.venv/Django/Uvicorn), Rust, Go, Podman.",
+                Style::default().fg(palette().sage),
+            )),
+            Line::from(Span::styled(
+                "  Press [e] to customize flags/ports (e.g. `php artisan serve --port=8088`).",
+                Style::default().fg(palette().sage),
+            )),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(tail_lines).wrap(Wrap { trim: true }),
+        log_inner,
+    );
 }
 
 fn handle_workspace_picker_key(app: &mut App, picker: &mut WorkspacePicker, code: KeyCode) {
@@ -12741,6 +13385,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let right_lines = vec![
         section("DEV PROJECTS (3)"),
         row("Enter", "Inspect / reopen diff"),
+        row("l / L", "Localhost runner / quick start-stop"),
         row("g / s", "Git sync / Remote SFTP-FTP sync"),
         row("b / f", "Project bloat cleaner / watched folders"),
         row("Sync keys", "Space pick · i ignore · d diff"),
@@ -13586,6 +14231,15 @@ fn build_filtered_palette_items(
         items.insert(
             8,
             PaletteItem {
+                category: "LOCAL",
+                label: String::from("Localhost Runner: Selected Project"),
+                hint: "l",
+                target: PaletteTarget::OpenLocalhostCurrent,
+            },
+        );
+        items.insert(
+            9,
+            PaletteItem {
                 category: "OPS",
                 label: String::from("Bloat Cleaner: Selected Project"),
                 hint: "b",
@@ -13595,6 +14249,12 @@ fn build_filtered_palette_items(
     }
 
     for (idx, proj) in projects.iter().enumerate() {
+        items.push(PaletteItem {
+            category: "LOCAL",
+            label: format!("Localhost: {}", proj.name),
+            hint: "l",
+            target: PaletteTarget::LocalhostProject(idx),
+        });
         if proj.git_branch.is_some() {
             items.push(PaletteItem {
                 category: "GIT",
@@ -17575,6 +18235,134 @@ mod tests {
             &mut req_refresh
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn projects_localhost_runner_handles_laravel_yii2_and_one_tap_lifecycle() -> Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("cremlyn-localhost-tui-{nanos}"));
+        let laravel_dir = root.join("app-laravel");
+        let yii2_dir = root.join("yii2-portal");
+        std::fs::create_dir_all(yii2_dir.join("frontend/web"))?;
+        std::fs::create_dir_all(yii2_dir.join("backend/web"))?;
+        std::fs::create_dir_all(&laravel_dir)?;
+        std::fs::write(laravel_dir.join("artisan"), "#!/usr/bin/env php\n")?;
+        std::fs::write(
+            laravel_dir.join("composer.json"),
+            r#"{"require":{"laravel/framework":"^11.0"}}"#,
+        )?;
+        std::fs::write(yii2_dir.join("yii"), "#!/usr/bin/env php\n")?;
+        std::fs::write(
+            yii2_dir.join("composer.json"),
+            r#"{"require":{"yiisoft/yii2":"^2.0"}}"#,
+        )?;
+
+        let mut app = App::new(sample_status(), 2);
+        app.right_tab = RightTab::Projects;
+        app.workspace_roots = vec![root.clone()];
+        app.projects_loaded = true;
+        app.projects = vec![
+            ProjectInfo {
+                name: String::from("app-laravel"),
+                path: laravel_dir.clone(),
+                stacks: vec![String::from("Laravel"), String::from("PHP")],
+                git_branch: Some(String::from("main")),
+                git_dirty_count: 0,
+                active_ports: Vec::new(),
+                artifact_dirs: Vec::new(),
+            },
+            ProjectInfo {
+                name: String::from("yii2-portal"),
+                path: yii2_dir.clone(),
+                stacks: vec![String::from("Yii"), String::from("PHP")],
+                git_branch: Some(String::from("main")),
+                git_dirty_count: 0,
+                active_ports: Vec::new(),
+                artifact_dirs: Vec::new(),
+            },
+        ];
+        app.clamp_project_selection();
+
+        let backend = ratatui::backend::TestBackend::new(130, 36);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        let mut req_refresh = false;
+
+        // Open Localhost overlay for Laravel project via `l`
+        handle_key(&mut app, None, KeyCode::Char('l'), &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::Localhost { .. }));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered_laravel: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered_laravel.contains("LOCALHOST · app-laravel"));
+        assert!(rendered_laravel.contains("Laravel Artisan Serve"));
+        assert!(rendered_laravel.contains("php artisan serve"));
+
+        // Enter custom command editor via `e`, verify box renders, then cancel with Esc.
+        handle_key(&mut app, None, KeyCode::Char('e'), &mut req_refresh);
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered_edit: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered_edit.contains("CUSTOM COMMAND"));
+        handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+        handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+        assert!(matches!(app.overlay, Overlay::None));
+
+        // Move to Yii2 project and verify frontend/backend presets render cleanly.
+        handle_key(&mut app, None, KeyCode::Down, &mut req_refresh);
+        handle_key(&mut app, None, KeyCode::Char('l'), &mut req_refresh);
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered_yii: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered_yii.contains("Yii2 Advanced Frontend"));
+        assert!(rendered_yii.contains("Yii2 Advanced Backend"));
+        handle_key(&mut app, None, KeyCode::Esc, &mut req_refresh);
+
+        // Bind a safe long-running test command in-memory to exercise one-tap `L` start & stop.
+        app.localhost_profiles.insert(
+            yii2_dir.clone(),
+            SavedLocalhostProfile {
+                label: String::from("Test Sleeper"),
+                program: String::from("sleep"),
+                args: vec![String::from("30")],
+                port: Some(8088),
+                working_dir: None,
+            },
+        );
+        handle_key(&mut app, None, KeyCode::Char('L'), &mut req_refresh);
+        assert!(app.dev_servers.contains_key(&yii2_dir));
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered_live: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered_live.contains(":8088"));
+
+        // Pressing `L` again stops the server and cleans up.
+        handle_key(&mut app, None, KeyCode::Char('L'), &mut req_refresh);
+        assert!(!app.dev_servers.contains_key(&yii2_dir));
+        app.stop_all_dev_servers();
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }
