@@ -24,7 +24,7 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use suppaftp::list::File as FtpListFile;
 use suppaftp::types::FileType;
-use suppaftp::{RustlsConnector, RustlsFtpStream};
+use suppaftp::{RustlsConnector, RustlsFtpStream, Status};
 
 use crate::env::{expand_tilde, load_workspace_roots, scan_workspaces};
 use crate::error::CremlynError;
@@ -308,6 +308,9 @@ pub struct UploadReport {
     pub created_dirs: usize,
     /// Non-fatal per-file errors encountered during transfer.
     pub errors: Vec<String>,
+    /// Relative paths that succeeded during this upload run.
+    #[serde(default)]
+    pub uploaded_paths: Vec<String>,
 }
 
 /// Result returned after pulling remote changes to local via [`pull_remote_changes`].
@@ -321,6 +324,9 @@ pub struct PullReport {
     pub created_dirs: usize,
     /// Non-fatal per-file errors encountered during transfer.
     pub errors: Vec<String>,
+    /// Relative paths that succeeded during this pull run.
+    #[serde(default)]
+    pub pulled_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -986,6 +992,7 @@ pub fn upload_pending(
             uploaded_bytes: 0,
             created_dirs: 0,
             errors: Vec::new(),
+            uploaded_paths: Vec::new(),
         });
     }
 
@@ -1020,6 +1027,7 @@ pub fn pull_remote_changes(
             pulled_bytes: 0,
             created_dirs: 0,
             errors: Vec::new(),
+            pulled_paths: Vec::new(),
         });
     }
 
@@ -1910,11 +1918,13 @@ fn pull_sftp(
 
     let mut pulled_files = 0usize;
     let mut pulled_bytes = 0u64;
+    let mut pulled_paths = Vec::new();
     for (local_path, rel) in expected_files {
         match fs::metadata(&local_path) {
             Ok(meta) => {
                 pulled_files += 1;
                 pulled_bytes = pulled_bytes.saturating_add(meta.len());
+                pulled_paths.push(rel);
             }
             Err(err) => errors.push(format!("{rel}: not downloaded ({err})")),
         }
@@ -1925,6 +1935,7 @@ fn pull_sftp(
         pulled_bytes,
         created_dirs,
         errors,
+        pulled_paths,
     })
 }
 
@@ -1940,6 +1951,7 @@ fn upload_sftp(
     let mut batch = String::new();
     let mut uploaded_files = 0usize;
     let mut uploaded_bytes = 0u64;
+    let mut uploaded_paths = Vec::new();
     let mut errors = Vec::new();
 
     for item in items {
@@ -1970,6 +1982,7 @@ fn upload_sftp(
         batch.push_str(&format!("put -p {q_local} {q_remote}\n"));
         uploaded_files += 1;
         uploaded_bytes = uploaded_bytes.saturating_add(item.local_size.unwrap_or(0));
+        uploaded_paths.push(item.relative_path.clone());
     }
 
     if uploaded_files > 0 {
@@ -1981,6 +1994,7 @@ fn upload_sftp(
         uploaded_bytes,
         created_dirs,
         errors,
+        uploaded_paths,
     })
 }
 
@@ -2364,16 +2378,91 @@ fn list_ftp_entries(
     Ok(parsed)
 }
 
+fn ftp_target_dir_and_name(base: &str, relative_path: &str) -> Option<(String, String)> {
+    let rel_path = Path::new(relative_path);
+    let filename = rel_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())?;
+    let mut target_dir = base.to_string();
+    if let Some(parent_rel) = rel_path.parent() {
+        for comp in parent_rel.components() {
+            let seg = comp.as_os_str().to_string_lossy();
+            if !seg.is_empty() && seg != "." {
+                target_dir = join_remote_path(&target_dir, &seg);
+            }
+        }
+    }
+    Some((target_dir, filename))
+}
+
+fn ftp_cwd_cached(
+    ftp: &mut RustlsFtpStream,
+    cur_dir: &mut Option<String>,
+    target_dir: &str,
+) -> Result<(), String> {
+    if cur_dir.as_deref() == Some(target_dir) {
+        return Ok(());
+    }
+    let rel_dir = target_dir.trim_start_matches('/');
+    let ok = ftp.cwd(target_dir).is_ok() || (!rel_dir.is_empty() && ftp.cwd(rel_dir).is_ok());
+    if ok {
+        *cur_dir = Some(target_dir.to_string());
+        Ok(())
+    } else {
+        *cur_dir = None;
+        Err(String::from("remote cwd failed"))
+    }
+}
+
+fn ftp_ensure_dirs(
+    ftp: &mut RustlsFtpStream,
+    base: &str,
+    relative_path: &str,
+    ensured_dirs: &mut HashSet<String>,
+    cur_dir: &mut Option<String>,
+) -> usize {
+    let mut created = 0usize;
+    let Some(parent_rel) = Path::new(relative_path).parent() else {
+        return 0;
+    };
+    let mut dir = base.to_string();
+    for comp in parent_rel.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        dir = join_remote_path(&dir, &seg);
+        if ensured_dirs.insert(dir.clone()) {
+            let rel_dir = dir.trim_start_matches('/');
+            if ftp.cwd(&dir).is_ok() || (!rel_dir.is_empty() && ftp.cwd(rel_dir).is_ok()) {
+                *cur_dir = Some(dir.clone());
+            } else {
+                *cur_dir = None;
+                if ftp.mkdir(&dir).is_ok() {
+                    created += 1;
+                }
+            }
+        }
+    }
+    created
+}
+
 fn pull_ftp(
     target: &RemoteTarget,
     auth: &RemoteAuth,
     local_root: &Path,
     items: &[&SyncItem],
 ) -> Result<PullReport, CremlynError> {
-    let mut ftp = connect_ftp(target, auth, false)?;
-    let report = pull_ftp_stream(&mut ftp, &target.remote_path, local_root, items);
-    let _ = ftp.quit();
-    Ok(report)
+    let ftp = connect_ftp(target, auth, false)?;
+    Ok(pull_ftp_stream(
+        target,
+        auth,
+        false,
+        ftp,
+        &target.remote_path,
+        local_root,
+        items,
+    ))
 }
 
 fn pull_ftps(
@@ -2382,14 +2471,23 @@ fn pull_ftps(
     local_root: &Path,
     items: &[&SyncItem],
 ) -> Result<PullReport, CremlynError> {
-    let mut ftp = connect_ftp(target, auth, true)?;
-    let report = pull_ftp_stream(&mut ftp, &target.remote_path, local_root, items);
-    let _ = ftp.quit();
-    Ok(report)
+    let ftp = connect_ftp(target, auth, true)?;
+    Ok(pull_ftp_stream(
+        target,
+        auth,
+        true,
+        ftp,
+        &target.remote_path,
+        local_root,
+        items,
+    ))
 }
 
 fn pull_ftp_stream(
-    ftp: &mut RustlsFtpStream,
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    use_tls: bool,
+    mut ftp: RustlsFtpStream,
     remote_root: &str,
     local_root: &Path,
     items: &[&SyncItem],
@@ -2398,33 +2496,26 @@ fn pull_ftp_stream(
     let mut pulled_files = 0usize;
     let mut pulled_bytes = 0u64;
     let mut created_dirs = 0usize;
+    let mut pulled_paths = Vec::new();
     let mut errors = Vec::new();
 
-    for item in items {
+    // Group adjacent transfers by directory so one `CWD` covers a whole folder.
+    let mut ordered: Vec<(String, String, &SyncItem)> = items
+        .iter()
+        .filter_map(|item| {
+            ftp_target_dir_and_name(&base, &item.relative_path)
+                .map(|(dir, name)| (dir, name, *item))
+        })
+        .collect();
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.relative_path.cmp(&b.2.relative_path))
+    });
+
+    let mut cur_dir: Option<String> = None;
+
+    for (target_dir, filename, item) in ordered {
         let local_path = local_root.join(&item.relative_path);
-        let rel_path = Path::new(&item.relative_path);
-        let Some(filename) = rel_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-
-        let mut target_dir = base.clone();
-        if let Some(parent_rel) = rel_path.parent() {
-            for comp in parent_rel.components() {
-                let seg = comp.as_os_str().to_string_lossy();
-                if !seg.is_empty() && seg != "." {
-                    target_dir = join_remote_path(&target_dir, &seg);
-                }
-            }
-        }
-
-        if ftp.cwd(&target_dir).is_err() && ftp.cwd(target_dir.trim_start_matches('/')).is_err() {
-            errors.push(format!("{}: remote cwd failed", item.relative_path));
-            continue;
-        }
-
         if let Some(parent) = local_path.parent()
             && !parent.exists()
         {
@@ -2440,38 +2531,68 @@ fn pull_ftp_stream(
             }
         }
 
-        match ftp.retr_as_buffer(&filename) {
-            Ok(cursor) => {
-                let data = cursor.into_inner();
-                let len = data.len() as u64;
-                match fs::write(&local_path, data) {
-                    Ok(()) => {
-                        if let Some(rm) = item.remote_mtime
-                            && rm > 0
-                            && let Ok(file) = File::options().write(true).open(&local_path)
-                        {
-                            let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(rm as u64));
-                        }
-                        pulled_files += 1;
-                        pulled_bytes = pulled_bytes.saturating_add(len);
+        let mut downloaded = None;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if let Err(err) = ftp_cwd_cached(&mut ftp, &mut cur_dir, &target_dir) {
+                last_err = err;
+            } else {
+                match ftp.retr_as_buffer(&filename) {
+                    Ok(cursor) => {
+                        downloaded = Some(cursor.into_inner());
+                        break;
                     }
                     Err(err) => {
-                        errors.push(format!(
-                            "{}: local write failed ({err})",
-                            item.relative_path
-                        ));
+                        cur_dir = None;
+                        last_err = format!("download failed ({err})");
                     }
                 }
             }
-            Err(err) => errors.push(format!("{}: download failed ({err})", item.relative_path)),
+            if attempt == 0
+                && let Ok(fresh) = connect_ftp(target, auth, use_tls)
+            {
+                let _ = ftp.quit();
+                ftp = fresh;
+                cur_dir = None;
+            } else {
+                break;
+            }
+        }
+
+        let Some(data) = downloaded else {
+            errors.push(format!("{}: {last_err}", item.relative_path));
+            continue;
+        };
+
+        let len = data.len() as u64;
+        match fs::write(&local_path, data) {
+            Ok(()) => {
+                if let Some(rm) = item.remote_mtime
+                    && rm > 0
+                    && let Ok(file) = File::options().write(true).open(&local_path)
+                {
+                    let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(rm as u64));
+                }
+                pulled_files += 1;
+                pulled_bytes = pulled_bytes.saturating_add(len);
+                pulled_paths.push(item.relative_path.clone());
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "{}: local write failed ({err})",
+                    item.relative_path
+                ));
+            }
         }
     }
 
+    let _ = ftp.quit();
     PullReport {
         pulled_files,
         pulled_bytes,
         created_dirs,
         errors,
+        pulled_paths,
     }
 }
 
@@ -2481,10 +2602,16 @@ fn upload_ftp(
     local_root: &Path,
     items: &[&SyncItem],
 ) -> Result<UploadReport, CremlynError> {
-    let mut ftp = connect_ftp(target, auth, false)?;
-    let report = upload_ftp_stream(&mut ftp, &target.remote_path, local_root, items);
-    let _ = ftp.quit();
-    Ok(report)
+    let ftp = connect_ftp(target, auth, false)?;
+    Ok(upload_ftp_stream(
+        target,
+        auth,
+        false,
+        ftp,
+        &target.remote_path,
+        local_root,
+        items,
+    ))
 }
 
 fn upload_ftps(
@@ -2493,14 +2620,23 @@ fn upload_ftps(
     local_root: &Path,
     items: &[&SyncItem],
 ) -> Result<UploadReport, CremlynError> {
-    let mut ftp = connect_ftp(target, auth, true)?;
-    let report = upload_ftp_stream(&mut ftp, &target.remote_path, local_root, items);
-    let _ = ftp.quit();
-    Ok(report)
+    let ftp = connect_ftp(target, auth, true)?;
+    Ok(upload_ftp_stream(
+        target,
+        auth,
+        true,
+        ftp,
+        &target.remote_path,
+        local_root,
+        items,
+    ))
 }
 
 fn upload_ftp_stream(
-    ftp: &mut RustlsFtpStream,
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    use_tls: bool,
+    mut ftp: RustlsFtpStream,
     remote_root: &str,
     local_root: &Path,
     items: &[&SyncItem],
@@ -2510,57 +2646,75 @@ fn upload_ftp_stream(
     let mut uploaded_files = 0usize;
     let mut uploaded_bytes = 0u64;
     let mut created_dirs = 0usize;
+    let mut uploaded_paths = Vec::new();
     let mut errors = Vec::new();
+    let mut cur_dir: Option<String> = None;
 
     for item in items {
         let local_path = local_root.join(&item.relative_path);
-        let rel_path = Path::new(&item.relative_path);
-        let Some(filename) = rel_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let Some((target_dir, filename)) = ftp_target_dir_and_name(&base, &item.relative_path)
         else {
             continue;
         };
 
-        let mut target_dir = base.clone();
-        if let Some(parent_rel) = rel_path.parent() {
-            for comp in parent_rel.components() {
-                let seg = comp.as_os_str().to_string_lossy();
-                if seg.is_empty() || seg == "." {
-                    continue;
+        let mut uploaded = None;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            created_dirs += ftp_ensure_dirs(
+                &mut ftp,
+                &base,
+                &item.relative_path,
+                &mut ensured_dirs,
+                &mut cur_dir,
+            );
+            if let Err(err) = ftp_cwd_cached(&mut ftp, &mut cur_dir, &target_dir) {
+                last_err = err;
+            } else {
+                match File::open(&local_path) {
+                    Ok(mut reader) => match ftp.put_file(&filename, &mut reader) {
+                        Ok(bytes) => {
+                            uploaded = Some(bytes);
+                            break;
+                        }
+                        Err(err) => {
+                            cur_dir = None;
+                            last_err = format!("upload failed ({err})");
+                        }
+                    },
+                    Err(err) => {
+                        last_err = format!("local read failed ({err})");
+                        break;
+                    }
                 }
-                target_dir = join_remote_path(&target_dir, &seg);
-                if ensured_dirs.insert(target_dir.clone())
-                    && ftp.cwd(&target_dir).is_err()
-                    && ftp.mkdir(&target_dir).is_ok()
-                {
-                    created_dirs += 1;
-                }
+            }
+            if attempt == 0
+                && let Ok(fresh) = connect_ftp(target, auth, use_tls)
+            {
+                let _ = ftp.quit();
+                ftp = fresh;
+                cur_dir = None;
+            } else {
+                break;
             }
         }
 
-        if let Err(err) = ftp.cwd(&target_dir) {
-            errors.push(format!("{}: remote cwd failed ({err})", item.relative_path));
-            continue;
-        }
-
-        match File::open(&local_path) {
-            Ok(mut reader) => match ftp.put_file(&filename, &mut reader) {
-                Ok(bytes) => {
-                    uploaded_files += 1;
-                    uploaded_bytes = uploaded_bytes.saturating_add(bytes);
-                }
-                Err(err) => errors.push(format!("{}: upload failed ({err})", item.relative_path)),
-            },
-            Err(err) => errors.push(format!("{}: local read failed ({err})", item.relative_path)),
+        match uploaded {
+            Some(bytes) => {
+                uploaded_files += 1;
+                uploaded_bytes = uploaded_bytes.saturating_add(bytes);
+                uploaded_paths.push(item.relative_path.clone());
+            }
+            None => errors.push(format!("{}: {last_err}", item.relative_path)),
         }
     }
 
+    let _ = ftp.quit();
     UploadReport {
         uploaded_files,
         uploaded_bytes,
         created_dirs,
         errors,
+        uploaded_paths,
     }
 }
 
@@ -3025,22 +3179,7 @@ fn verify_same_size_sftp(
     }
 
     // Fallback for SFTP-only chroots: batch-download small candidates into a temp dir and compare.
-    const MAX_FILES: usize = 60;
-    const MAX_FILE_BYTES: u64 = 256 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 3 * 1024 * 1024;
-
-    let mut selected = Vec::new();
-    let mut budget = 0u64;
-    for (rel, sz) in candidates {
-        if selected.len() >= MAX_FILES || *sz > MAX_FILE_BYTES {
-            continue;
-        }
-        if budget.saturating_add(*sz) > MAX_TOTAL_BYTES {
-            break;
-        }
-        budget = budget.saturating_add(*sz);
-        selected.push(rel.clone());
-    }
+    let selected = select_verify_candidates(candidates, 120, 256 * 1024, 6 * 1024 * 1024);
     if selected.is_empty() {
         return HashSet::new();
     }
@@ -3195,6 +3334,64 @@ fn parse_sha256sum_line(line: &str) -> Option<(String, String)> {
     Some((hex.to_ascii_lowercase(), rel.to_string()))
 }
 
+/// Extract a SHA-256 hex digest from a `SITE XSHA256` reply payload.
+///
+/// Servers disagree on the shape: cPanel/ProFTPD answer `213 SHA256 <offset>-<hex> <path>`,
+/// Pure-FTPd answers `213 <hex>`, and some answer with `250`. Any whitespace-separated token that
+/// is exactly 64 hex characters — optionally carrying a `<digits>-` byte offset prefix — is
+/// accepted; anything else means the server did not actually answer with a digest.
+fn extract_ftp_sha256_digest(line: &str) -> Option<String> {
+    for token in line.split_whitespace() {
+        let candidate = match token.split_once('-') {
+            Some((offset, rest))
+                if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                rest
+            }
+            _ => token,
+        };
+        if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(candidate.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Pack smallest same-size candidates first up to the byte/file budget, then sort by path
+/// so remote directory walks stay cache-friendly across workers.
+fn select_verify_candidates(
+    candidates: &[(String, u64)],
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Vec<String> {
+    let mut small_first: Vec<(&str, u64)> = candidates
+        .iter()
+        .filter(|(_, sz)| *sz <= max_file_bytes)
+        .map(|(rel, sz)| (rel.as_str(), *sz))
+        .collect();
+    small_first.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut selected = Vec::new();
+    let mut budget = 0u64;
+    for (rel, sz) in small_first {
+        if selected.len() >= max_files || budget.saturating_add(sz) > max_total_bytes {
+            break;
+        }
+        budget = budget.saturating_add(sz);
+        selected.push(rel.to_string());
+    }
+    selected.sort();
+    selected
+}
+
+/// Prove which same-size candidates are byte-identical without transferring their contents.
+///
+/// Fast path first: ask the server for a SHA-256 digest per file (`SITE XSHA256`, supported by
+/// cPanel/ProFTPD and Pure-FTPd). Anything the server answers for is decided — equal digests go
+/// into the verified set, different digests stay flagged as modified. Whatever the server cannot
+/// answer (older vsftpd, chroot without the extension, dropped link) falls back to the budgeted
+/// byte-compare download below.
 fn verify_same_size_ftp(
     target: &RemoteTarget,
     auth: &RemoteAuth,
@@ -3202,22 +3399,115 @@ fn verify_same_size_ftp(
     candidates: &[(String, u64)],
     use_tls: bool,
 ) -> HashSet<String> {
-    const MAX_FILES: usize = 80;
-    const MAX_FILE_BYTES: u64 = 512 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+    let (mut identical, undecided) =
+        try_verify_ftp_sha256(target, auth, local_root, candidates, use_tls);
+    if undecided.is_empty() {
+        return identical;
+    }
+    let remaining: Vec<(String, u64)> = candidates
+        .iter()
+        .filter(|(rel, _)| undecided.contains(rel))
+        .cloned()
+        .collect();
+    identical.extend(download_compare_ftp(
+        target, auth, local_root, &remaining, use_tls,
+    ));
+    identical
+}
 
-    let mut selected = Vec::new();
-    let mut budget = 0u64;
-    for (rel, sz) in candidates {
-        if selected.len() >= MAX_FILES || *sz > MAX_FILE_BYTES {
-            continue;
-        }
-        if budget.saturating_add(*sz) > MAX_TOTAL_BYTES {
+/// Ask the server for a SHA-256 digest per candidate via the `XSHA256` site extension.
+///
+/// Returns `(identical, undecided)`. `identical` holds paths proven byte-equal to the local copy;
+/// `undecided` holds paths the server could not answer for, so the caller can fall back to
+/// downloading that remainder. A digest that differs is decided too — it is simply not identical,
+/// which is how a genuine remote modification is confirmed without transferring the file.
+fn try_verify_ftp_sha256(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+    candidates: &[(String, u64)],
+    use_tls: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    /// Guard against thousands of round trips on a huge tree; the rest falls back to downloads.
+    const MAX_PROBES: usize = 2_000;
+
+    let mut identical = HashSet::new();
+    let mut undecided: HashSet<String> = candidates.iter().map(|(rel, _)| rel.clone()).collect();
+    if candidates.is_empty() {
+        return (identical, undecided);
+    }
+
+    let base = normalize_remote_path(&target.remote_path);
+    let mut ordered: Vec<(String, String, String)> = candidates
+        .iter()
+        .filter_map(|(rel, _)| {
+            ftp_target_dir_and_name(&base, rel).map(|(dir, name)| (dir, name, rel.clone()))
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    if ordered.is_empty() {
+        return (identical, undecided);
+    }
+
+    let Ok(mut ftp) = connect_ftp(target, auth, use_tls) else {
+        return (identical, undecided);
+    };
+    let mut cur_dir: Option<String> = None;
+    let mut decided: HashSet<String> = HashSet::new();
+
+    for (probe, (target_dir, filename, rel)) in ordered.iter().enumerate() {
+        if probe >= MAX_PROBES {
             break;
         }
-        budget = budget.saturating_add(*sz);
-        selected.push(rel.clone());
+        let Ok(local_bytes) = fs::read(local_root.join(rel)) else {
+            continue;
+        };
+        let local_hex = sha256_hex(&local_bytes);
+        drop(local_bytes);
+
+        if ftp_cwd_cached(&mut ftp, &mut cur_dir, target_dir).is_err() {
+            break;
+        }
+        let reply = ftp.custom_command(
+            format!("XSHA256 {filename}"),
+            &[
+                Status::File,
+                Status::CommandOk,
+                Status::RequestedFileActionOk,
+            ],
+        );
+        let Ok(response) = reply else {
+            // Extension unsupported or the link dropped: stop probing, download the remainder.
+            break;
+        };
+        if let Some(remote_hex) =
+            extract_ftp_sha256_digest(&String::from_utf8_lossy(&response.body))
+        {
+            decided.insert(rel.clone());
+            if remote_hex == local_hex {
+                identical.insert(rel.clone());
+            }
+        }
     }
+    let _ = ftp.quit();
+
+    undecided.retain(|rel| !decided.contains(rel));
+    (identical, undecided)
+}
+
+/// Budgeted fallback: download same-size candidates and compare bytes (no server digest support).
+fn download_compare_ftp(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+    candidates: &[(String, u64)],
+    use_tls: bool,
+) -> HashSet<String> {
+    const MAX_FILES: usize = 250;
+    const MAX_FILE_BYTES: u64 = 512 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
+
+    let selected = select_verify_candidates(candidates, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES);
     if selected.is_empty() {
         return HashSet::new();
     }
@@ -3239,42 +3529,36 @@ fn verify_same_size_ftp(
             let Ok(mut ftp) = connect_ftp(&t, &a, use_tls) else {
                 return;
             };
-            let mut cur_dir = String::new();
+            let mut cur_dir: Option<String> = None;
             loop {
                 let next = q.lock().ok().and_then(|mut g| g.pop_front());
                 let Some(rel) = next else {
                     break;
                 };
-                let rel_path = Path::new(&rel);
-                let Some(filename) = rel_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                else {
+                let Some((target_dir, filename)) = ftp_target_dir_and_name(&base_c, &rel) else {
                     continue;
                 };
-                let mut target_dir = base_c.clone();
-                if let Some(parent_rel) = rel_path.parent() {
-                    for comp in parent_rel.components() {
-                        let seg = comp.as_os_str().to_string_lossy();
-                        if !seg.is_empty() && seg != "." {
-                            target_dir = join_remote_path(&target_dir, &seg);
-                        }
-                    }
-                }
-                if cur_dir != target_dir {
-                    if ftp.cwd(&target_dir).is_err()
-                        && ftp.cwd(target_dir.trim_start_matches('/')).is_err()
+                for attempt in 0..2 {
+                    if ftp_cwd_cached(&mut ftp, &mut cur_dir, &target_dir).is_ok()
+                        && let Ok(cursor) = ftp.retr_as_buffer(&filename)
                     {
-                        continue;
+                        if let Ok(local_bytes) = fs::read(root_c.join(&rel))
+                            && cursor.into_inner() == local_bytes
+                            && let Ok(mut set) = id.lock()
+                        {
+                            set.insert(rel);
+                        }
+                        break;
                     }
-                    cur_dir = target_dir;
-                }
-                if let Ok(cursor) = ftp.retr_as_buffer(&filename)
-                    && let Ok(local_bytes) = fs::read(root_c.join(&rel))
-                    && cursor.into_inner() == local_bytes
-                    && let Ok(mut set) = id.lock()
-                {
-                    set.insert(rel);
+                    cur_dir = None;
+                    if attempt == 0
+                        && let Ok(fresh) = connect_ftp(&t, &a, use_tls)
+                    {
+                        let _ = ftp.quit();
+                        ftp = fresh;
+                    } else {
+                        break;
+                    }
                 }
             }
             let _ = ftp.quit();
@@ -4437,5 +4721,70 @@ sftp> -ls -ln
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn select_verify_candidates_and_ftp_target_helpers_work_cleanly() {
+        let candidates = vec![
+            (String::from("z/big.webp"), 400_000),
+            (String::from("b/medium.php"), 1_500),
+            (String::from("a/tiny.js"), 400),
+            (String::from("c/too_large.bin"), 900_000),
+        ];
+        // Packs smallest first (`a/tiny.js` + `b/medium.php`) inside 5_000B budget, sorted by path
+        let chosen = select_verify_candidates(&candidates, 10, 512 * 1024, 5_000);
+        assert_eq!(chosen, vec!["a/tiny.js", "b/medium.php"]);
+
+        assert_eq!(
+            ftp_target_dir_and_name(
+                "/domains/mpsi/public_html",
+                "frontend/web/images/power-tool-&-accessories/pic.webp",
+            ),
+            Some((
+                String::from(
+                    "/domains/mpsi/public_html/frontend/web/images/power-tool-&-accessories"
+                ),
+                String::from("pic.webp"),
+            ))
+        );
+    }
+
+    #[test]
+    fn extract_ftp_sha256_digest_parses_cpanel_and_pureftpd_replies() {
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // cPanel/ProFTPD `SITE XSHA256` replies with a byte-offset prefix plus the path.
+        assert_eq!(
+            extract_ftp_sha256_digest(&format!("213 SHA256 0-{hex} ./app.php")),
+            Some(String::from(hex))
+        );
+        // Pure-FTPd replies with the bare digest after the status code.
+        assert_eq!(
+            extract_ftp_sha256_digest(&format!("213 {hex}")),
+            Some(String::from(hex))
+        );
+        // Some servers use 250 for the same payload.
+        assert_eq!(
+            extract_ftp_sha256_digest(&format!("250 {hex}")),
+            Some(String::from(hex))
+        );
+        // Digest is normalised to lowercase regardless of server casing.
+        assert_eq!(
+            extract_ftp_sha256_digest(&format!("213 {}", hex.to_uppercase())),
+            Some(String::from(hex))
+        );
+
+        // An MD5-length digest must not be mistaken for a SHA-256 one.
+        assert_eq!(
+            extract_ftp_sha256_digest("213 d41d8cd98f00b204e9800998ecf8427e"),
+            None
+        );
+        // Unsupported command and junk replies stay undecided.
+        assert_eq!(
+            extract_ftp_sha256_digest("500 XSHA256: command not understood"),
+            None
+        );
+        assert_eq!(extract_ftp_sha256_digest("213 OK"), None);
+        assert_eq!(extract_ftp_sha256_digest(""), None);
     }
 }

@@ -891,7 +891,7 @@ pub fn render_sync_diff(
     write_frame_top(out, palette)?;
     let pull_count = report.pending_pull_count();
     let push_count = report.pending_upload_count();
-    let (badge_text, badge_fg) = if pull_count > 0 {
+    let (badge_text, badge_fg) = if report.remote_newer_count > 0 {
         (
             format!(" ↓ {} ON SERVER · PULL FIRST ", pull_count),
             "1;38;2;232;116;97",
@@ -900,6 +900,11 @@ pub fn render_sync_diff(
         (
             format!(" ↑ {} UNUPLOADED ", push_count),
             "1;38;2;242;193;102",
+        )
+    } else if pull_count > 0 {
+        (
+            format!(" ↓ {} SERVER-ONLY ", pull_count),
+            "1;38;2;92;201;154",
         )
     } else {
         (String::from(" ✓ IN SYNC "), "1;38;2;92;201;154")

@@ -432,12 +432,130 @@ struct WorkspacePicker {
     state: TableState,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectSyncBadge {
     Checking,
     Status { pull: usize, push: usize },
     Synced,
     Error,
+}
+
+/// Row filter for the `◆ SERVER SYNC` overlay so legacy server-only files can be hidden or acted
+/// on separately instead of forcing a pull of the whole remote tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncDiffFilter {
+    All,
+    PullFirst,
+    ServerOnly,
+    ToUpload,
+}
+
+impl SyncDiffFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::PullFirst,
+            Self::PullFirst => Self::ServerOnly,
+            Self::ServerOnly => Self::ToUpload,
+            Self::ToUpload => Self::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::PullFirst => "PULL FIRST",
+            Self::ServerOnly => "SRV ONLY",
+            Self::ToUpload => "TO UPLOAD",
+        }
+    }
+
+    /// `PullFirst` is deliberately only [`SyncItemKind::RemoteNewer`]: a server copy that is
+    /// merely *newer by timestamp* is a real conflict, while a server-only file the local tree
+    /// never had must not block an upload.
+    fn matches(self, kind: SyncItemKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::PullFirst => matches!(kind, SyncItemKind::RemoteNewer),
+            Self::ServerOnly => matches!(kind, SyncItemKind::RemoteNew),
+            Self::ToUpload => matches!(kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer),
+        }
+    }
+}
+
+/// Indices into `report.items` that the active filter keeps, so the table view, the row cursor and
+/// the bulk actions all stay aligned with what the user can actually see.
+fn filtered_sync_indices(report: &SyncDiffReport, filter: SyncDiffFilter) -> Vec<usize> {
+    report
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| filter.matches(item.kind))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Fit footer chips into `budget` characters without losing the important ones.
+///
+/// `title_bottom` is right-aligned, so an over-long line silently drops its *leftmost* text — which
+/// is where the selection/filter hints live. Each chip carries a drop priority (0 = never drop,
+/// higher = dropped first), so the filler hints disappear while `[f]`, `[p]`/`[u]` and `[Esc]` stay.
+fn fit_sync_footer(chips: &[(String, u8)], budget: usize) -> String {
+    let mut kept: Vec<(String, u8)> = chips.to_vec();
+    loop {
+        let joined = kept
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if joined.chars().count() <= budget {
+            return joined;
+        }
+        // Drop the highest-priority-for-dropping chip; bail out when only keepers remain.
+        let victim = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, priority))| *priority > 0)
+            .max_by_key(|(_, (_, priority))| *priority)
+            .map(|(idx, _)| idx);
+        let Some(idx) = victim else {
+            return joined;
+        };
+        kept.remove(idx);
+    }
+}
+
+/// Filter a freshly opened sync overlay starts on.
+///
+/// A cPanel/Linux server usually carries hundreds of files the local project never had (legacy
+/// assets, uploads, vendor trees that only exist remotely). Dumping those as `SRV NEW` rows buries
+/// the handful of files the user actually changed, so when there is nothing to pull but something
+/// to push, open on `TO UPLOAD`. A real conflict (`srv-mod`) always opens on `ALL` so it cannot be
+/// missed, and when there is nothing to push there is nothing to hide.
+fn default_sync_filter(report: &SyncDiffReport) -> SyncDiffFilter {
+    if report.remote_newer_count > 0 {
+        SyncDiffFilter::All
+    } else if report.pending_upload_count() > 0 {
+        SyncDiffFilter::ToUpload
+    } else {
+        SyncDiffFilter::All
+    }
+}
+
+/// Narrow a report to the rows the user is currently acting on: the filtered rows, intersected
+/// with an explicit selection when there is one. This is what makes `[f] SRV ONLY` + `[p]` pull
+/// only those files instead of the whole remote tree.
+fn scoped_sync_report(
+    report: &SyncDiffReport,
+    visible: &[usize],
+    selected: &HashSet<String>,
+) -> SyncDiffReport {
+    let scope: HashSet<String> = visible
+        .iter()
+        .filter_map(|idx| report.items.get(*idx))
+        .map(|item| item.relative_path.clone())
+        .filter(|path| selected.is_empty() || selected.contains(path))
+        .collect();
+    report.filter_paths(&scope)
 }
 
 #[derive(Debug, Clone)]
@@ -526,13 +644,11 @@ enum SyncWorkerMsg {
     Upload {
         project_path: PathBuf,
         target_uri: String,
-        uploaded_paths: HashSet<String>,
         result: std::result::Result<UploadReport, String>,
     },
     Pull {
         project_path: PathBuf,
         target_uri: String,
-        pulled_paths: HashSet<String>,
         result: std::result::Result<PullReport, String>,
     },
     GitDiff {
@@ -564,6 +680,15 @@ enum Overlay {
         remote: ResolvedRemote,
         report: SyncDiffReport,
         selected: HashSet<String>,
+        filter: SyncDiffFilter,
+        state: TableState,
+    },
+    /// Full list of per-file transfer errors, so a partially failed pull/upload can be inspected
+    /// instead of vanishing into a one-line toast.
+    SyncErrors {
+        project_path: PathBuf,
+        target_name: String,
+        errors: Vec<String>,
         state: TableState,
     },
     ConfirmUpload {
@@ -572,6 +697,7 @@ enum Overlay {
         report: SyncDiffReport,
         return_report: SyncDiffReport,
         selected: HashSet<String>,
+        filter: SyncDiffFilter,
     },
     ConfirmPull {
         project_path: PathBuf,
@@ -579,6 +705,7 @@ enum Overlay {
         report: SyncDiffReport,
         return_report: SyncDiffReport,
         selected: HashSet<String>,
+        filter: SyncDiffFilter,
     },
     GitSyncDiff {
         project_path: PathBuf,
@@ -922,6 +1049,9 @@ struct App {
     project_remotes: HashMap<PathBuf, ResolvedRemote>,
     project_sync_badges: HashMap<PathBuf, ProjectSyncBadge>,
     project_sync_cache: HashMap<PathBuf, (ResolvedRemote, SyncDiffReport)>,
+    /// Per-file errors from the most recent pull/upload, kept so `[e]` can open the full list
+    /// instead of losing them when the toast expires.
+    sync_errors: Vec<String>,
     project_git_badges: HashMap<PathBuf, ProjectGitBadge>,
     project_git_cache: HashMap<PathBuf, GitSyncReport>,
     project_last_sync: HashMap<PathBuf, LastProjectSync>,
@@ -1043,6 +1173,7 @@ impl App {
             project_remotes: HashMap::new(),
             project_sync_badges: HashMap::new(),
             project_sync_cache: HashMap::new(),
+            sync_errors: Vec::new(),
             project_git_badges: HashMap::new(),
             project_git_cache: HashMap::new(),
             project_last_sync: HashMap::new(),
@@ -1273,18 +1404,13 @@ impl App {
         report: SyncDiffReport,
     ) {
         let count = report.pending_upload_count();
+        self.sync_errors.clear();
         let target_uri = format!(
             "{}://{}{}",
             remote.target.protocol.label(),
             remote.target.host,
             remote.target.remote_path
         );
-        let uploaded_paths: HashSet<String> = report
-            .items
-            .iter()
-            .filter(|i| matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer))
-            .map(|i| i.relative_path.clone())
-            .collect();
         self.project_sync_badges
             .insert(project_path.clone(), ProjectSyncBadge::Checking);
         self.sync_status_text = Some(format!(
@@ -1300,7 +1426,6 @@ impl App {
             let _ = tx.send(SyncWorkerMsg::Upload {
                 project_path,
                 target_uri,
-                uploaded_paths,
                 result: res,
             });
         });
@@ -1313,18 +1438,13 @@ impl App {
         report: SyncDiffReport,
     ) {
         let count = report.pending_pull_count();
+        self.sync_errors.clear();
         let target_uri = format!(
             "{}://{}{}",
             remote.target.protocol.label(),
             remote.target.host,
             remote.target.remote_path
         );
-        let pulled_paths: HashSet<String> = report
-            .items
-            .iter()
-            .filter(|i| matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer))
-            .map(|i| i.relative_path.clone())
-            .collect();
         self.project_sync_badges
             .insert(project_path.clone(), ProjectSyncBadge::Checking);
         self.sync_status_text = Some(format!(
@@ -1340,7 +1460,6 @@ impl App {
             let _ = tx.send(SyncWorkerMsg::Pull {
                 project_path,
                 target_uri,
-                pulled_paths,
                 result: res,
             });
         });
@@ -2234,11 +2353,13 @@ impl App {
                             state.select(Some(0));
                         }
                         self.toast = None;
+                        let filter = default_sync_filter(&report);
                         self.overlay = Overlay::SyncDiff {
                             project_path,
                             remote,
                             report,
                             selected: HashSet::new(),
+                            filter,
                             state,
                         };
                     }
@@ -2265,7 +2386,6 @@ impl App {
             Ok(SyncWorkerMsg::Upload {
                 project_path,
                 target_uri,
-                uploaded_paths,
                 result,
             }) => {
                 self.sync_rx = None;
@@ -2275,7 +2395,7 @@ impl App {
                         if rep.uploaded_files > 0
                             && let Some(s) = store
                         {
-                            let mut files: Vec<String> = uploaded_paths.iter().cloned().collect();
+                            let mut files = rep.uploaded_paths.clone();
                             files.sort();
                             let proj_name = project_path
                                 .file_name()
@@ -2296,29 +2416,13 @@ impl App {
                                 rep.uploaded_bytes,
                             );
                         }
+                        let updated_badge = prune_synced_paths_from_cache(
+                            &mut self.project_sync_cache,
+                            &project_path,
+                            &rep.uploaded_paths,
+                        );
                         if rep.errors.is_empty() {
-                            let badge = if let Some((_, cached)) =
-                                self.project_sync_cache.get_mut(&project_path)
-                            {
-                                let before = cached.items.len();
-                                cached
-                                    .items
-                                    .retain(|i| !uploaded_paths.contains(&i.relative_path));
-                                let removed = before.saturating_sub(cached.items.len());
-                                recompute_sync_diff_counts(cached);
-                                cached.unchanged_count =
-                                    cached.unchanged_count.saturating_add(removed);
-                                let pull = cached.pending_pull_count();
-                                let push = cached.pending_upload_count();
-                                if pull > 0 || push > 0 {
-                                    ProjectSyncBadge::Status { pull, push }
-                                } else {
-                                    ProjectSyncBadge::Synced
-                                }
-                            } else {
-                                ProjectSyncBadge::Synced
-                            };
-                            self.project_sync_badges.insert(project_path, badge);
+                            self.project_sync_badges.insert(project_path, updated_badge);
                             self.set_toast(
                                 format!(
                                     "✓ Uploaded {} file(s) ({})",
@@ -2330,9 +2434,10 @@ impl App {
                         } else {
                             self.project_sync_badges
                                 .insert(project_path, ProjectSyncBadge::Error);
+                            self.sync_errors = rep.errors.clone();
                             self.set_toast(
                                 format!(
-                                    "▲ Uploaded {} with {} error(s): {}",
+                                    "▲ Uploaded {} with {} error(s): {} — press [e] to inspect",
                                     rep.uploaded_files,
                                     rep.errors.len(),
                                     rep.errors[0]
@@ -2351,7 +2456,6 @@ impl App {
             Ok(SyncWorkerMsg::Pull {
                 project_path,
                 target_uri,
-                pulled_paths,
                 result,
             }) => {
                 self.sync_rx = None;
@@ -2361,7 +2465,7 @@ impl App {
                         if rep.pulled_files > 0
                             && let Some(s) = store
                         {
-                            let mut files: Vec<String> = pulled_paths.iter().cloned().collect();
+                            let mut files = rep.pulled_paths.clone();
                             files.sort();
                             let proj_name = project_path
                                 .file_name()
@@ -2382,29 +2486,13 @@ impl App {
                                 rep.pulled_bytes,
                             );
                         }
+                        let updated_badge = prune_synced_paths_from_cache(
+                            &mut self.project_sync_cache,
+                            &project_path,
+                            &rep.pulled_paths,
+                        );
                         if rep.errors.is_empty() {
-                            let badge = if let Some((_, cached)) =
-                                self.project_sync_cache.get_mut(&project_path)
-                            {
-                                let before = cached.items.len();
-                                cached
-                                    .items
-                                    .retain(|i| !pulled_paths.contains(&i.relative_path));
-                                let removed = before.saturating_sub(cached.items.len());
-                                recompute_sync_diff_counts(cached);
-                                cached.unchanged_count =
-                                    cached.unchanged_count.saturating_add(removed);
-                                let pull = cached.pending_pull_count();
-                                let push = cached.pending_upload_count();
-                                if pull > 0 || push > 0 {
-                                    ProjectSyncBadge::Status { pull, push }
-                                } else {
-                                    ProjectSyncBadge::Synced
-                                }
-                            } else {
-                                ProjectSyncBadge::Synced
-                            };
-                            self.project_sync_badges.insert(project_path, badge);
+                            self.project_sync_badges.insert(project_path, updated_badge);
                             self.set_toast(
                                 format!(
                                     "✓ Pulled {} file(s) ({}) from server — press `Enter` to review or `s` to recheck",
@@ -2416,9 +2504,10 @@ impl App {
                         } else {
                             self.project_sync_badges
                                 .insert(project_path, ProjectSyncBadge::Error);
+                            self.sync_errors = rep.errors.clone();
                             self.set_toast(
                                 format!(
-                                    "▲ Pulled {} with {} error(s): {}",
+                                    "▲ Pulled {} with {} error(s): {} — press [e] to inspect",
                                     rep.pulled_files,
                                     rep.errors.len(),
                                     rep.errors[0]
@@ -4967,9 +5056,19 @@ fn handle_key(
             remote,
             report,
             selected,
+            filter,
             state,
         } => {
-            let len = report.items.len();
+            let visible = filtered_sync_indices(report, *filter);
+            let len = visible.len();
+            let row_item = |idx: usize| visible.get(idx).and_then(|i| report.items.get(*i));
+            let clamp_cursor = |state: &mut TableState, len: usize| {
+                if len == 0 {
+                    state.select(None);
+                } else {
+                    state.select(Some(state.selected().unwrap_or(0).min(len - 1)));
+                }
+            };
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     app.overlay = Overlay::None;
@@ -4982,9 +5081,23 @@ fn handle_key(
                     let cur = state.selected().unwrap_or(0);
                     state.select(Some(cur.saturating_sub(1)));
                 }
+                KeyCode::Char('f') => {
+                    *filter = filter.next();
+                    clamp_cursor(state, filtered_sync_indices(report, *filter).len());
+                }
+                KeyCode::Char('e') if !app.sync_errors.is_empty() => {
+                    let mut err_state = TableState::default();
+                    err_state.select(Some(0));
+                    app.overlay = Overlay::SyncErrors {
+                        project_path: project_path.clone(),
+                        target_name: remote.target.name.clone(),
+                        errors: app.sync_errors.clone(),
+                        state: err_state,
+                    };
+                }
                 KeyCode::Char(' ') if len > 0 => {
                     let cur = state.selected().unwrap_or(0);
-                    if let Some(item) = report.items.get(cur) {
+                    if let Some(item) = row_item(cur) {
                         if !selected.remove(&item.relative_path) {
                             selected.insert(item.relative_path.clone());
                         }
@@ -4994,18 +5107,24 @@ fn handle_key(
                     }
                 }
                 KeyCode::Char('a') if len > 0 => {
-                    if selected.len() == len {
-                        selected.clear();
+                    let visible_paths: Vec<String> = visible
+                        .iter()
+                        .filter_map(|i| report.items.get(*i))
+                        .map(|i| i.relative_path.clone())
+                        .collect();
+                    if visible_paths.iter().all(|p| selected.contains(p)) {
+                        for path in &visible_paths {
+                            selected.remove(path);
+                        }
                     } else {
-                        selected.clear();
-                        for item in &report.items {
-                            selected.insert(item.relative_path.clone());
+                        for path in visible_paths {
+                            selected.insert(path);
                         }
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Enter if len > 0 => {
                     let cur = state.selected().unwrap_or(0);
-                    if let Some(item) = report.items.get(cur).cloned() {
+                    if let Some(item) = row_item(cur).cloned() {
                         let remote_c = remote.clone();
                         let local_root = report.local_root.clone();
                         let return_to = Overlay::SyncDiff {
@@ -5013,6 +5132,7 @@ fn handle_key(
                             remote: remote.clone(),
                             report: report.clone(),
                             selected: selected.clone(),
+                            filter: *filter,
                             state: state.clone(),
                         };
                         app.start_remote_file_diff(remote_c, local_root, item, return_to);
@@ -5020,7 +5140,7 @@ fn handle_key(
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') if len > 0 => {
                     let cur = state.selected().unwrap_or(0);
-                    if let Some(item) = report.items.get(cur).cloned() {
+                    if let Some(item) = row_item(cur).cloned() {
                         let ignore_folder = code == KeyCode::Char('I');
                         let pat = if ignore_folder
                             && let Some((parent, _)) = item.relative_path.rsplit_once('/')
@@ -5041,12 +5161,7 @@ fn handle_key(
                                 if !remote.target.ignore_patterns.contains(&pat) {
                                     remote.target.ignore_patterns.push(pat.clone());
                                 }
-                                let new_len = report.items.len();
-                                if new_len == 0 {
-                                    state.select(None);
-                                } else {
-                                    state.select(Some(cur.min(new_len - 1)));
-                                }
+                                clamp_cursor(state, filtered_sync_indices(report, *filter).len());
                                 let report_copy = report.clone();
                                 let remote_copy = remote.clone();
                                 let pull = report_copy.pending_pull_count();
@@ -5072,11 +5187,7 @@ fn handle_key(
                     }
                 }
                 KeyCode::Char('p') => {
-                    let effective = if selected.is_empty() {
-                        report.clone()
-                    } else {
-                        report.filter_paths(selected)
-                    };
+                    let effective = scoped_sync_report(report, &visible, selected);
                     if effective.pending_pull_count() == 0 {
                         let is_err = !selected.is_empty();
                         let msg = if is_err {
@@ -5098,15 +5209,12 @@ fn handle_key(
                             report: effective,
                             return_report,
                             selected,
+                            filter: *filter,
                         };
                     }
                 }
                 KeyCode::Char('u') => {
-                    let effective = if selected.is_empty() {
-                        report.clone()
-                    } else {
-                        report.filter_paths(selected)
-                    };
+                    let effective = scoped_sync_report(report, &visible, selected);
                     if effective.pending_upload_count() == 0 {
                         let is_err = !selected.is_empty();
                         let msg = if is_err {
@@ -5128,6 +5236,7 @@ fn handle_key(
                             report: effective,
                             return_report,
                             selected,
+                            filter: *filter,
                         };
                     }
                 }
@@ -5148,12 +5257,62 @@ fn handle_key(
             }
             return false;
         }
+        Overlay::SyncErrors {
+            project_path,
+            target_name,
+            errors,
+            state,
+        } => {
+            let len = errors.len();
+            let count = len;
+            let target_name = target_name.clone();
+            let project_path = project_path.clone();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') => {
+                    // Return to the server sync overlay when the project is still cached.
+                    app.overlay = match app.project_sync_cache.get(&project_path).cloned() {
+                        Some((remote, report)) => {
+                            let mut diff_state = TableState::default();
+                            if !report.items.is_empty() {
+                                diff_state.select(Some(0));
+                            }
+                            Overlay::SyncDiff {
+                                project_path: project_path.clone(),
+                                remote,
+                                report: report.clone(),
+                                selected: HashSet::new(),
+                                filter: default_sync_filter(&report),
+                                state: diff_state,
+                            }
+                        }
+                        None => Overlay::None,
+                    };
+                    app.set_toast(
+                        format!(
+                            "▲ {count} transfer error(s) on {target_name} — press [e] to reopen"
+                        ),
+                        true,
+                    );
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some((cur + 1).min(len - 1)));
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    let cur = state.selected().unwrap_or(0);
+                    state.select(Some(cur.saturating_sub(1)));
+                }
+                _ => {}
+            }
+            return false;
+        }
         Overlay::ConfirmUpload {
             project_path,
             remote,
             report,
             return_report,
             selected,
+            filter,
         } => {
             let (project_path, remote, report, return_report, selected) = (
                 project_path.clone(),
@@ -5177,6 +5336,7 @@ fn handle_key(
                         remote,
                         report: return_report,
                         selected,
+                        filter: *filter,
                         state,
                     };
                 }
@@ -5190,6 +5350,7 @@ fn handle_key(
             report,
             return_report,
             selected,
+            filter,
         } => {
             let (project_path, remote, report, return_report, selected) = (
                 project_path.clone(),
@@ -5213,6 +5374,7 @@ fn handle_key(
                         remote,
                         report: return_report,
                         selected,
+                        filter: *filter,
                         state,
                     };
                 }
@@ -6903,11 +7065,13 @@ fn handle_key(
                         if !report.items.is_empty() {
                             state.select(Some(0));
                         }
+                        let filter = default_sync_filter(&report);
                         app.overlay = Overlay::SyncDiff {
                             project_path: project.path,
                             remote,
                             report,
                             selected: HashSet::new(),
+                            filter,
                             state,
                         };
                     } else if let Some(report) = app.project_git_cache.get(&project.path).cloned() {
@@ -7195,6 +7359,7 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
         let key_input = key_input.clone();
         draw_ai_keys_overlay(frame, area, &providers, selected, key_input.as_deref());
     } else {
+        let sync_error_count = app.sync_errors.len();
         match &mut app.overlay {
             Overlay::None => {}
             Overlay::Inspect(detail) => {
@@ -7214,13 +7379,37 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
                 remote,
                 report,
                 selected,
+                filter,
                 state,
                 ..
             } => {
                 let remote = remote.clone();
                 let report = report.clone();
                 let selected = selected.clone();
-                draw_sync_diff_overlay(frame, area, &remote, &report, &selected, state);
+                let filter = *filter;
+                let error_count = sync_error_count;
+                draw_sync_diff_overlay(
+                    frame,
+                    area,
+                    &remote,
+                    &report,
+                    SyncDiffView {
+                        selected: &selected,
+                        filter,
+                        error_count,
+                    },
+                    state,
+                );
+            }
+            Overlay::SyncErrors {
+                target_name,
+                errors,
+                state,
+                ..
+            } => {
+                let target_name = target_name.clone();
+                let errors = errors.clone();
+                draw_sync_errors_overlay(frame, area, &target_name, &errors, state);
             }
             Overlay::ConfirmUpload { remote, report, .. } => {
                 let remote = remote.clone();
@@ -11803,6 +11992,35 @@ fn parse_remote_uri(raw: &str, project_path: &std::path::Path) -> Result<Resolve
     })
 }
 
+/// Remove actually transferred files from the cached project diff so partial pulls/uploads
+/// never keep completed items stuck in the modal list.
+fn prune_synced_paths_from_cache(
+    cache: &mut HashMap<PathBuf, (ResolvedRemote, SyncDiffReport)>,
+    project_path: &Path,
+    synced_paths: &[String],
+) -> ProjectSyncBadge {
+    let Some((_, cached)) = cache.get_mut(project_path) else {
+        return ProjectSyncBadge::Synced;
+    };
+    if !synced_paths.is_empty() {
+        let done: HashSet<&str> = synced_paths.iter().map(String::as_str).collect();
+        let before = cached.items.len();
+        cached
+            .items
+            .retain(|i| !done.contains(i.relative_path.as_str()));
+        let removed = before.saturating_sub(cached.items.len());
+        recompute_sync_diff_counts(cached);
+        cached.unchanged_count = cached.unchanged_count.saturating_add(removed);
+    }
+    let pull = cached.pending_pull_count();
+    let push = cached.pending_upload_count();
+    if pull > 0 || push > 0 {
+        ProjectSyncBadge::Status { pull, push }
+    } else {
+        ProjectSyncBadge::Synced
+    }
+}
+
 fn recompute_sync_diff_counts(report: &mut SyncDiffReport) {
     report.remote_newer_count = 0;
     report.remote_new_count = 0;
@@ -11840,49 +12058,105 @@ fn recompute_sync_diff_counts(report: &mut SyncDiffReport) {
     }
 }
 
+/// Everything the sync overlay needs about the user's current view, so the draw fn stays within
+/// clippy's argument budget as filters and error counts get added.
+struct SyncDiffView<'a> {
+    selected: &'a HashSet<String>,
+    filter: SyncDiffFilter,
+    error_count: usize,
+}
+
+/// Third summary line: what the filter is showing, and how much it is hiding.
+///
+/// Without this the overlay looks broken — 344 `SRV NEW` rows are simply *absent* with no
+/// explanation, and the right-aligned footer can trim the `[f]` hint.
+fn filter_line(report: &SyncDiffReport, filter: SyncDiffFilter, visible: usize) -> Line<'static> {
+    let hidden = report.items.len().saturating_sub(visible);
+    let mut spans = vec![
+        Span::styled("  FILTER  ", Style::default().fg(palette().sage)),
+        Span::styled(
+            filter.label().to_string(),
+            Style::default()
+                .fg(palette().canvas)
+                .bg(palette().sage)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  showing {visible}/{}", report.items.len()),
+            Style::default().fg(palette().mint),
+        ),
+    ];
+    if hidden > 0 {
+        spans.push(Span::styled(
+            format!(" · {hidden} hidden"),
+            Style::default().fg(palette().amber),
+        ));
+    }
+    spans.push(Span::styled(
+        " · [f] cycle · [a] select all",
+        Style::default().fg(palette().sage),
+    ));
+    Line::from(spans)
+}
+
 fn draw_sync_diff_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     remote: &ResolvedRemote,
     report: &SyncDiffReport,
-    selected: &HashSet<String>,
+    view: SyncDiffView<'_>,
     state: &mut TableState,
 ) {
+    let SyncDiffView {
+        selected,
+        filter,
+        error_count,
+    } = view;
     let popup = centered_fixed_rect(94, 24, area);
     frame.render_widget(Clear, popup);
 
+    let visible = filtered_sync_indices(report, filter);
+    let visible_set: HashSet<usize> = visible.iter().copied().collect();
     let pending_pull = report.pending_pull_count();
     let pending_push = report.pending_upload_count();
-    let sel_pull = if selected.is_empty() {
-        pending_pull
-    } else {
-        report
-            .items
-            .iter()
-            .filter(|i| {
-                selected.contains(&i.relative_path)
-                    && matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer)
-            })
-            .count()
+    // Counts must reflect the active filter: the footer used to promise "pull (344)" while `[p]`
+    // only acted on the filtered rows.
+    let in_scope = |idx: usize, path: &str| {
+        visible_set.contains(&idx) && (selected.is_empty() || selected.contains(path))
     };
-    let sel_push = if selected.is_empty() {
-        pending_push
-    } else {
-        report
-            .items
-            .iter()
-            .filter(|i| {
-                selected.contains(&i.relative_path)
-                    && matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer)
-            })
-            .count()
-    };
-    let badge = if pending_pull > 0 {
+    let sel_pull = report
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, i)| {
+            in_scope(*idx, &i.relative_path)
+                && matches!(i.kind, SyncItemKind::RemoteNew | SyncItemKind::RemoteNewer)
+        })
+        .count();
+    let sel_push = report
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, i)| {
+            in_scope(*idx, &i.relative_path)
+                && matches!(i.kind, SyncItemKind::LocalNew | SyncItemKind::LocalNewer)
+        })
+        .count();
+    let has_server_conflicts = report.remote_newer_count > 0;
+    let badge = if has_server_conflicts {
         Span::styled(
             format!(" ↓ {pending_pull} ON SERVER · PULL FIRST "),
             Style::default()
                 .fg(palette().canvas)
                 .bg(palette().coral)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if pending_push > 0 && pending_pull > 0 {
+        Span::styled(
+            format!(" ↑ {pending_push} TO UPLOAD · ↓ {pending_pull} SRV-ONLY "),
+            Style::default()
+                .fg(palette().canvas)
+                .bg(palette().amber)
                 .add_modifier(Modifier::BOLD),
         )
     } else if pending_push > 0 {
@@ -11891,6 +12165,14 @@ fn draw_sync_diff_overlay(
             Style::default()
                 .fg(palette().canvas)
                 .bg(palette().amber)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if pending_pull > 0 {
+        Span::styled(
+            format!(" ↓ {pending_pull} SERVER-ONLY "),
+            Style::default()
+                .fg(palette().forest)
+                .bg(palette().mint)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
@@ -11914,6 +12196,21 @@ fn draw_sync_diff_overlay(
         Span::raw(" "),
         badge,
     ];
+    if filter != SyncDiffFilter::All {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(
+                " ⧩ {} {}/{} ",
+                filter.label(),
+                visible.len(),
+                report.items.len()
+            ),
+            Style::default()
+                .fg(palette().canvas)
+                .bg(palette().sage)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if !selected.is_empty() {
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
@@ -11926,11 +12223,16 @@ fn draw_sync_diff_overlay(
     }
     let title = Line::from(title_spans);
 
-    let mut actions = Vec::new();
+    let mut chips: Vec<(String, u8)> = Vec::new();
     if !report.items.is_empty() {
-        actions.push(String::from("[Space] sel"));
-        actions.push(String::from("[d/↵] diff"));
-        actions.push(String::from("[i/I] ignore"));
+        chips.push((String::from("[Space] pick"), 4));
+        chips.push((String::from("[a] all"), 5));
+        chips.push((format!("[f] {}", filter.label()), 0));
+        chips.push((String::from("[d] diff"), 3));
+        chips.push((String::from("[i] ignore"), 2));
+    }
+    if error_count > 0 {
+        chips.push((format!("[e] {error_count} err"), 0));
     }
     if sel_pull > 0 {
         let lbl = if selected.is_empty() {
@@ -11938,7 +12240,7 @@ fn draw_sync_diff_overlay(
         } else {
             format!("[p] pull ({sel_pull} sel)")
         };
-        actions.push(lbl);
+        chips.push((lbl, 0));
     }
     if sel_push > 0 {
         let lbl = if selected.is_empty() {
@@ -11946,19 +12248,20 @@ fn draw_sync_diff_overlay(
         } else {
             format!("[u] upload ({sel_push} sel)")
         };
-        actions.push(lbl);
+        chips.push((lbl, 0));
     }
-    actions.push(String::from("[r] recheck"));
-    actions.push(String::from("[Esc] close"));
+    chips.push((String::from("[r] recheck"), 1));
+    chips.push((String::from("[Esc]"), 0));
+    // 94-wide popup minus borders and the surrounding padding.
     let footer = Line::from(vec![Span::styled(
-        format!(" {} ", actions.join(" · ")),
+        format!(" {} ", fit_sync_footer(&chips, 88)),
         Style::default().fg(palette().sage),
     )]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if pending_pull > 0 {
+        .border_style(Style::default().fg(if has_server_conflicts {
             palette().coral
         } else {
             palette().butter
@@ -12049,7 +12352,7 @@ fn draw_sync_diff_overlay(
                 Style::default().fg(palette().sage),
             ),
         ]),
-        Line::raw(""),
+        filter_line(report, filter, visible.len()),
     ];
     frame.render_widget(Paragraph::new(summary), chunks[0]);
 
@@ -12069,9 +12372,28 @@ fn draw_sync_diff_overlay(
         return;
     }
 
-    let rows: Vec<Row<'_>> = report
-        .items
+    if visible.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  No rows match `{}` — press [f] to cycle the filter.",
+                        filter.label()
+                    ),
+                    Style::default()
+                        .fg(palette().sage)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ]),
+            chunks[1],
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = visible
         .iter()
+        .filter_map(|idx| report.items.get(*idx))
         .map(|item| {
             let (tag, color) = match item.kind {
                 SyncItemKind::RemoteNewer => (" ↓ SRV MOD", palette().coral),
@@ -12150,6 +12472,83 @@ fn draw_sync_diff_overlay(
     frame.render_stateful_widget(table, chunks[1], state);
 }
 
+fn draw_sync_errors_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    target_name: &str,
+    errors: &[String],
+    state: &mut TableState,
+) {
+    let popup = centered_fixed_rect(92, 22, area);
+    frame.render_widget(Clear, popup);
+
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" ◆ SYNC ERRORS · {} ", truncate(target_name, 20)),
+            Style::default()
+                .fg(palette().canvas)
+                .bg(palette().coral)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" {} FILE(S) NOT TRANSFERRED ", errors.len()),
+            Style::default()
+                .fg(palette().coral)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let footer = Line::from(vec![Span::styled(
+        " [j/k] scroll · [Esc] back ",
+        Style::default().fg(palette().sage),
+    )]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette().coral))
+        .style(Style::default().bg(palette().canvas))
+        .title(title)
+        .title_bottom(footer.alignment(Alignment::Right));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "  Files that failed to transfer. They stay listed in the sync overlay; nothing was deleted.",
+            Style::default().fg(palette().sage),
+        ))),
+        chunks[0],
+    );
+
+    let rows: Vec<Row<'_>> = errors
+        .iter()
+        .enumerate()
+        .map(|(idx, err)| {
+            Row::new(vec![
+                Cell::from(format!("{:>3}", idx + 1)).style(Style::default().fg(palette().sage)),
+                Cell::from(truncate(err, 84)).style(Style::default().fg(palette().butter)),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(rows, [Constraint::Length(4), Constraint::Min(40)])
+        .row_highlight_style(
+            Style::default()
+                .bg(palette().forest)
+                .fg(palette().butter)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸");
+    frame.render_stateful_widget(table, chunks[1], state);
+}
+
 fn draw_confirm_upload_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -12177,15 +12576,23 @@ fn draw_confirm_upload_overlay(
     frame.render_widget(block, popup);
 
     let count = report.pending_upload_count();
-    let warn_line = if report.pending_pull_count() > 0 {
+    let warn_line = if report.remote_newer_count > 0 {
         Line::from(Span::styled(
             format!(
-                "▲ {} file(s) changed on server (pull with [p] first; server-newer files are skipped).",
-                report.pending_pull_count()
+                "▲ {} file(s) newer on server (pull with [p] first; server-newer files are skipped).",
+                report.remote_newer_count
             ),
             Style::default()
                 .fg(palette().coral)
                 .add_modifier(Modifier::BOLD),
+        ))
+    } else if report.remote_new_count > 0 {
+        Line::from(Span::styled(
+            format!(
+                "{} server-only file(s) remain untouched remotely; only local changes upload.",
+                report.remote_new_count
+            ),
+            Style::default().fg(palette().sage),
         ))
     } else {
         Line::from(Span::styled(
@@ -14312,7 +14719,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         row("d / t", "Database config / test DB reachability"),
         row("g / s", "Git sync / Remote SFTP-FTP sync"),
         row("b / f", "Project bloat cleaner / watched folders"),
-        row("Sync keys", "Space pick · i ignore · d diff"),
+        row(
+            "Sync keys",
+            "Space pick · a all · f filter · i ignore · d diff · e errors",
+        ),
         Line::raw(""),
         section("HISTORY (5)"),
         row("← / → / w", "Vitals / Sync Log · 24h / 7d / 30d"),
@@ -17917,6 +18327,7 @@ mod tests {
             report: demo_report.clone(),
             selected: HashSet::new(),
             state: sync_state,
+            filter: SyncDiffFilter::All,
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let sync_rendered: String = terminal
@@ -17936,6 +18347,7 @@ mod tests {
             report: demo_report.clone(),
             return_report: demo_report.clone(),
             selected: HashSet::new(),
+            filter: SyncDiffFilter::All,
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let pull_rendered: String = terminal
@@ -17954,6 +18366,7 @@ mod tests {
             report: demo_report.clone(),
             return_report: demo_report,
             selected: HashSet::new(),
+            filter: SyncDiffFilter::All,
         };
         terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
         let up_rendered: String = terminal
@@ -17981,6 +18394,115 @@ mod tests {
             .collect();
         assert!(pw_rendered.contains("REMOTE PASSWORD"));
         assert!(!pw_rendered.contains("secret"));
+
+        // Server-only files (`remote_newer_count == 0`) show SERVER-ONLY instead of PULL FIRST,
+        // and partial sync results prune only succeeded paths from cache.
+        let srv_only_path = PathBuf::from("/tmp/srv-only-demo");
+        let srv_only_report = SyncDiffReport {
+            target_name: String::from("mpsi"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: srv_only_path.clone(),
+            items: vec![
+                cremlyn_core::SyncItem {
+                    relative_path: String::from("images/old1.jpg"),
+                    kind: SyncItemKind::RemoteNew,
+                    local_size: None,
+                    remote_size: Some(300_000),
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+                cremlyn_core::SyncItem {
+                    relative_path: String::from("images/old2.jpg"),
+                    kind: SyncItemKind::RemoteNew,
+                    local_size: None,
+                    remote_size: Some(150_000),
+                    local_mtime: None,
+                    remote_mtime: None,
+                },
+            ],
+            remote_newer_count: 0,
+            remote_new_count: 2,
+            local_new_count: 0,
+            local_newer_count: 0,
+            unchanged_count: 10,
+            remote_file_count: 12,
+            upload_bytes: 0,
+            pull_bytes: 450_000,
+        };
+        let mut srv_state = TableState::default();
+        srv_state.select(Some(0));
+        app.overlay = Overlay::SyncDiff {
+            project_path: srv_only_path.clone(),
+            remote: ResolvedRemote {
+                target: RemoteTarget {
+                    id: String::from("vscode:mpsi"),
+                    name: String::from("mpsi"),
+                    source: RemoteSource::VsCodeSftp,
+                    protocol: RemoteProtocol::Ftp,
+                    host: String::from("example.com"),
+                    port: 21,
+                    username: String::from("u1"),
+                    remote_path: String::from("/html"),
+                    local_path: Some(srv_only_path.clone()),
+                    private_key_path: None,
+                    ignore_patterns: Vec::new(),
+                    has_saved_password: true,
+                    requires_password_prompt: false,
+                },
+                auth: RemoteAuth::default(),
+            },
+            report: srv_only_report.clone(),
+            selected: HashSet::new(),
+            state: srv_state,
+            filter: SyncDiffFilter::All,
+        };
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let srv_only_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(srv_only_buf.contains("SERVER-ONLY"));
+        assert!(!srv_only_buf.contains("PULL FIRST"));
+
+        app.project_sync_cache.insert(
+            srv_only_path.clone(),
+            (
+                ResolvedRemote {
+                    target: RemoteTarget {
+                        id: String::from("vscode:mpsi"),
+                        name: String::from("mpsi"),
+                        source: RemoteSource::VsCodeSftp,
+                        protocol: RemoteProtocol::Ftp,
+                        host: String::from("example.com"),
+                        port: 21,
+                        username: String::from("u1"),
+                        remote_path: String::from("/html"),
+                        local_path: Some(srv_only_path.clone()),
+                        private_key_path: None,
+                        ignore_patterns: Vec::new(),
+                        has_saved_password: true,
+                        requires_password_prompt: false,
+                    },
+                    auth: RemoteAuth::default(),
+                },
+                srv_only_report,
+            ),
+        );
+        let next_badge = prune_synced_paths_from_cache(
+            &mut app.project_sync_cache,
+            &srv_only_path,
+            &[String::from("images/old1.jpg")],
+        );
+        assert_eq!(next_badge, ProjectSyncBadge::Status { pull: 1, push: 0 });
+        let (_, cached_after) = &app.project_sync_cache[&srv_only_path];
+        assert_eq!(cached_after.items.len(), 1);
+        assert_eq!(cached_after.items[0].relative_path, "images/old2.jpg");
+        assert_eq!(cached_after.unchanged_count, 11);
         Ok(())
     }
 
@@ -19607,6 +20129,333 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sync_diff_filter_cycles_and_matches_item_kinds() {
+        assert_eq!(SyncDiffFilter::All.next(), SyncDiffFilter::PullFirst);
+        assert_eq!(SyncDiffFilter::PullFirst.next(), SyncDiffFilter::ServerOnly);
+        assert_eq!(SyncDiffFilter::ServerOnly.next(), SyncDiffFilter::ToUpload);
+        assert_eq!(SyncDiffFilter::ToUpload.next(), SyncDiffFilter::All);
+
+        assert_eq!(SyncDiffFilter::All.label(), "ALL");
+        assert_eq!(SyncDiffFilter::PullFirst.label(), "PULL FIRST");
+        assert_eq!(SyncDiffFilter::ServerOnly.label(), "SRV ONLY");
+        assert_eq!(SyncDiffFilter::ToUpload.label(), "TO UPLOAD");
+
+        assert!(SyncDiffFilter::All.matches(SyncItemKind::RemoteNewer));
+        assert!(SyncDiffFilter::All.matches(SyncItemKind::RemoteNew));
+        assert!(SyncDiffFilter::All.matches(SyncItemKind::LocalNew));
+        assert!(SyncDiffFilter::All.matches(SyncItemKind::LocalNewer));
+
+        // Conflicts only: a newer remote copy is the only thing that must be pulled first.
+        assert!(SyncDiffFilter::PullFirst.matches(SyncItemKind::RemoteNewer));
+        assert!(!SyncDiffFilter::PullFirst.matches(SyncItemKind::RemoteNew));
+        assert!(!SyncDiffFilter::PullFirst.matches(SyncItemKind::LocalNew));
+
+        // Legacy server-only files, so they no longer block an upload.
+        assert!(SyncDiffFilter::ServerOnly.matches(SyncItemKind::RemoteNew));
+        assert!(!SyncDiffFilter::ServerOnly.matches(SyncItemKind::RemoteNewer));
+
+        assert!(SyncDiffFilter::ToUpload.matches(SyncItemKind::LocalNew));
+        assert!(SyncDiffFilter::ToUpload.matches(SyncItemKind::LocalNewer));
+        assert!(!SyncDiffFilter::ToUpload.matches(SyncItemKind::RemoteNew));
+    }
+
+    #[test]
+    fn sync_diff_filter_indices_follow_the_active_filter() {
+        let report = SyncDiffReport {
+            target_name: String::from("mpsi"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: PathBuf::from("/tmp/demo"),
+            items: vec![
+                test_sync_item("srv-mod.php", SyncItemKind::RemoteNewer),
+                test_sync_item("srv-new.php", SyncItemKind::RemoteNew),
+                test_sync_item("loc-new.php", SyncItemKind::LocalNew),
+                test_sync_item("loc-mod.php", SyncItemKind::LocalNewer),
+            ],
+            remote_newer_count: 1,
+            remote_new_count: 1,
+            local_new_count: 1,
+            local_newer_count: 1,
+            unchanged_count: 4,
+            remote_file_count: 958,
+            upload_bytes: 2_048,
+            pull_bytes: 4_096,
+        };
+
+        assert_eq!(
+            filtered_sync_indices(&report, SyncDiffFilter::All),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            filtered_sync_indices(&report, SyncDiffFilter::PullFirst),
+            vec![0]
+        );
+        assert_eq!(
+            filtered_sync_indices(&report, SyncDiffFilter::ServerOnly),
+            vec![1]
+        );
+        assert_eq!(
+            filtered_sync_indices(&report, SyncDiffFilter::ToUpload),
+            vec![2, 3]
+        );
+    }
+
+    fn test_sync_item(path: &str, kind: SyncItemKind) -> SyncItem {
+        SyncItem {
+            relative_path: String::from(path),
+            kind,
+            local_size: Some(1_024),
+            remote_size: Some(2_048),
+            local_mtime: None,
+            remote_mtime: None,
+        }
+    }
+
+    #[test]
+    fn scoped_sync_report_honours_filter_and_selection() {
+        let report = SyncDiffReport {
+            target_name: String::from("mpsi"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: PathBuf::from("/tmp/demo"),
+            items: vec![
+                test_sync_item("srv-mod.php", SyncItemKind::RemoteNewer),
+                test_sync_item("legacy1.jpg", SyncItemKind::RemoteNew),
+                test_sync_item("legacy2.jpg", SyncItemKind::RemoteNew),
+                test_sync_item("loc-mod.php", SyncItemKind::LocalNewer),
+            ],
+            remote_newer_count: 1,
+            remote_new_count: 2,
+            local_new_count: 0,
+            local_newer_count: 1,
+            unchanged_count: 950,
+            remote_file_count: 958,
+            upload_bytes: 1_024,
+            pull_bytes: 3_072,
+        };
+
+        // Unfiltered + no selection: everything pending stays in scope (legacy behaviour).
+        let all = filtered_sync_indices(&report, SyncDiffFilter::All);
+        let scoped = scoped_sync_report(&report, &all, &HashSet::new());
+        assert_eq!(scoped.pending_pull_count(), 3);
+        assert_eq!(scoped.pending_upload_count(), 1);
+
+        // `PULL FIRST` alone must scope a pull to the one genuine conflict, not the 2 legacy files.
+        let pull_first = filtered_sync_indices(&report, SyncDiffFilter::PullFirst);
+        let scoped = scoped_sync_report(&report, &pull_first, &HashSet::new());
+        assert_eq!(scoped.pending_pull_count(), 1);
+        assert_eq!(scoped.items.len(), 1);
+        assert_eq!(scoped.items[0].relative_path, "srv-mod.php");
+        assert_eq!(scoped.pending_upload_count(), 0);
+
+        // `SRV ONLY` scopes a pull to legacy server files only, leaving uploads untouched.
+        let srv_only = filtered_sync_indices(&report, SyncDiffFilter::ServerOnly);
+        let scoped = scoped_sync_report(&report, &srv_only, &HashSet::new());
+        assert_eq!(scoped.pending_pull_count(), 2);
+        assert_eq!(scoped.pending_upload_count(), 0);
+
+        // An explicit selection can never escape the active filter.
+        let mut selected = HashSet::new();
+        selected.insert(String::from("loc-mod.php"));
+        let pull_first = filtered_sync_indices(&report, SyncDiffFilter::PullFirst);
+        let scoped = scoped_sync_report(&report, &pull_first, &selected);
+        assert!(scoped.items.is_empty());
+
+        // Under `TO UPLOAD`, the selected local file is the one in scope.
+        let to_upload = filtered_sync_indices(&report, SyncDiffFilter::ToUpload);
+        let scoped = scoped_sync_report(&report, &to_upload, &selected);
+        assert_eq!(scoped.pending_upload_count(), 1);
+        assert_eq!(scoped.items[0].relative_path, "loc-mod.php");
+    }
+
+    #[test]
+    fn sync_diff_overlay_renders_only_filtered_rows() -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::new(sample_status(), 1);
+        let project_path = PathBuf::from("/tmp/demo");
+        let report = SyncDiffReport {
+            target_name: String::from("mpsi"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: project_path.clone(),
+            items: vec![
+                test_sync_item("colleague.php", SyncItemKind::RemoteNewer),
+                test_sync_item("legacy-power-tool.jpg", SyncItemKind::RemoteNew),
+            ],
+            remote_newer_count: 1,
+            remote_new_count: 1,
+            local_new_count: 0,
+            local_newer_count: 0,
+            unchanged_count: 956,
+            remote_file_count: 958,
+            upload_bytes: 0,
+            pull_bytes: 2_048,
+        };
+        let remote = ResolvedRemote {
+            target: RemoteTarget {
+                id: String::from("vscode:mpsi"),
+                name: String::from("mpsi"),
+                source: RemoteSource::VsCodeSftp,
+                protocol: RemoteProtocol::Ftp,
+                host: String::from("example.com"),
+                port: 21,
+                username: String::from("u1"),
+                remote_path: String::from("/html"),
+                local_path: Some(project_path.clone()),
+                private_key_path: None,
+                ignore_patterns: Vec::new(),
+                has_saved_password: true,
+                requires_password_prompt: false,
+            },
+            auth: RemoteAuth::default(),
+        };
+        app.project_sync_cache
+            .insert(project_path.clone(), (remote.clone(), report.clone()));
+
+        let mut state = TableState::default();
+        state.select(Some(0));
+        app.overlay = Overlay::SyncDiff {
+            project_path: project_path.clone(),
+            remote,
+            report: report.clone(),
+            selected: HashSet::new(),
+            filter: SyncDiffFilter::PullFirst,
+            state,
+        };
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        // The chip advertises the active filter and the conflict row is visible...
+        assert!(rendered.contains("PULL FIRST"));
+        assert!(rendered.contains("colleague.php"));
+        // ...while the 958 legacy server-only files stay out of the way.
+        assert!(!rendered.contains("legacy-power-tool.jpg"));
+        // ...and the FILTER line explains what is being hidden instead of silently dropping rows.
+        assert!(rendered.contains("FILTER"));
+        assert!(rendered.contains("showing 1/2"), "{rendered}");
+        assert!(rendered.contains("1 hidden"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn default_sync_filter_keeps_legacy_server_only_rows_out_of_the_way() {
+        // Reproduces the mpsi project: 344 legacy server-only files (JSON/cPanel assets, uploads)
+        // alongside 70 real local changes and no server conflict. The overlay must open on
+        // TO UPLOAD, not on a wall of SRV NEW rows the user cannot act on.
+        let mut report = SyncDiffReport {
+            target_name: String::from("mpsi"),
+            protocol: RemoteProtocol::Ftp,
+            host: String::from("example.com"),
+            remote_path: String::from("/html"),
+            local_root: PathBuf::from("/tmp/demo"),
+            items: Vec::new(),
+            remote_newer_count: 0,
+            remote_new_count: 344,
+            local_new_count: 1,
+            local_newer_count: 69,
+            unchanged_count: 545,
+            remote_file_count: 958,
+            upload_bytes: 1_024,
+            pull_bytes: 0,
+        };
+        assert_eq!(default_sync_filter(&report), SyncDiffFilter::ToUpload);
+
+        // A genuine conflict always wins: show everything, the user must see it.
+        report.remote_newer_count = 2;
+        assert_eq!(default_sync_filter(&report), SyncDiffFilter::All);
+
+        // Nothing to push and no conflict: there is nothing to hide.
+        report.remote_newer_count = 0;
+        report.local_new_count = 0;
+        report.local_newer_count = 0;
+        assert_eq!(default_sync_filter(&report), SyncDiffFilter::All);
+    }
+
+    #[test]
+    fn sync_footer_fit_drops_low_priority_hints_first() {
+        // Display order, with a drop priority (0 = never drop).
+        let chips = vec![
+            (String::from("[Space] pick"), 4u8),
+            (String::from("[a] all"), 5u8),
+            (String::from("[f] TO UPLOAD"), 0u8),
+            (String::from("[d] diff"), 3u8),
+            (String::from("[i] ignore"), 2u8),
+            (String::from("[p] pull (344)"), 0u8),
+            (String::from("[u] upload (70)"), 0u8),
+            (String::from("[r] recheck"), 1u8),
+            (String::from("[Esc]"), 0u8),
+        ];
+        // Roomy popup: every chip is shown in display order.
+        assert_eq!(
+            fit_sync_footer(&chips, 200),
+            chips
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        );
+
+        // Real popup width (94 cols minus borders/spaces): filler hints go, keepers stay.
+        let fitted = fit_sync_footer(&chips, 88);
+        assert!(
+            fitted.chars().count() <= 88,
+            "got {} chars: {fitted}",
+            fitted.chars().count()
+        );
+        assert!(fitted.contains("[f] TO UPLOAD"), "{fitted}");
+        assert!(fitted.contains("[p] pull (344)"), "{fitted}");
+        assert!(fitted.contains("[u] upload (70)"), "{fitted}");
+        assert!(fitted.contains("[Esc]"), "{fitted}");
+        // The first things to go are the least useful hints.
+        assert!(!fitted.contains("[a] all"), "{fitted}");
+
+        // Never panics or returns an empty line, even with an impossible budget.
+        assert!(fit_sync_footer(&chips, 1).contains("[Esc]"));
+        assert_eq!(fit_sync_footer(&[], 40), "");
+    }
+
+    #[test]
+    fn sync_errors_overlay_lists_every_failed_file() -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::new(sample_status(), 1);
+        let mut state = TableState::default();
+        state.select(Some(0));
+        app.overlay = Overlay::SyncErrors {
+            project_path: PathBuf::from("/tmp/demo"),
+            target_name: String::from("mpsi"),
+            errors: vec![
+                String::from("images/old1.jpg: download failed (connection reset)"),
+                String::from("assets/app.js: remote cwd failed"),
+            ],
+            state,
+        };
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("SYNC ERRORS"));
+        assert!(rendered.contains("images/old1.jpg"));
+        assert!(rendered.contains("assets/app.js"));
         Ok(())
     }
 }
