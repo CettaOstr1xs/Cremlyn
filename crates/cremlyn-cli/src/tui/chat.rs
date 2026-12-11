@@ -1,12 +1,15 @@
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
+use cremlyn_core::ai::policy::{WorkspaceMode, WorkspacePolicy};
+use cremlyn_core::ai::session::{
+    ConversationContext, DEFAULT_CONTEXT_BUDGET, ProviderSelection, build_conversation_context,
+};
+use cremlyn_core::ai::{AgentEventKind, AgentMode, ApprovalResponse, TurnRequest, start_turn};
 use cremlyn_core::{
-    AgentTurn, AiEffort, AiModelPreset, ChatSessionSummary, CustomAiProvider, GeminiGateway,
-    HistoryStore, PendingToolApproval, ask_custom_ai_provider, build_diagnostic_context,
-    curated_ai_models, list_custom_ai_providers, new_chat_session_id, normalize_model,
-    redact_custom_ai_message, select_custom_ai_provider, selected_custom_ai_provider,
+    AiEffort, AiModelPreset, ChatSessionSummary, CustomAiProvider, GeminiGateway, HistoryStore,
+    PendingToolApproval, build_diagnostic_context, curated_ai_models, list_custom_ai_providers,
+    new_chat_session_id, normalize_model, redact_custom_ai_message, redact_secrets,
+    select_custom_ai_provider, selected_custom_ai_provider,
 };
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -34,11 +37,6 @@ pub(super) fn load_active_custom_provider() -> Option<CustomAiProvider> {
 
 pub(super) const TYPING_TICK_MS: u64 = 25;
 
-pub(super) enum ChatWorkerMsg {
-    Progress(String),
-    Done(Box<std::result::Result<AgentTurn, String>>),
-}
-
 pub(super) struct TypingAnimation {
     full_text: String,
     pub(super) total_chars: usize,
@@ -48,6 +46,7 @@ pub(super) struct TypingAnimation {
 }
 
 impl TypingAnimation {
+    #[cfg(test)]
     pub(super) fn new(full_text: String) -> Self {
         let total_chars = full_text.chars().count();
         let chars_per_tick = (total_chars / 45).clamp(3, 28);
@@ -132,8 +131,15 @@ pub(super) fn draw_ai_chat(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
         Span::styled(
             app.custom_chat_provider.as_ref().map_or_else(
-                || format!(" {} · effort:{} ", app.chat_model, app.chat_effort.label()),
-                |provider| format!(" {} · {} ", provider.name, provider.model),
+                || format!(" {} · {} ", app.chat_model, app.chat_mode.label()),
+                |provider| {
+                    format!(
+                        " {} · {} · {} ",
+                        provider.name,
+                        provider.model,
+                        app.chat_mode.label()
+                    )
+                },
             ),
             Style::default().fg(palette().sage),
         ),
@@ -358,8 +364,9 @@ pub(super) fn draw_approve_tool_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     pending: &PendingToolApproval,
+    scroll: u16,
 ) {
-    let popup = centered_fixed_rect(72, 13, area);
+    let popup = centered_fixed_rect(136, 36, area);
     frame.render_widget(Clear, popup);
 
     let title = Line::from(vec![Span::styled(
@@ -374,7 +381,10 @@ pub(super) fn draw_approve_tool_overlay(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette().amber))
         .style(Style::default().bg(palette().canvas))
-        .title(title);
+        .title(title)
+        .title_bottom(Line::raw(
+            " [↑↓/PgUp/PgDn] scroll · [Enter/y] Allow & Run · [n] Deny · [Esc] Stop ",
+        ));
 
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -397,27 +407,12 @@ pub(super) fn draw_approve_tool_overlay(
             Style::default().fg(palette().butter),
         )));
     }
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " Enter / y ",
-            Style::default()
-                .fg(palette().forest)
-                .bg(palette().mint)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" Allow & Run    ", Style::default().fg(palette().butter)),
-        Span::styled(
-            " n / Esc ",
-            Style::default()
-                .fg(palette().canvas)
-                .bg(palette().coral)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" Deny", Style::default().fg(palette().sage)),
-    ]));
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        inner,
+    );
 }
 
 pub(super) fn draw_model_picker_overlay(
@@ -634,7 +629,7 @@ pub(super) fn draw_chat_history_overlay(
             .add_modifier(Modifier::BOLD),
     )]);
     let footer = Line::from(vec![Span::styled(
-        " [Enter] load · [d] delete · [Esc] close ",
+        " [Enter] resume · [f] view to fork · [d] delete · [Esc] close ",
         Style::default().fg(palette().sage),
     )]);
 
@@ -1011,7 +1006,7 @@ pub(super) fn parse_inline_markdown(text: &str, base_color: Color) -> Vec<Span<'
 }
 
 /// Word-wrap text cleanly to `max_width` columns (counting visible chars after stripping `**`).
-fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+pub(super) fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return vec![text.to_string()];
     }
@@ -1116,30 +1111,81 @@ impl App {
         }
     }
 
-    fn load_chat_session(&mut self, store: &HistoryStore, session_id: &str) {
+    fn load_chat_session(
+        &mut self,
+        store: &HistoryStore,
+        session_id: &str,
+        use_saved_provider: bool,
+    ) {
         if self.chat_thinking {
             self.set_toast("Wait for the current reply to finish", true);
             return;
         }
         self.finish_typing();
+        let metadata = match store.get_chat_session(session_id) {
+            Ok(value) => value,
+            Err(err) => {
+                self.set_toast(err.to_string(), true);
+                return;
+            }
+        };
+        super::chat_extensions::stop_children(self);
+        self.chat_children = None;
+        self.chat_attachments.clear();
+        self.chat_pending_attachment = None;
+        self.chat_active_path = None;
+        self.chat_workspace = metadata
+            .as_ref()
+            .and_then(|session| session.workspace.clone());
+        if use_saved_provider
+            && let Some(selection) = metadata
+                .as_ref()
+                .and_then(|session| session.provider.as_ref())
+        {
+            let available = match selection {
+                ProviderSelection::Builtin { model } => GeminiGateway::from_env(Some(model))
+                    .ok()
+                    .map(|gateway| (gateway.model().to_owned(), None)),
+                ProviderSelection::Custom { id, .. } => list_custom_ai_providers()
+                    .ok()
+                    .and_then(|profiles| {
+                        profiles.into_iter().find(|profile| {
+                            &profile.id == id && ProviderSelection::custom(profile) == *selection
+                        })
+                    })
+                    .map(|profile| (profile.model.clone(), Some(profile))),
+            };
+            if let Some((model, custom)) = available {
+                self.chat_model = model;
+                self.custom_chat_provider = custom;
+                self.refresh_chat_key_status();
+                self.chat_mode = if self.chat_workspace.is_some() {
+                    AgentMode::Plan
+                } else if self.custom_chat_provider.is_some() {
+                    AgentMode::Chat
+                } else {
+                    AgentMode::Diagnose
+                };
+            }
+        }
+        let route_matches = metadata
+            .as_ref()
+            .and_then(|session| session.provider.as_ref())
+            == Some(&self.chat_provider_selection());
         match store.load_chat_session(session_id, 80) {
             Ok(rows) => {
                 self.chat_messages.clear();
                 self.chat_interaction_id = None;
                 self.chat_session_id = session_id.to_string();
                 for row in rows {
-                    let role = if row.role == "user" {
-                        ChatRole::User
-                    } else {
-                        ChatRole::Assistant
+                    let role = match row.role.as_str() {
+                        "user" => ChatRole::User,
+                        "assistant" => ChatRole::Assistant,
+                        "tool" => ChatRole::Tool,
+                        _ => ChatRole::System,
                     };
-                    if self.custom_chat_provider.is_none() {
-                        if let Some(id) = row.interaction_id {
-                            self.chat_interaction_id = Some(id);
-                        }
-                        if let Some(model) = row.model {
-                            self.chat_model = model;
-                        }
+                    if route_matches && let Some(id) = row.interaction_id {
+                        self.chat_interaction_id = Some(id);
                     }
                     self.chat_messages.push(ChatEntry {
                         role,
@@ -1147,7 +1193,14 @@ impl App {
                     });
                 }
                 self.chat_scroll_from_bottom = 0;
-                self.set_toast("✓ Loaded previous AI conversation", false);
+                if route_matches {
+                    self.set_toast("✓ Loaded previous AI conversation", false);
+                } else {
+                    self.set_toast(
+                        "Use /fork confirm to reuse this history with the selected provider",
+                        true,
+                    );
+                }
             }
             Err(err) => {
                 self.set_toast(format!("▲ Failed to load session: {err}"), true);
@@ -1156,137 +1209,160 @@ impl App {
     }
 
     pub(super) fn poll_ai_reply(&mut self, store: Option<&HistoryStore>) {
-        let mut received_any = false;
-        loop {
-            let msg = match self.chat_rx.as_ref() {
-                Some(rx) => rx.try_recv(),
-                None => return,
+        while let Some(turn) = &self.chat_turn {
+            let event = match turn.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.finish_turn_state();
+                    self.set_toast("Chat worker disconnected", true);
+                    break;
+                }
             };
-            match msg {
-                Ok(ChatWorkerMsg::Progress(status)) => {
-                    received_any = true;
-                    self.chat_progress_text = status;
-                    self.anim_frame = self.anim_frame.wrapping_add(1);
-                }
-                Ok(ChatWorkerMsg::Done(done)) => match *done {
-                    Ok(AgentTurn::Completed(reply)) => {
-                        self.chat_thinking = false;
-                        self.chat_progress_text.clear();
-                        self.chat_rx = None;
-                        if self.custom_chat_provider.is_none() {
-                            self.chat_model = reply.model.clone();
-                        }
-                        self.chat_interaction_id = reply.interaction_id.clone();
-                        for tool_log in &reply.tools_used {
-                            self.chat_messages.push(ChatEntry {
-                                role: ChatRole::Tool,
-                                text: format!("{} · {}", tool_log.tool, tool_log.summary),
-                            });
-                        }
-                        if let Some(s) = store {
-                            let _ = s.record_chat_message(
-                                &self.chat_session_id,
-                                "assistant",
-                                &reply.text,
-                                self.custom_chat_provider
-                                    .is_none()
-                                    .then_some(reply.model.as_str()),
-                                reply.interaction_id.as_deref(),
-                            );
-                        }
-                        if reply.text.is_empty() {
-                            self.chat_messages.push(ChatEntry {
-                                role: ChatRole::Assistant,
-                                text: String::new(),
-                            });
-                        } else {
-                            self.chat_messages.push(ChatEntry {
-                                role: ChatRole::Assistant,
-                                text: String::new(),
-                            });
-                            self.chat_typing = Some(TypingAnimation::new(reply.text));
-                        }
-                        self.chat_scroll_from_bottom = 0;
-                        return;
-                    }
-                    Ok(AgentTurn::NeedsApproval(pending)) => {
-                        self.chat_thinking = false;
-                        self.chat_progress_text.clear();
-                        self.chat_rx = None;
-                        self.chat_model = pending.model.clone();
-                        self.chat_interaction_id = if pending.interaction_id.is_empty() {
-                            None
-                        } else {
-                            Some(pending.interaction_id.clone())
-                        };
-                        self.overlay = Overlay::ApproveTool(pending);
-                        self.chat_scroll_from_bottom = 0;
-                        return;
-                    }
-                    Err(err_msg) => {
-                        self.chat_thinking = false;
-                        self.chat_progress_text.clear();
-                        self.chat_rx = None;
+            match event.kind {
+                AgentEventKind::Started => {}
+                AgentEventKind::TextDelta(delta) => {
+                    let index = if let Some(index) = self.chat_draft {
+                        index
+                    } else {
+                        let index = self.chat_messages.len();
                         self.chat_messages.push(ChatEntry {
-                            role: ChatRole::System,
-                            text: format!("▲ {err_msg}"),
+                            role: ChatRole::Assistant,
+                            text: String::new(),
                         });
-                        self.chat_scroll_from_bottom = 0;
-                        return;
+                        self.chat_draft = Some(index);
+                        index
+                    };
+                    if let Some(entry) = self.chat_messages.get_mut(index) {
+                        entry.text.push_str(&delta);
                     }
-                },
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.chat_thinking = false;
-                    self.chat_progress_text.clear();
-                    self.chat_rx = None;
-                    self.chat_messages.push(ChatEntry {
-                        role: ChatRole::System,
-                        text: String::from("▲ AI worker disconnected unexpectedly"),
-                    });
-                    return;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !received_any {
-                        self.anim_frame = self.anim_frame.wrapping_add(1);
+                AgentEventKind::ToolStarted { name, .. } => {
+                    self.chat_progress_text = format!("Running {name}…");
+                }
+                AgentEventKind::ToolFinished { name, summary, .. } => {
+                    self.chat_progress_text = format!("{name} · {summary}");
+                }
+                AgentEventKind::ApprovalRequired {
+                    action_id,
+                    tool_name,
+                    action_title,
+                    impact_preview,
+                } => {
+                    self.chat_approval_id = Some(action_id.clone());
+                    self.chat_permission_scroll = 0;
+                    self.overlay = Overlay::ApproveTool(PendingToolApproval {
+                        interaction_id: String::new(),
+                        model: self.chat_provider_selection().model().to_owned(),
+                        call_id: action_id,
+                        tool_name,
+                        arguments: serde_json::Value::Null,
+                        action_title,
+                        impact_preview,
+                        tools_so_far: Vec::new(),
+                        redactions_applied: 0,
+                        continuation_messages: None,
+                    });
+                }
+                AgentEventKind::Completed(reply) => {
+                    if let Some(entry) = self
+                        .chat_draft
+                        .and_then(|idx| self.chat_messages.get_mut(idx))
+                    {
+                        entry.text = reply.text.clone();
+                    } else if !reply.text.is_empty() {
+                        self.chat_messages.push(ChatEntry {
+                            role: ChatRole::Assistant,
+                            text: reply.text.clone(),
+                        });
                     }
-                    return;
+                    for log in &reply.tools_used {
+                        self.chat_messages.push(ChatEntry {
+                            role: ChatRole::Tool,
+                            text: format!("{} · {}", log.tool, log.summary),
+                        });
+                    }
+                    self.chat_interaction_id = (reply.model
+                        == self.chat_provider_selection().model())
+                    .then_some(reply.interaction_id.clone())
+                    .flatten();
+                    if let Some(store) = store
+                        && let Some(prompt) = self.chat_turn_prompt.take()
+                        && let Err(err) =
+                            store.record_chat_exchange(&self.chat_session_id, &prompt, &reply)
+                    {
+                        self.set_toast(err.to_string(), true);
+                    }
+                    self.finish_turn_state();
+                    if let Some(queued) = self.chat_queued.take() {
+                        let saved_draft = std::mem::replace(&mut self.chat_input, queued);
+                        self.submit_chat_input(store);
+                        if self.chat_input.is_empty() {
+                            self.chat_input = saved_draft;
+                            self.chat_cursor = self.chat_input.chars().count();
+                        }
+                    }
+                }
+                AgentEventKind::Failed(error) => self.finish_interrupted_turn(format!("▲ {error}")),
+                AgentEventKind::Cancelled => {
+                    self.finish_interrupted_turn(String::from("Reply stopped"))
                 }
             }
         }
     }
 
-    fn resolve_tool_approval(&mut self, pending: PendingToolApproval, approved: bool) {
-        let gateway = match GeminiGateway::from_env(Some(&pending.model)) {
-            Ok(gw) => gw.with_effort(self.chat_effort),
-            Err(err) => {
-                self.chat_messages.push(ChatEntry {
-                    role: ChatRole::System,
-                    text: format!("▲ {err}"),
-                });
-                return;
-            }
-        };
-
-        let (tx, rx) = mpsc::channel();
-        self.chat_rx = Some(rx);
-        self.chat_thinking = true;
-        self.chat_progress_text = if approved {
-            format!("Running approved action: {}...", pending.action_title)
-        } else {
-            String::from("Notifying AI that action was cancelled...")
-        };
-        self.chat_scroll_from_bottom = 0;
-
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let mut on_progress = |msg: &str| {
-                let _ = progress_tx.send(ChatWorkerMsg::Progress(msg.to_string()));
-            };
-            let res = gateway
-                .resolve_approval_with_progress(&pending, approved, &mut on_progress)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(ChatWorkerMsg::Done(Box::new(res)));
+    fn finish_interrupted_turn(&mut self, message: String) {
+        if let Some(entry) = self
+            .chat_draft
+            .and_then(|idx| self.chat_messages.get_mut(idx))
+        {
+            entry.role = ChatRole::System;
+            entry.text.push_str("\n[Interrupted reply]");
+        }
+        if let Some(queued) = self.chat_queued.take()
+            && self.chat_input.is_empty()
+        {
+            self.chat_input = queued;
+            self.chat_cursor = self.chat_input.chars().count();
+        }
+        self.chat_messages.push(ChatEntry {
+            role: ChatRole::System,
+            text: message,
         });
+        self.finish_turn_state();
+    }
+
+    fn finish_turn_state(&mut self) {
+        self.chat_turn = None;
+        self.chat_thinking = false;
+        self.chat_progress_text.clear();
+        self.chat_draft = None;
+        self.chat_turn_prompt = None;
+        self.chat_approval_id = None;
+        self.chat_scroll_from_bottom = 0;
+        if matches!(self.overlay, Overlay::ApproveTool(_)) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    fn stop_chat_turn(&mut self) {
+        super::chat_extensions::stop_children(self);
+        if let Some(turn) = self.chat_turn.as_ref() {
+            turn.cancel();
+            self.chat_progress_text = String::from("Stopping…");
+        }
+    }
+
+    fn resolve_tool_approval(&mut self, action: &str, approved: bool) {
+        if let Some(turn) = self.chat_turn.as_ref() {
+            let response = if approved {
+                ApprovalResponse::Approve
+            } else {
+                ApprovalResponse::Deny
+            };
+            turn.respond_to_approval(turn.turn_id(), action, response);
+        }
+        self.chat_approval_id = None;
     }
 
     pub(super) fn open_model_picker(&mut self) {
@@ -1315,7 +1391,11 @@ impl App {
             || GeminiGateway::from_env(Some(&self.chat_model)).is_ok();
     }
 
-    fn reset_provider_conversation(&mut self) {
+    pub(super) fn reset_provider_conversation(&mut self) {
+        super::chat_extensions::stop_children(self);
+        self.chat_children = None;
+        self.chat_attachments.clear();
+        self.chat_pending_attachment = None;
         self.chat_typing = None;
         self.chat_messages.clear();
         self.chat_interaction_id = None;
@@ -1341,11 +1421,13 @@ impl App {
             false,
         );
         self.custom_chat_provider = Some(profile);
+        self.chat_mode = AgentMode::Chat;
         self.chat_has_key = true;
     }
 
     pub(super) fn restore_builtin_chat_provider(&mut self) {
         self.custom_chat_provider = None;
+        self.chat_mode = AgentMode::Diagnose;
         self.reset_provider_conversation();
         if let Ok(gateway) = GeminiGateway::from_env(None) {
             self.chat_model = gateway.model().to_owned();
@@ -1366,6 +1448,9 @@ impl App {
             self.restore_builtin_chat_provider();
         }
         let chosen = normalize_model(raw);
+        if self.chat_model != chosen {
+            self.reset_provider_conversation();
+        }
         self.chat_model = chosen.clone();
         self.chat_interaction_id = None;
         let key_check = GeminiGateway::from_env(Some(&chosen));
@@ -1466,6 +1551,100 @@ impl App {
         self.chat_cursor = self.chat_input.chars().count();
     }
 
+    pub(super) fn chat_provider_selection(&self) -> ProviderSelection {
+        self.custom_chat_provider.as_ref().map_or_else(
+            || ProviderSelection::Builtin {
+                model: self.chat_model.clone(),
+            },
+            ProviderSelection::custom,
+        )
+    }
+
+    fn prepare_conversation(
+        &mut self,
+        store: Option<&HistoryStore>,
+    ) -> Result<ConversationContext, String> {
+        self.finish_typing();
+        let context = if let Some(store) = store {
+            store
+                .bind_chat_session(
+                    &self.chat_session_id,
+                    self.chat_workspace.as_deref(),
+                    &self.chat_provider_selection(),
+                )
+                .map_err(|err| err.to_string())?;
+            store
+                .chat_context(&self.chat_session_id, DEFAULT_CONTEXT_BUDGET)
+                .map_err(|err| err.to_string())?
+        } else {
+            let messages: Vec<_> = self
+                .chat_messages
+                .iter()
+                .filter_map(|entry| {
+                    let role = match entry.role {
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                        _ => return None,
+                    };
+                    Some((role.to_owned(), entry.text.clone()))
+                })
+                .collect();
+            build_conversation_context(&messages, None, DEFAULT_CONTEXT_BUDGET)
+        };
+        if context.summary.is_some() {
+            self.set_toast("Using a summary of earlier messages", false);
+        }
+        Ok(context)
+    }
+
+    fn fork_chat(&mut self, store: Option<&HistoryStore>, args: &str) {
+        if self.chat_thinking {
+            self.set_toast("Wait for the current reply to finish", true);
+            return;
+        }
+        let Some(store) = store else {
+            self.set_toast("Chat history storage is unavailable", true);
+            return;
+        };
+        let mut parts = args.split_whitespace();
+        let first = parts.next();
+        let confirmed = first == Some("confirm");
+        let row = if confirmed { parts.next() } else { first };
+        let through = match row.map(str::parse::<i64>).transpose() {
+            Ok(value) if parts.next().is_none() => value,
+            _ => {
+                self.set_toast(
+                    "Use /fork [message-id], or /fork confirm [message-id]",
+                    true,
+                );
+                return;
+            }
+        };
+        let active = self.chat_provider_selection();
+        match store.get_chat_session(&self.chat_session_id) {
+            Ok(Some(session)) if session.provider.as_ref() == Some(&active) || confirmed => {}
+            Ok(Some(_)) => {
+                self.set_toast(
+                    "Use /fork confirm to reuse this history with the selected provider",
+                    true,
+                );
+                return;
+            }
+            Ok(None) => {
+                self.set_toast("Send a message before forking the conversation", true);
+                return;
+            }
+            Err(err) => {
+                self.set_toast(err.to_string(), true);
+                return;
+            }
+        }
+        match store.fork_chat_session(&self.chat_session_id, through, Some(&active)) {
+            Ok(id) => self.load_chat_session(store, &id, false),
+            Err(err) => self.set_toast(err.to_string(), true),
+        }
+    }
+
     pub(super) fn submit_chat_input(&mut self, store: Option<&HistoryStore>) {
         let raw = self.chat_input.trim().to_string();
         if raw.is_empty() {
@@ -1488,9 +1667,7 @@ impl App {
                 return;
             }
             self.finish_typing();
-            self.chat_messages.clear();
-            self.chat_interaction_id = None;
-            self.chat_session_id = new_chat_session_id("tui");
+            self.reset_provider_conversation();
             self.chat_messages.push(ChatEntry {
                 role: ChatRole::System,
                 text: String::from(
@@ -1500,8 +1677,19 @@ impl App {
             return;
         }
 
+        if super::chat_workspace::handle_command(self, &raw, store)
+            || super::chat_extensions::handle_command(self, &raw, store)
+        {
+            return;
+        }
+
         if raw.eq_ignore_ascii_case("/help") {
-            self.overlay = Overlay::Help;
+            self.overlay = Overlay::Help { scroll: 0 };
+            return;
+        }
+
+        if raw == "/fork" || raw.starts_with("/fork ") {
+            self.fork_chat(store, raw.trim_start_matches("/fork").trim());
             return;
         }
 
@@ -1558,138 +1746,153 @@ impl App {
             return;
         }
 
-        if self.chat_thinking {
-            self.set_toast("Wait for current AI reply to finish", true);
+        if let Some(mode) = raw.strip_prefix("/mode ") {
+            if self.chat_thinking {
+                self.set_toast(
+                    "Stop or finish the current reply before switching mode",
+                    true,
+                );
+                return;
+            }
+            let selected = match mode.trim() {
+                "chat" => AgentMode::Chat,
+                "diagnose" => AgentMode::Diagnose,
+                "plan" => AgentMode::Plan,
+                "build" => AgentMode::Build,
+                "review" => AgentMode::Review,
+                _ => {
+                    self.set_toast("Use /mode chat, diagnose, plan, build, or review", true);
+                    return;
+                }
+            };
+            self.chat_mode = selected;
+            self.set_toast(format!("AI mode: {}", selected.label()), false);
             return;
         }
 
-        if let Some(provider) = &self.custom_chat_provider {
-            if raw.eq_ignore_ascii_case("/diag") {
-                self.set_toast("Choose a built-in provider for diagnostics", true);
+        if self.chat_thinking {
+            if self.chat_queued.is_none() && !raw.starts_with('/') {
+                self.chat_queued = Some(raw);
+                self.set_toast("Follow-up queued", false);
             } else {
-                self.submit_custom_chat(provider.clone(), raw, store);
+                self.chat_input = raw;
+                self.chat_cursor = self.chat_input.chars().count();
+                self.set_toast("Wait for the current reply to finish", true);
             }
             return;
         }
-
-        let prompt = if raw.eq_ignore_ascii_case("/diag") {
+        let diagnose = raw.eq_ignore_ascii_case("/diag");
+        let mode = if diagnose {
+            AgentMode::Diagnose
+        } else {
+            self.chat_mode
+        };
+        let prompt = if diagnose {
             String::from(
-                "Diagnose my Linux workstation health right now. Highlight any memory, swap, \
-                 CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
+                "Diagnose my Linux workstation health. Highlight resource and system service concerns and suggest next steps.",
             )
         } else {
             raw
         };
-
-        let gateway = match GeminiGateway::from_env(Some(&self.chat_model)) {
-            Ok(gw) => {
-                self.chat_has_key = true;
-                self.chat_model = gw.model().to_string();
-                gw.with_effort(self.chat_effort)
-            }
-            Err(err) => {
-                self.chat_has_key = false;
-                self.chat_messages.push(ChatEntry {
-                    role: ChatRole::System,
-                    text: format!("▲ {err}"),
-                });
-                self.chat_input = prompt;
-                self.chat_cursor = self.chat_input.chars().count();
-                self.open_ai_keys_overlay(false);
-                return;
-            }
-        };
-
-        self.finish_typing();
-        self.chat_messages.push(ChatEntry {
-            role: ChatRole::User,
-            text: prompt.clone(),
-        });
-        if let Some(s) = store {
-            let _ = s.record_chat_message(&self.chat_session_id, "user", &prompt, None, None);
-        }
-
-        let status_snapshot = self.status.clone();
-        let history_snapshot = store.and_then(|s| s.query_history(86_400, 10).ok());
-        let prev_id = self.chat_interaction_id.clone();
-        let short_m = self
-            .chat_model
-            .rsplit('/')
-            .next()
-            .unwrap_or(&self.chat_model);
-        let snippet = truncate(&prompt, 42);
-        self.chat_progress_text = format!("Asking {short_m} about \"{snippet}\"...");
-
-        let (tx, rx) = mpsc::channel();
-        self.chat_rx = Some(rx);
-        self.chat_thinking = true;
-
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let mut on_progress = |msg: &str| {
-                let _ = progress_tx.send(ChatWorkerMsg::Progress(msg.to_string()));
-            };
-            let res = gateway
-                .run_agent_turn_with_progress(
-                    &prompt,
-                    &status_snapshot,
-                    history_snapshot.as_ref(),
-                    prev_id.as_deref(),
-                    &mut on_progress,
-                )
-                .map_err(|e| e.to_string());
-            let _ = tx.send(ChatWorkerMsg::Done(Box::new(res)));
-        });
+        self.begin_chat_turn(prompt, mode, store);
     }
 
-    fn submit_custom_chat(
+    fn show_chat_send_error(&mut self, draft: String, error: &str) {
+        self.chat_input = draft;
+        self.chat_cursor = self.chat_input.chars().count();
+        self.chat_scroll_from_bottom = 0;
+        let text = format!("Could not send: {}", redact_secrets(error).text);
+        if !self
+            .chat_messages
+            .last()
+            .is_some_and(|entry| entry.role == ChatRole::System && entry.text == text)
+        {
+            self.chat_messages.push(ChatEntry {
+                role: ChatRole::System,
+                text,
+            });
+        }
+    }
+
+    pub(super) fn begin_chat_turn(
         &mut self,
-        provider: CustomAiProvider,
-        prompt: String,
+        draft: String,
+        mode: AgentMode,
         store: Option<&HistoryStore>,
     ) {
-        let prompt = match redact_custom_ai_message(&provider, &prompt) {
-            Ok(prompt) => prompt,
+        let context = match self.prepare_conversation(store) {
+            Ok(context) => context,
             Err(err) => {
-                self.set_toast(err.to_string(), true);
-                self.open_ai_keys_overlay(false);
+                self.show_chat_send_error(draft, &err);
                 return;
             }
         };
-        self.finish_typing();
-        let mut messages: Vec<_> = self
-            .chat_messages
-            .iter()
-            .rev()
-            .filter_map(|entry| {
-                let role = match entry.role {
-                    ChatRole::User => "user",
-                    ChatRole::Assistant => "assistant",
-                    _ => return None,
-                };
-                Some((role.to_owned(), entry.text.clone()))
-            })
-            .take(40)
-            .collect();
-        messages.reverse();
-        messages.push((String::from("user"), prompt.clone()));
+        let prompt = if let Some(profile) = self.custom_chat_provider.as_ref() {
+            match redact_custom_ai_message(profile, &draft) {
+                Ok(clean) => clean,
+                Err(err) => {
+                    self.show_chat_send_error(draft, &err.to_string());
+                    return;
+                }
+            }
+        } else {
+            redact_secrets(&draft).text
+        };
+        let kind = match mode {
+            AgentMode::Plan => Some(WorkspaceMode::Plan),
+            AgentMode::Build => Some(WorkspaceMode::Build),
+            AgentMode::Review => Some(WorkspaceMode::Review),
+            _ => None,
+        };
+        let policy = if let Some(kind) = kind {
+            let Some(root) = self.chat_workspace.as_ref() else {
+                self.show_chat_send_error(
+                    draft,
+                    "Select a project with /project before running a workspace turn",
+                );
+                return;
+            };
+            match WorkspacePolicy::load(root, kind) {
+                Ok(policy) => Some(policy),
+                Err(err) => {
+                    self.show_chat_send_error(draft, &err.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let request = TurnRequest {
+            provider: self.chat_provider_selection(),
+            mode,
+            prompt: prompt.clone(),
+            conversation: context,
+            status: (mode == AgentMode::Diagnose).then(|| self.status.clone()),
+            history: (mode == AgentMode::Diagnose)
+                .then(|| store.and_then(|s| s.query_history(86_400, 10).ok()))
+                .flatten(),
+            previous_interaction_id: self.chat_interaction_id.clone(),
+            effort: self.chat_effort,
+            workspace_policy: policy,
+            active_path: self.chat_active_path.clone(),
+            attachments: self.chat_attachments.items().to_vec(),
+        };
+        let turn = match start_turn(request) {
+            Ok(turn) => turn,
+            Err(err) => {
+                self.show_chat_send_error(draft, &err.to_string());
+                return;
+            }
+        };
+        self.chat_attachments.clear();
         self.chat_messages.push(ChatEntry {
             role: ChatRole::User,
             text: prompt.clone(),
         });
-        if let Some(store) = store {
-            let _ = store.record_chat_message(&self.chat_session_id, "user", &prompt, None, None);
-        }
-        let (tx, rx) = mpsc::channel();
-        self.chat_rx = Some(rx);
+        self.chat_turn_prompt = Some(prompt);
+        self.chat_turn = Some(turn);
         self.chat_thinking = true;
-        self.chat_progress_text = String::from("Waiting for the custom provider…");
-        thread::spawn(move || {
-            let result = ask_custom_ai_provider(&provider, &messages)
-                .map(AgentTurn::Completed)
-                .map_err(|err| err.to_string());
-            let _ = tx.send(ChatWorkerMsg::Done(Box::new(result)));
-        });
+        self.chat_progress_text = String::from("Waiting for provider… · Esc stops");
     }
 }
 
@@ -1699,16 +1902,40 @@ pub(super) fn handle_overlay_key(
     store: Option<&HistoryStore>,
 ) -> bool {
     match &mut app.overlay {
+        Overlay::ChatAttachment { .. } => match code {
+            KeyCode::Enter => super::chat_workspace::finish_attachment_preview(app, true),
+            KeyCode::Esc => super::chat_workspace::finish_attachment_preview(app, false),
+            _ => {}
+        },
         Overlay::ApproveTool(pending) => {
-            let pending = pending.clone();
+            let action = pending.call_id.clone();
             match code {
-                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    app.overlay = Overlay::None;
-                    app.resolve_tool_approval(pending, true);
+                KeyCode::Up => {
+                    app.chat_permission_scroll = app.chat_permission_scroll.saturating_sub(1)
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                KeyCode::Down => {
+                    app.chat_permission_scroll = app.chat_permission_scroll.saturating_add(1)
+                }
+                KeyCode::PageUp => {
+                    app.chat_permission_scroll = app.chat_permission_scroll.saturating_sub(10)
+                }
+                KeyCode::PageDown => {
+                    app.chat_permission_scroll = app.chat_permission_scroll.saturating_add(10)
+                }
+                KeyCode::Home => app.chat_permission_scroll = 0,
+                KeyCode::Enter | KeyCode::Char('y' | 'Y' | 'n' | 'N') => {
+                    let approved = matches!(code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
                     app.overlay = Overlay::None;
-                    app.resolve_tool_approval(pending, false);
+                    if action == "local-undo" {
+                        super::chat_workspace::resolve_undo(app, approved);
+                    } else {
+                        app.resolve_tool_approval(&action, approved);
+                    }
+                }
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                    app.chat_undo = None;
+                    app.stop_chat_turn();
                 }
                 _ => {}
             }
@@ -1727,14 +1954,14 @@ pub(super) fn handle_overlay_key(
                     let cur = state.selected().unwrap_or(0);
                     state.select(Some(cur.saturating_sub(1)));
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter | KeyCode::Char('f') => {
                     if let Some(idx) = state.selected()
                         && let Some(chosen) = sessions.get(idx)
                     {
                         let session_id = chosen.session_id.clone();
                         app.overlay = Overlay::None;
                         if let Some(s) = store {
-                            app.load_chat_session(s, &session_id);
+                            app.load_chat_session(s, &session_id, code == KeyCode::Enter);
                         }
                     } else {
                         app.overlay = Overlay::None;
@@ -1852,7 +2079,9 @@ pub(super) fn handle_overlay_key(
 pub(super) fn handle_chat_key(app: &mut App, store: Option<&HistoryStore>, code: KeyCode) {
     match code {
         KeyCode::Esc => {
-            if app.chat_typing.is_some() {
+            if app.chat_thinking {
+                app.stop_chat_turn();
+            } else if app.chat_typing.is_some() {
                 app.finish_typing();
             } else {
                 app.switch_right_tab(RightTab::Processes, store);
@@ -1862,7 +2091,7 @@ pub(super) fn handle_chat_key(app: &mut App, store: Option<&HistoryStore>, code:
             app.switch_right_tab(app.right_tab.next(), store);
         }
         KeyCode::F(1) => {
-            app.overlay = Overlay::Help;
+            app.overlay = Overlay::Help { scroll: 0 };
         }
         KeyCode::Enter => {
             if app.chat_input.is_empty() && app.chat_typing.is_some() {

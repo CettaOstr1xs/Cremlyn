@@ -1,9 +1,13 @@
 use std::fmt;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use cremlyn_core::{
-    AiProviderKeyStatus, CustomAiProvider, default_ai_model_for_provider, list_ai_provider_keys,
-    list_custom_ai_providers, remove_ai_provider_key, remove_custom_ai_provider,
-    save_ai_provider_key, save_custom_ai_provider,
+    AiProviderKeyStatus, CustomAiProvider, CustomProviderDraft, EndpointKind, ProviderProbeResult,
+    ProviderProtocol, ProviderRoute, default_ai_model_for_provider, list_ai_provider_keys,
+    list_custom_ai_providers, probe_custom_ai_provider, remove_ai_provider_key,
+    remove_custom_ai_provider, resolve_custom_provider_route, save_ai_provider_key,
+    save_custom_ai_provider_with_route,
 };
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -24,7 +28,12 @@ pub(super) struct ProviderManager {
     editing: Option<ProviderEditor>,
     error: Option<String>,
     confirm_remove: bool,
+    probe: Option<ProbeReceiver>,
+    notice: Option<String>,
+    models: Option<(Vec<String>, usize)>,
 }
+
+type ProbeReceiver = Arc<Mutex<mpsc::Receiver<Result<ProviderProbeResult, String>>>>;
 
 impl fmt::Debug for ProviderManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,13 +49,30 @@ enum ProviderEditor {
     Custom(CustomEditor),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct CustomEditor {
     id: Option<String>,
     field: usize,
     inputs: [String; 4],
+    route: ProviderRoute,
     key_saved: bool,
     clear_key: bool,
+}
+
+impl Default for CustomEditor {
+    fn default() -> Self {
+        Self {
+            id: None,
+            field: 0,
+            inputs: Default::default(),
+            route: ProviderRoute {
+                kind: EndpointKind::ApiBase,
+                ..ProviderRoute::default()
+            },
+            key_saved: false,
+            clear_key: false,
+        }
+    }
 }
 
 impl CustomEditor {
@@ -60,19 +86,27 @@ impl CustomEditor {
                 profile.model.clone(),
                 String::new(),
             ],
+            route: profile.route,
             key_saved: profile.has_key,
             clear_key: false,
         }
     }
 
-    fn save(&self) -> Result<CustomAiProvider, cremlyn_core::CremlynError> {
+    fn draft(&self) -> CustomProviderDraft<'_> {
         let [name, endpoint, model, key] = &self.inputs;
         let key = if !key.is_empty() || self.clear_key {
             Some(key.as_str())
         } else {
             None
         };
-        save_custom_ai_provider(self.id.as_deref(), name, endpoint, model, key)
+        CustomProviderDraft {
+            id: self.id.as_deref(),
+            name,
+            endpoint,
+            model,
+            key,
+            route: self.route,
+        }
     }
 }
 
@@ -85,6 +119,9 @@ impl ProviderManager {
             editing: None,
             error: None,
             confirm_remove: false,
+            probe: None,
+            notice: None,
+            models: None,
         };
         manager.reload_custom();
         if let Some(index) =
@@ -124,7 +161,8 @@ impl ProviderManager {
                 app.apply_model_selection(model);
             }
             Some(ProviderEditor::Custom(input)) => {
-                let profile = input.save().map_err(|err| err.to_string())?;
+                let profile = save_custom_ai_provider_with_route(input.draft())
+                    .map_err(|err| err.to_string())?;
                 self.reload_custom();
                 if let Some(index) = self.custom.iter().position(|item| item.id == profile.id) {
                     self.selected = self.builtins.len() + index;
@@ -177,6 +215,46 @@ impl ProviderManager {
         Ok(())
     }
 
+    fn start_probe(&mut self, list_models: bool) {
+        let Some(ProviderEditor::Custom(editor)) = self.editing.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.probe = Some(Arc::new(Mutex::new(rx)));
+        self.notice = Some(String::from(if list_models {
+            "Loading models…"
+        } else {
+            "Testing connection…"
+        }));
+        self.error = None;
+        thread::spawn(move || {
+            let result = probe_custom_ai_provider(editor.draft(), list_models)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_probe(&mut self) -> bool {
+        let Some(receiver) = &self.probe else {
+            return false;
+        };
+        let result = match receiver.lock().ok().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Empty)) => return false,
+            _ => Err(String::from("Provider check ended unexpectedly")),
+        };
+        self.probe = None;
+        self.notice = None;
+        match result {
+            Ok(ProviderProbeResult::Connected) => {
+                self.notice = Some(String::from("Connection successful"))
+            }
+            Ok(ProviderProbeResult::Models(models)) => self.models = Some((models, 0)),
+            Err(err) => self.error = Some(err),
+        }
+        true
+    }
+
     /// Returns true when the manager should close.
     fn handle_key(&mut self, app: &mut App, code: KeyCode) -> bool {
         if self.confirm_remove {
@@ -186,14 +264,59 @@ impl ProviderManager {
             }
             return false;
         }
+        if let Some((models, selected)) = &mut self.models {
+            match code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(models.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    if let Some(ProviderEditor::Custom(editor)) = self.editing.as_mut()
+                        && let Some(model) = models.get(*selected)
+                    {
+                        editor.inputs[2] = model.clone();
+                    }
+                    self.models = None;
+                }
+                KeyCode::Esc => self.models = None,
+                _ => {}
+            }
+            return false;
+        }
+        if self.probe.is_some() {
+            if code == KeyCode::Esc {
+                self.probe = None;
+                self.notice = None;
+            }
+            return false;
+        }
+        if matches!(self.editing, Some(ProviderEditor::Custom(_)))
+            && matches!(code, KeyCode::F(3) | KeyCode::F(4))
+        {
+            self.start_probe(code == KeyCode::F(3));
+            return false;
+        }
         if let Some(editor) = self.editing.as_mut() {
             self.error = None;
+            self.notice = None;
             match code {
                 KeyCode::Esc => self.editing = None,
                 KeyCode::Enter => self.error = self.save_editor(app).err(),
                 code => match editor {
                     ProviderEditor::Builtin(input) => edit_text(input, code),
                     ProviderEditor::Custom(editor) => match code {
+                        KeyCode::F(5) => {
+                            editor.route.protocol = match editor.route.protocol {
+                                ProviderProtocol::ChatCompletions => ProviderProtocol::Responses,
+                                ProviderProtocol::Responses => ProviderProtocol::ChatCompletions,
+                            }
+                        }
+                        KeyCode::F(6) => editor.route.images = !editor.route.images,
+                        KeyCode::F(7) => editor.route.streaming = !editor.route.streaming,
+                        KeyCode::F(2) => {
+                            editor.route.kind = match editor.route.kind {
+                                EndpointKind::ApiBase => EndpointKind::FullEndpoint,
+                                EndpointKind::FullEndpoint => EndpointKind::ApiBase,
+                            }
+                        }
                         KeyCode::Up | KeyCode::BackTab => editor.field = (editor.field + 3) % 4,
                         KeyCode::Down | KeyCode::Tab => editor.field = (editor.field + 1) % 4,
                         _ => {
@@ -275,18 +398,27 @@ pub(super) fn handle_provider_key(app: &mut App, code: KeyCode) {
     }
 }
 
+pub(super) fn poll_provider_probe(app: &mut App) -> bool {
+    match &mut app.overlay {
+        Overlay::AiKeys { manager, .. } => manager.poll_probe(),
+        _ => false,
+    }
+}
+
 pub(super) fn draw_ai_keys_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     manager: &ProviderManager,
     active: Option<&CustomAiProvider>,
 ) {
-    let popup = centered_fixed_rect(86, 17, area);
+    let popup = centered_fixed_rect(112, 21, area);
     frame.render_widget(Clear, popup);
-    let footer = if manager.confirm_remove {
+    let footer = if manager.models.is_some() {
+        "[↑↓] choose model  [Enter] select  [Esc] back"
+    } else if manager.confirm_remove {
         "[Enter] remove  [Esc] cancel"
     } else if matches!(manager.editing, Some(ProviderEditor::Custom(_))) {
-        "[Tab/↑↓] field  [Del] clear  [Enter] save  [Esc] cancel"
+        "[F2] URL type  [F3] models  [F4] test  [Enter] save  [Esc] back"
     } else if manager.editing.is_some() {
         "[Enter] save key  [Esc] cancel"
     } else {
@@ -306,93 +438,148 @@ pub(super) fn draw_ai_keys_overlay(
         .bg(palette().forest)
         .add_modifier(Modifier::BOLD);
 
-    let lines = match &manager.editing {
-        Some(ProviderEditor::Builtin(input)) => {
-            let label = manager.builtins[manager.selected].label;
-            vec![
-                Line::styled(format!(" Enter {label} API key"), normal),
+    let lines = if let Some((models, selected)) = &manager.models {
+        let offset = selected
+            .saturating_add(1)
+            .saturating_sub(usize::from(sections[0].height));
+        models
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .map(|(index, model)| {
                 Line::styled(
-                    format!(" {}█", "•".repeat(input.chars().count().min(48))),
-                    highlight,
-                ),
-            ]
-        }
-        Some(ProviderEditor::Custom(editor)) => {
-            let mut lines = vec![
-                Line::styled(" OpenAI-compatible chat provider", normal),
-                Line::styled(
-                    " Example endpoint: https://example.com/v1/chat/completions",
-                    muted,
-                ),
-                Line::raw(""),
-            ];
-            for (index, (label, input)) in ["Name", "Endpoint", "Model ID", "API key"]
-                .iter()
-                .zip(&editor.inputs)
-                .enumerate()
-            {
-                let value = match (index, input.is_empty()) {
-                    (3, false) => "•".repeat(input.chars().count().min(48)),
-                    (3, true) if editor.clear_key => String::from("(clear stored key)"),
-                    (3, true) if editor.key_saved => String::from("(saved key)"),
-                    (3, true) => String::from("(optional for loopback)"),
-                    _ => truncate(input, usize::from(inner.width).saturating_sub(16)),
-                };
-                let style = if index == editor.field {
-                    highlight
-                } else {
-                    normal
-                };
-                lines.push(Line::styled(format!(" {label:<10} {value}"), style));
+                    truncate(model, usize::from(inner.width)),
+                    if index == *selected {
+                        highlight
+                    } else {
+                        normal
+                    },
+                )
+            })
+            .collect()
+    } else {
+        match &manager.editing {
+            Some(ProviderEditor::Builtin(input)) => {
+                let label = manager.builtins[manager.selected].label;
+                vec![
+                    Line::styled(format!(" Enter {label} API key"), normal),
+                    Line::styled(
+                        format!(" {}█", "•".repeat(input.chars().count().min(48))),
+                        highlight,
+                    ),
+                ]
             }
-            lines
-        }
-        None => {
-            let mut rows: Vec<(String, String)> = manager
-                .builtins
-                .iter()
-                .map(|provider| {
-                    (
-                        provider.label.to_owned(),
-                        if provider.source.is_some() {
-                            "Key ready"
+            Some(ProviderEditor::Custom(editor)) => {
+                let mut lines = vec![
+                    Line::styled(
+                        format!(
+                            " {} · Images {} [F6] · Stream {} [F7]",
+                            if editor.route.protocol == ProviderProtocol::Responses {
+                                "Responses [F5]"
+                            } else {
+                                "Chat Completions [F5]"
+                            },
+                            if editor.route.images { "on" } else { "off" },
+                            if editor.route.streaming { "on" } else { "off" }
+                        ),
+                        normal,
+                    ),
+                    Line::styled(
+                        if editor.route.kind == EndpointKind::ApiBase {
+                            " Example API base URL: https://example.com/v1"
                         } else {
-                            "Set up API key"
+                            " Example full endpoint: https://example.com/v1/chat/completions"
+                        },
+                        muted,
+                    ),
+                    Line::raw(""),
+                ];
+                let url_label = if editor.route.kind == EndpointKind::ApiBase {
+                    "API base URL"
+                } else {
+                    "Full endpoint"
+                };
+                for (index, (label, input)) in ["Name", url_label, "Model ID", "API key"]
+                    .iter()
+                    .zip(&editor.inputs)
+                    .enumerate()
+                {
+                    let value = match (index, input.is_empty()) {
+                        (3, false) => "•".repeat(input.chars().count().min(48)),
+                        (3, true) if editor.clear_key => String::from("(clear stored key)"),
+                        (3, true) if editor.key_saved => String::from("(saved key)"),
+                        (3, true) => String::from("(optional for loopback)"),
+                        _ => truncate(input, usize::from(inner.width).saturating_sub(16)),
+                    };
+                    let style = if index == editor.field {
+                        highlight
+                    } else {
+                        normal
+                    };
+                    lines.push(Line::styled(format!(" {label:<10} {value}"), style));
+                }
+                if let Ok(route) = resolve_custom_provider_route(&editor.inputs[1], editor.route) {
+                    lines.push(Line::styled(
+                        format!(
+                            " Send to {}",
+                            truncate(
+                                &route.request_url,
+                                usize::from(inner.width).saturating_sub(10)
+                            )
+                        ),
+                        muted,
+                    ));
+                }
+                lines
+            }
+            None => {
+                let mut rows: Vec<(String, String)> = manager
+                    .builtins
+                    .iter()
+                    .map(|provider| {
+                        (
+                            provider.label.to_owned(),
+                            if provider.source.is_some() {
+                                "Key ready"
+                            } else {
+                                "Set up API key"
+                            }
+                            .to_owned(),
+                        )
+                    })
+                    .collect();
+                rows.extend(manager.custom.iter().map(|profile| {
+                    (
+                        profile.name.clone(),
+                        if active.is_some_and(|active| active.id == profile.id) {
+                            "Active custom provider"
+                        } else {
+                            "Custom provider"
                         }
                         .to_owned(),
                     )
-                })
-                .collect();
-            rows.extend(manager.custom.iter().map(|profile| {
-                (
-                    profile.name.clone(),
-                    if active.is_some_and(|active| active.id == profile.id) {
-                        "Active custom provider"
-                    } else {
-                        "Custom provider"
-                    }
-                    .to_owned(),
-                )
-            }));
-            rows.push((String::from("Add custom provider"), String::new()));
-            let capacity = usize::from(sections[0].height);
-            let offset = manager.selected.saturating_add(1).saturating_sub(capacity);
-            rows.into_iter()
-                .enumerate()
-                .skip(offset)
-                .map(|(index, (name, status))| {
-                    let selected = index == manager.selected;
-                    let marker = if selected { '▸' } else { ' ' };
-                    let name = truncate(&name, usize::from(inner.width).saturating_sub(28).max(1));
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" {marker} {name:<22}"),
-                            if selected { highlight } else { normal },
-                        ),
-                        Span::styled(status, muted),
-                    ])
-                })
-                .collect()
+                }));
+                rows.push((String::from("Add custom provider"), String::new()));
+                let capacity = usize::from(sections[0].height);
+                let offset = manager.selected.saturating_add(1).saturating_sub(capacity);
+                rows.into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .map(|(index, (name, status))| {
+                        let selected = index == manager.selected;
+                        let marker = if selected { '▸' } else { ' ' };
+                        let name =
+                            truncate(&name, usize::from(inner.width).saturating_sub(28).max(1));
+                        Line::from(vec![
+                            Span::styled(
+                                format!(" {marker} {name:<22}"),
+                                if selected { highlight } else { normal },
+                            ),
+                            Span::styled(status, muted),
+                        ])
+                    })
+                    .collect()
+            }
         }
     };
     frame.render_widget(Paragraph::new(lines), sections[0]);
@@ -401,6 +588,8 @@ pub(super) fn draw_ai_keys_overlay(
             truncate(error, usize::from(inner.width)),
             Style::default().fg(palette().coral),
         )
+    } else if let Some(notice) = &manager.notice {
+        Line::styled(notice.as_str(), normal)
     } else if manager.confirm_remove {
         Line::styled(
             "Remove the selected saved credential or custom profile?",
@@ -408,7 +597,7 @@ pub(super) fn draw_ai_keys_overlay(
         )
     } else if matches!(manager.editing, Some(ProviderEditor::Custom(_))) {
         Line::styled(
-            "Use a built-in provider for diagnostics and tool calls.",
+            "Use /mode diagnose in Chat to enable compatible tools.",
             muted,
         )
     } else {

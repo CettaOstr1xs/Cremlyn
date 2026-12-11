@@ -5,9 +5,9 @@ use cremlyn_core::{
     BottleneckKind, BottleneckReport, HistoryReport, HistoryStore, ProcessInfo, ProjectInfo,
     SyncActivityKind, SyncActivityRecord, diagnose_bottleneck,
 };
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -230,12 +230,16 @@ pub(super) fn draw_history(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             );
         }
         HistoryTab::SyncLog => {
+            let panes = Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .split(inner);
+            app.history_sync_panes = [panes[0], panes[1]];
             draw_history_sync_log_tab(
                 frame,
                 inner,
+                app.history_sync_panes,
                 &filtered_acts,
                 &mut app.history_sync_state,
-                app.history_file_scroll,
+                &mut app.history_file_scroll,
             );
         }
     }
@@ -678,9 +682,10 @@ fn draw_history_vitals_tab(
 fn draw_history_sync_log_tab(
     frame: &mut Frame<'_>,
     area: Rect,
+    [events_area, files_area]: [Rect; 2],
     activities: &[&SyncActivityRecord],
     state: &mut TableState,
-    file_scroll: u16,
+    file_scroll: &mut usize,
 ) {
     if activities.is_empty() {
         frame.render_widget(
@@ -700,11 +705,6 @@ fn draw_history_sync_log_tab(
         );
         return;
     }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(area);
 
     let rows: Vec<Row<'_>> = activities
         .iter()
@@ -762,7 +762,7 @@ fn draw_history_sync_log_tab(
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▸");
-    frame.render_stateful_widget(table, chunks[0], state);
+    frame.render_stateful_widget(table, events_area, state);
 
     // Bottom detail pane: shows the exact list of files affected by the highlighted activity!
     let selected_act = state
@@ -770,6 +770,18 @@ fn draw_history_sync_log_tab(
         .and_then(|idx| activities.get(idx).copied())
         .or_else(|| activities.first().copied());
     if let Some(act) = selected_act {
+        let file_count = act.files.len();
+        let viewport = usize::from(files_area.height.saturating_sub(1));
+        *file_scroll = (*file_scroll).min(file_count.saturating_sub(viewport.max(1)));
+        let range = if file_count > viewport && viewport > 0 {
+            format!(
+                " {}–{}/{file_count} ",
+                *file_scroll + 1,
+                *file_scroll + viewport
+            )
+        } else {
+            String::new()
+        };
         let detail_title = Line::from(vec![
             Span::styled(
                 format!(
@@ -786,12 +798,22 @@ fn draw_history_sync_log_tab(
                 Style::default().fg(palette().mint),
             ),
         ]);
+        let range_width = range.chars().count() as u16;
         let detail_block = Block::default()
             .borders(Borders::TOP)
             .border_style(Style::default().fg(palette().border))
-            .title(detail_title);
-        let detail_inner = detail_block.inner(chunks[1]);
-        frame.render_widget(detail_block, chunks[1]);
+            .title(Line::styled(range, Style::default().fg(palette().sage)).right_aligned());
+        let detail_inner = detail_block.inner(files_area);
+        frame.render_widget(detail_block, files_area);
+        frame.render_widget(
+            Paragraph::new(detail_title),
+            Rect::new(
+                files_area.x,
+                files_area.y,
+                files_area.width.saturating_sub(range_width),
+                files_area.height.min(1),
+            ),
+        );
 
         let mut file_lines = Vec::new();
         if act.files.is_empty() {
@@ -809,7 +831,7 @@ fn draw_history_sync_log_tab(
                 }
                 SyncActivityKind::GitCommit => ("  ◆ ", palette().amber),
             };
-            for path in &act.files {
+            for path in act.files.iter().skip(*file_scroll).take(viewport) {
                 file_lines.push(Line::from(vec![
                     Span::styled(prefix.0, Style::default().fg(prefix.1)),
                     Span::styled(
@@ -819,10 +841,7 @@ fn draw_history_sync_log_tab(
                 ]));
             }
         }
-        frame.render_widget(
-            Paragraph::new(file_lines).scroll((file_scroll, 0)),
-            detail_inner,
-        );
+        frame.render_widget(Paragraph::new(file_lines), detail_inner);
     }
 }
 
@@ -930,16 +949,37 @@ impl App {
         }
     }
 
-    pub(super) fn scroll_history_files(&mut self, delta: i16) {
-        if self.history_tab != HistoryTab::SyncLog {
-            let step = if delta > 0 { 5 } else { -5 };
-            self.move_history_selection(step);
-            return;
+    pub(super) fn wants_history_mouse(&self) -> bool {
+        self.right_tab == RightTab::History
+            && self.history_tab == HistoryTab::SyncLog
+            && matches!(self.overlay, Overlay::None)
+            && !self.filter_active
+    }
+
+    pub(super) fn handle_history_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if !self.wants_history_mouse() {
+            return false;
         }
-        if delta < 0 {
-            self.history_file_scroll = self
-                .history_file_scroll
-                .saturating_sub(delta.unsigned_abs());
+        let delta = match mouse.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => return false,
+        };
+        let point = Position::new(mouse.column, mouse.row);
+        let [events, files] = self.history_sync_panes;
+        if files.contains(point) {
+            self.scroll_history_files(delta);
+        } else if events.contains(point) {
+            self.move_history_selection(delta);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn scroll_history_files(&mut self, delta: isize) {
+        if self.history_tab != HistoryTab::SyncLog {
+            self.move_history_selection(delta);
             return;
         }
         let file_len = self
@@ -947,11 +987,11 @@ impl App {
             .selected()
             .and_then(|idx| self.filtered_history_activities().get(idx).copied())
             .map_or(0, |a| a.files.len());
-        let max_scroll = file_len.saturating_sub(1) as u16;
+        let visible_files = usize::from(self.history_sync_panes[1].height.saturating_sub(1)).max(1);
         self.history_file_scroll = self
             .history_file_scroll
-            .saturating_add(delta as u16)
-            .min(max_scroll);
+            .saturating_add_signed(delta)
+            .min(file_len.saturating_sub(visible_files));
     }
 
     fn ask_ai_about_selected_history(&mut self, store: Option<&HistoryStore>) {

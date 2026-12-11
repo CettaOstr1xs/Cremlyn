@@ -2379,6 +2379,11 @@ pub(super) fn handle_tab_key(app: &mut App, code: KeyCode) -> bool {
                 }
             }
         }
+        KeyCode::Char('A') => {
+            if let Some(project) = app.selected_project() {
+                super::chat_workspace::open_project(app, project.path);
+            }
+        }
         KeyCode::Char('b') => {
             if let Some(proj) = app.selected_project() {
                 app.open_bloat_cleaner(proj.name, proj.path);

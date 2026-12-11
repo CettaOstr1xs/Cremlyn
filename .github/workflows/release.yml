@@ -95,6 +95,8 @@ jobs:
             Section: utils
             Priority: optional
             Architecture: ${{ matrix.deb_arch }}
+            Depends: curl
+            Recommends: bubblewrap, imagemagick
             Maintainer: Cetta Ostrixs <https://github.com/CettaOstr1xs/Cremlyn>
             Description: CLI-first Linux System Observatory and Personal Dev Environment Manager
             Recommends: git, iproute2, libnotify-bin, xdg-utils

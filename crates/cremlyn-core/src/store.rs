@@ -4,11 +4,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::ai::{AiReply, redact_secrets, session::ProviderSelection};
 use crate::error::CremlynError;
 use crate::gpu::GpuSnapshot;
 use crate::status::SystemStatus;
@@ -28,7 +30,7 @@ pub const AUTO_BASELINE_COOLDOWN_SECS: i64 = 900;
 /// Minimum interval (seconds) between anomaly/event-triggered snapshots (2 min).
 pub const AUTO_EVENT_COOLDOWN_SECS: i64 = 120;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Category of a persisted Remote (SFTP/FTP) or Git sync activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -138,13 +140,26 @@ pub struct ChatSessionSummary {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatSession {
+    pub id: String,
+    pub workspace: Option<PathBuf>,
+    pub provider: Option<ProviderSelection>,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub parent_session_id: Option<String>,
+    pub summary: Option<String>,
+}
+
 /// Generate a fresh unique session ID for a new AI conversation.
 pub fn new_chat_session_id(prefix: &str) -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("{prefix}-{millis}-{}", std::process::id())
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{millis}-{}-{sequence}", std::process::id())
 }
 
 /// Outcome of an automatic snapshot check during live monitoring.
@@ -501,6 +516,184 @@ impl HistoryStore {
         })
     }
 
+    pub fn get_chat_session(&self, id: &str) -> Result<Option<ChatSession>, CremlynError> {
+        let found = self.conn.query_row(
+            "SELECT workspace, provider_json, started_at, updated_at, parent_session_id, summary FROM chat_sessions WHERE id = ?1",
+            [id], |row| {
+                let workspace: Option<String> = row.get(0)?;
+                let provider: Option<String> = row.get(1)?;
+                let provider = provider.map(|raw| serde_json::from_str(&raw)).transpose()
+                    .map_err(|err| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err)))?;
+                Ok(ChatSession {
+                    id: id.to_owned(), workspace: workspace.map(PathBuf::from), provider,
+                    started_at: row.get(2)?, updated_at: row.get(3)?, parent_session_id: row.get(4)?,
+                    summary: row.get(5)?,
+                })
+            },
+        ).optional()?;
+        Ok(found)
+    }
+
+    /// Pins the provider before the first message is sent.
+    pub fn bind_chat_session(
+        &self,
+        id: &str,
+        workspace: Option<&Path>,
+        provider: &ProviderSelection,
+    ) -> Result<(), CremlynError> {
+        let provider_json =
+            serde_json::to_string(provider).map_err(|err| CremlynError::Ai(err.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO chat_sessions (id, workspace, provider_json, started_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(id) DO NOTHING",
+            params![
+                id,
+                workspace.map(|p| p.to_string_lossy()),
+                provider_json,
+                current_unix_secs()
+            ],
+        )?;
+        let session = self
+            .get_chat_session(id)?
+            .ok_or_else(|| CremlynError::Ai(String::from("chat session is unavailable")))?;
+        if session.provider.as_ref() != Some(provider) || session.workspace.as_deref() != workspace
+        {
+            return Err(CremlynError::Ai(String::from(
+                "conversation uses a different or unknown provider or workspace; fork before sending",
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn save_chat_summary(&self, id: &str, summary: &str) -> Result<(), CremlynError> {
+        self.conn.execute(
+            "UPDATE chat_sessions SET summary = ?2 WHERE id = ?1",
+            params![id, redact_secrets(summary).text],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_completed_turn(&self, id: &str, reply: &AiReply) -> Result<(), CremlynError> {
+        self.record_chat_message(
+            id,
+            "assistant",
+            &redact_secrets(&reply.text).text,
+            Some(&reply.model),
+            reply.interaction_id.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    pub fn record_chat_exchange(
+        &self,
+        id: &str,
+        prompt: &str,
+        reply: &AiReply,
+    ) -> Result<(), CremlynError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = current_unix_secs();
+        tx.execute(
+            "INSERT INTO chat_sessions (id, started_at, updated_at) VALUES (?1, ?2, ?2)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO chat_messages (session_id, created_at, role, content, model, interaction_id)
+             VALUES (?1, ?2, 'user', ?3, NULL, NULL), (?1, ?2, 'assistant', ?4, ?5, ?6)",
+            params![id, now, redact_secrets(prompt).text, redact_secrets(&reply.text).text, reply.model, reply.interaction_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn chat_context(
+        &self,
+        id: &str,
+        budget: usize,
+    ) -> Result<crate::ai::session::ConversationContext, CremlynError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (summary, position): (Option<String>, Option<i64>) = tx
+            .query_row(
+                "SELECT summary, compacted_through FROM chat_sessions WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let rows: Vec<(i64, String, String)> = {
+            let mut statement = tx.prepare(
+                "SELECT id, role, content FROM chat_messages
+                 WHERE session_id = ?1 AND id > ?2 AND role IN ('user','assistant')
+                 ORDER BY id",
+            )?;
+            statement
+                .query_map(params![id, position.unwrap_or(0)], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?
+        };
+        let messages = rows
+            .iter()
+            .map(|(_, role, text)| (role.clone(), text.clone()))
+            .collect::<Vec<_>>();
+        let context =
+            crate::ai::session::build_conversation_context(&messages, summary.as_deref(), budget);
+        let compacted = rows.len().saturating_sub(context.messages.len());
+        if let Some(summary) = &context.summary
+            && let Some((through, _, _)) = compacted.checked_sub(1).and_then(|idx| rows.get(idx))
+        {
+            tx.execute(
+                "UPDATE chat_sessions SET summary=?2, compacted_through=?3 WHERE id=?1",
+                params![id, summary, through],
+            )?;
+        }
+        tx.commit()?;
+        Ok(context)
+    }
+
+    pub fn fork_chat_session(
+        &self,
+        parent: &str,
+        through_message_id: Option<i64>,
+        provider: Option<&ProviderSelection>,
+    ) -> Result<String, CremlynError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let source = self
+            .get_chat_session(parent)?
+            .ok_or_else(|| CremlynError::Ai(String::from("conversation is unavailable")))?;
+        if let Some(through) = through_message_id {
+            let valid = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1 AND session_id = ?2)",
+                params![through, parent],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !valid {
+                return Err(CremlynError::Ai(String::from(
+                    "message does not belong to the source conversation",
+                )));
+            }
+        }
+        let id = new_chat_session_id("fork");
+        let route = provider
+            .or(source.provider.as_ref())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| CremlynError::Ai(err.to_string()))?;
+        tx.execute(
+            "INSERT INTO chat_sessions (id, workspace, provider_json, started_at, updated_at, parent_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![id, source.workspace.as_ref().map(|p| p.to_string_lossy()), route, current_unix_secs(), parent],
+        )?;
+        tx.execute(
+            "INSERT INTO chat_messages (session_id, created_at, role, content, model, interaction_id)
+             SELECT ?1, created_at, role, content, model, NULL FROM chat_messages
+             WHERE session_id = ?2 AND (?3 IS NULL OR id <= ?3) ORDER BY id",
+            params![id, parent, through_message_id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Persist a single chat message (`"user"` or `"assistant"`) under `session_id` in SQLite.
     ///
     /// # Errors
@@ -515,13 +708,21 @@ impl HistoryStore {
         interaction_id: Option<&str>,
     ) -> Result<StoredChatMessage, CremlynError> {
         let created_at = current_unix_secs();
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chat_sessions (id, started_at, updated_at) VALUES (?1, ?2, ?2)
+             ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![session_id, created_at],
+        )?;
+        tx.execute(
             "INSERT INTO chat_messages (session_id, created_at, role, content, model, interaction_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![session_id, created_at, role, content, model, interaction_id],
         )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         Ok(StoredChatMessage {
-            id: self.conn.last_insert_rowid(),
+            id,
             session_id: session_id.to_string(),
             created_at,
             role: role.to_string(),
@@ -624,10 +825,16 @@ impl HistoryStore {
     ///
     /// Returns [`CremlynError::Database`] if the delete fails.
     pub fn delete_chat_session(&self, session_id: &str) -> Result<usize, CremlynError> {
-        let deleted = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = tx.execute(
             "DELETE FROM chat_messages WHERE session_id = ?1",
             params![session_id],
         )?;
+        tx.execute(
+            "DELETE FROM chat_sessions WHERE id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -830,7 +1037,7 @@ impl HistoryStore {
             )?;
         }
 
-        if version < SCHEMA_VERSION {
+        if version < 4 {
             self.conn.execute_batch(
                 "BEGIN;
                 CREATE TABLE IF NOT EXISTS sync_activities (
@@ -849,6 +1056,48 @@ impl HistoryStore {
                 PRAGMA user_version = 4;
                 COMMIT;",
             )?;
+        }
+
+        if version < 5 {
+            self.conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS chat_sessions (
+                     id TEXT PRIMARY KEY,
+                     workspace TEXT,
+                     provider_json TEXT,
+                     started_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     parent_session_id TEXT,
+                     summary TEXT,
+                     compacted_through INTEGER
+                 );
+                 INSERT OR IGNORE INTO chat_sessions (id, started_at, updated_at)
+                 SELECT session_id, MIN(created_at), MAX(created_at) FROM chat_messages GROUP BY session_id;
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
+
+        if version < SCHEMA_VERSION {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if current < SCHEMA_VERSION {
+                // Early schema-5 builds shipped before the compaction cursor was added.
+                let has_cursor: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_sessions')
+                                   WHERE name = 'compacted_through')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_cursor {
+                    tx.execute(
+                        "ALTER TABLE chat_sessions ADD COLUMN compacted_through INTEGER",
+                        [],
+                    )?;
+                }
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
         }
 
         Ok(())
@@ -1359,6 +1608,59 @@ fn compute_summary(newest_first: &[SnapshotRecord]) -> HistorySummary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_session_migration_and_fork_preserve_history_without_remote_handles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = HistoryStore::open_in_memory()?;
+        store.record_chat_message("legacy", "user", "Remember cobalt", None, None)?;
+        store.record_chat_message(
+            "legacy",
+            "assistant",
+            "I will",
+            Some("m"),
+            Some("remote-id"),
+        )?;
+        store
+            .conn
+            .execute_batch("DROP TABLE chat_sessions; PRAGMA user_version = 4;")?;
+        store.configure_and_migrate(false)?;
+        let legacy = store
+            .get_chat_session("legacy")?
+            .ok_or("missing legacy metadata")?;
+        assert!(legacy.provider.is_none());
+        let id = store.fork_chat_session("legacy", None, None)?;
+        let fork = store
+            .get_chat_session(&id)?
+            .ok_or("missing fork metadata")?;
+        assert_eq!(fork.parent_session_id.as_deref(), Some("legacy"));
+        let rows = store.load_chat_session(&id, 80)?;
+        assert_eq!(rows[0].content, "Remember cobalt");
+        assert!(rows.iter().all(|row| row.interaction_id.is_none()));
+        assert_eq!(store.load_chat_session("legacy", 80)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn early_schema_five_can_resume_and_send_after_upgrade()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = HistoryStore::open_in_memory()?;
+        let provider = ProviderSelection::Builtin {
+            model: String::from("test-model"),
+        };
+        store.bind_chat_session("existing", None, &provider)?;
+        store.record_chat_message("existing", "user", "Keep this message", None, None)?;
+        store.conn.execute_batch(
+            "ALTER TABLE chat_sessions DROP COLUMN compacted_through; PRAGMA user_version = 5;",
+        )?;
+
+        store.configure_and_migrate(false)?;
+        let context = store.chat_context("existing", 1024)?;
+        assert_eq!(context.messages[0].1, "Keep this message");
+        store.bind_chat_session("new", None, &provider)?;
+        assert!(store.chat_context("new", 1024)?.messages.is_empty());
+        Ok(())
+    }
+
     use super::*;
     use crate::status::{BatteryStats, DiskStats, LoadAverage, MemoryStats, ProcessInfo};
 

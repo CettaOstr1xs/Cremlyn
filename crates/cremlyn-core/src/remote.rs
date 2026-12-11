@@ -3859,7 +3859,7 @@ fn download_compare_ftp(
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crates).
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,

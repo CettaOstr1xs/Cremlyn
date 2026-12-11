@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,68 @@ const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    ApiBase,
+    #[default]
+    FullEndpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRoute {
+    pub kind: EndpointKind,
+    pub protocol: ProviderProtocol,
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default = "streaming_default")]
+    pub streaming: bool,
+}
+
+impl Default for ProviderRoute {
+    fn default() -> Self {
+        Self {
+            kind: EndpointKind::default(),
+            protocol: ProviderProtocol::default(),
+            images: false,
+            streaming: true,
+        }
+    }
+}
+
+const fn streaming_default() -> bool {
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedProviderRoute {
+    pub request_url: String,
+    pub models_url: Option<String>,
+}
+
+pub struct CustomProviderDraft<'a> {
+    pub id: Option<&'a str>,
+    pub name: &'a str,
+    pub endpoint: &'a str,
+    pub model: &'a str,
+    pub key: Option<&'a str>,
+    pub route: ProviderRoute,
+}
+
+#[derive(Debug)]
+pub enum ProviderProbeResult {
+    Connected,
+    Models(Vec<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomAiProvider {
     pub id: String,
@@ -27,6 +90,7 @@ pub struct CustomAiProvider {
     pub endpoint: String,
     pub model: String,
     pub has_key: bool,
+    pub route: ProviderRoute,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +119,8 @@ pub(super) struct CustomProfile {
     endpoint: String,
     model: String,
     key: Option<String>,
+    #[serde(default)]
+    route: ProviderRoute,
 }
 
 impl CustomProviderConfig {
@@ -140,6 +206,7 @@ impl CustomProviderConfig {
         true
     }
 
+    #[cfg(test)]
     pub(super) fn save(
         &mut self,
         id: Option<&str>,
@@ -148,6 +215,28 @@ impl CustomProviderConfig {
         model: &str,
         key: Option<&str>,
     ) -> Result<CustomAiProvider, CremlynError> {
+        self.prepare(CustomProviderDraft {
+            id,
+            name,
+            endpoint,
+            model,
+            key,
+            route: ProviderRoute::default(),
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        draft: CustomProviderDraft<'_>,
+    ) -> Result<CustomAiProvider, CremlynError> {
+        let CustomProviderDraft {
+            id,
+            name,
+            endpoint,
+            model,
+            key,
+            route,
+        } = draft;
         let name = name.trim();
         let model = model.trim();
         let endpoint = endpoint.trim();
@@ -157,7 +246,8 @@ impl CustomProviderConfig {
         if model.is_empty() || model.chars().any(char::is_control) {
             return Err(ai_error("enter a valid model ID"));
         }
-        let uri = validate_endpoint(endpoint)?;
+        let resolved = resolve_custom_provider_route(endpoint, route)?;
+        let uri = validate_endpoint(&resolved.request_url)?;
         let index = id
             .map(|id| {
                 self.profiles
@@ -176,7 +266,9 @@ impl CustomProviderConfig {
             None => {
                 if let Some(previous) = index.map(|index| &self.profiles[index])
                     && previous.key.is_some()
-                    && previous.endpoint != endpoint
+                    && (previous.endpoint != endpoint
+                        || previous.route.kind != route.kind
+                        || previous.route.protocol != route.protocol)
                 {
                     return Err(ai_error("re-enter the API key after changing the endpoint"));
                 }
@@ -192,6 +284,7 @@ impl CustomProviderConfig {
             endpoint: endpoint.to_owned(),
             model: model.to_owned(),
             key,
+            route,
         };
         let summary = profile.summary();
         if let Some(index) = index {
@@ -215,6 +308,7 @@ impl CustomProfile {
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             has_key: self.key.is_some(),
+            route: self.route,
         }
     }
 
@@ -251,26 +345,40 @@ impl CustomProfile {
                 Ok(json!({ "role": role, "content": clean.text }))
             })
             .collect::<Result<Vec<_>, CremlynError>>()?;
-        Ok((
-            json!({ "model": self.model, "messages": messages }),
-            redactions,
-        ))
+        let payload = match self.route.protocol {
+            ProviderProtocol::ChatCompletions => {
+                json!({ "model": self.model, "messages": messages })
+            }
+            ProviderProtocol::Responses => {
+                super::responses::response_payload(&self.model, &messages, None)
+            }
+        };
+        Ok((payload, redactions))
     }
 
     pub(super) fn chat_request(&self, payload: &Value) -> Result<Request<Vec<u8>>, CremlynError> {
-        let endpoint = validate_endpoint(&self.endpoint)?;
-        let mut request = Request::post(endpoint).header(header::CONTENT_TYPE, "application/json");
+        let route = resolve_custom_provider_route(&self.endpoint, self.route)?;
+        let endpoint = validate_endpoint(&route.request_url)?;
+        let request = self
+            .with_auth(Request::post(endpoint).header(header::CONTENT_TYPE, "application/json"))?;
+        let body =
+            serde_json::to_vec(payload).map_err(|_| ai_error("cannot encode chat request"))?;
+        request
+            .body(body)
+            .map_err(|_| ai_error("cannot construct chat request"))
+    }
+
+    fn with_auth(
+        &self,
+        mut request: ureq::http::request::Builder,
+    ) -> Result<ureq::http::request::Builder, CremlynError> {
         if let Some(key) = &self.key {
             let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
                 .map_err(|_| ai_error("API key contains invalid characters"))?;
             value.set_sensitive(true);
             request = request.header(header::AUTHORIZATION, value);
         }
-        let body =
-            serde_json::to_vec(payload).map_err(|_| ai_error("cannot encode chat request"))?;
-        request
-            .body(body)
-            .map_err(|_| ai_error("cannot construct chat request"))
+        Ok(request)
     }
 
     pub(super) fn chat_reply(
@@ -280,30 +388,70 @@ impl CustomProfile {
         redactions: usize,
     ) -> Result<AiReply, CremlynError> {
         if !(200..300).contains(&status) {
-            return Err(ai_error(format!(
-                "custom provider HTTP {status}{}",
-                match status {
-                    301..=308 => " (check the endpoint URL)",
-                    401 | 403 => " (check the API key and model permissions)",
-                    429 => " (rate limit reached)",
-                    _ => "",
-                }
-            )));
+            return Err(custom_http_error(status));
         }
-        let turn = parse_openai_response(body).map_err(|_| {
-            ai_error("custom provider returned an invalid Chat Completions response")
-        })?;
-        if turn.text.is_empty() {
+        let text = match self.route.protocol {
+            ProviderProtocol::ChatCompletions => {
+                parse_openai_response(body)
+                    .map_err(|_| {
+                        ai_error("custom provider returned an invalid Chat Completions response")
+                    })?
+                    .text
+            }
+            ProviderProtocol::Responses => super::responses::parse_response_items(body)?.text,
+        };
+        if text.is_empty() {
             return Err(ai_error("custom provider returned no assistant text"));
         }
         Ok(AiReply {
-            text: self.clean_text(&turn.text).text,
+            text: self.clean_text(&text).text,
             interaction_id: None,
             model: self.model.clone(),
             redactions_applied: redactions,
             tools_used: Vec::new(),
         })
     }
+}
+
+pub(super) fn custom_http_error(status: u16) -> CremlynError {
+    let hint = match status {
+        301..=308 => " (redirect blocked; check the endpoint URL)",
+        400 => " (check the API protocol, model, and tool compatibility)",
+        401 | 403 => " (check the API key and model permissions)",
+        404 => " (check the endpoint path and exact model ID)",
+        429 => " (rate limit reached)",
+        _ => "",
+    };
+    ai_error(format!("custom provider HTTP {status}{hint}"))
+}
+
+pub(super) fn load_custom_gateway(
+    displayed: &CustomAiProvider,
+) -> Result<(String, Option<String>), CremlynError> {
+    let config = CustomProviderConfig::read(&default_config_cremlyn_dir().join(FILE_NAME))?;
+    let profile = config.profile_for_chat(displayed)?;
+    let url = resolve_custom_provider_route(&profile.endpoint, profile.route)?.request_url;
+    Ok((url, profile.key.clone()))
+}
+
+pub(super) fn send_custom_payload(
+    endpoint: &str,
+    key: &str,
+    payload: &Value,
+) -> Result<(u16, String), CremlynError> {
+    let endpoint = validate_endpoint(endpoint)?;
+    let mut builder = Request::post(endpoint).header(header::CONTENT_TYPE, "application/json");
+    if !key.is_empty() {
+        let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| ai_error("API key contains invalid characters"))?;
+        value.set_sensitive(true);
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    let body = serde_json::to_vec(payload).map_err(|_| ai_error("cannot encode chat request"))?;
+    let request = builder
+        .body(body)
+        .map_err(|_| ai_error("cannot construct chat request"))?;
+    send_provider_request(request, HTTP_TIMEOUT)
 }
 
 fn ai_error(message: impl Into<String>) -> CremlynError {
@@ -342,6 +490,102 @@ fn validate_endpoint(endpoint: &str) -> Result<Uri, CremlynError> {
     Ok(uri)
 }
 
+pub fn resolve_custom_provider_route(
+    entered: &str,
+    route: ProviderRoute,
+) -> Result<ResolvedProviderRoute, CremlynError> {
+    let entered = entered.trim();
+    let uri = validate_endpoint(entered)?;
+    let path = uri.path().trim_end_matches('/');
+    let (suffix, other) = match route.protocol {
+        ProviderProtocol::ChatCompletions => ("/chat/completions", "/responses"),
+        ProviderProtocol::Responses => ("/responses", "/chat/completions"),
+    };
+    if path.ends_with(other) {
+        return Err(ai_error(
+            "endpoint does not match the selected API protocol",
+        ));
+    }
+    let (request_url, model_prefix) = if let Some(prefix) = path.strip_suffix(suffix) {
+        (entered.to_owned(), Some(prefix))
+    } else if route.kind == EndpointKind::ApiBase {
+        let suffix = format!("{path}{suffix}");
+        (with_path(&uri, &suffix)?, Some(path))
+    } else {
+        (entered.to_owned(), None)
+    };
+    let models_url = model_prefix
+        .map(|prefix| with_path(&uri, &format!("{prefix}/models")))
+        .transpose()?;
+    Ok(ResolvedProviderRoute {
+        request_url,
+        models_url,
+    })
+}
+
+fn with_path(uri: &Uri, path: &str) -> Result<String, CremlynError> {
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path.parse().map_err(|_| ai_error("invalid API path"))?);
+    Uri::from_parts(parts)
+        .map(|new| new.to_string())
+        .map_err(|_| ai_error("invalid API URL"))
+}
+
+pub fn probe_custom_ai_provider(
+    mut draft: CustomProviderDraft<'_>,
+    list_models: bool,
+) -> Result<ProviderProbeResult, CremlynError> {
+    if draft.name.trim().is_empty() {
+        draft.name = "Provider probe";
+    }
+    if list_models && draft.model.trim().is_empty() {
+        draft.model = "provider-catalog";
+    }
+    let mut config = CustomProviderConfig::read(&default_config_cremlyn_dir().join(FILE_NAME))?;
+    let displayed = config.prepare(draft)?;
+    let profile = config.profile(&displayed.id)?;
+    if !list_models {
+        send_custom_chat(profile, &[("user".to_owned(), "Reply with OK.".to_owned())])?;
+        return Ok(ProviderProbeResult::Connected);
+    }
+    let url = resolve_custom_provider_route(&profile.endpoint, profile.route)?
+        .models_url
+        .ok_or_else(|| {
+            ai_error("this full endpoint does not advertise a model catalog; enter an ID manually")
+        })?;
+    let request = profile
+        .with_auth(Request::get(url))?
+        .body(Vec::<u8>::new())
+        .map_err(|_| ai_error("cannot construct model catalog request"))?;
+    let (status, body) = send_provider_request(request, Duration::from_secs(15))?;
+    if status == 404 || status == 405 {
+        return Err(ai_error(
+            "model catalog unavailable; enter a model ID manually",
+        ));
+    }
+    if !(200..300).contains(&status) {
+        profile.chat_reply(status, "", 0)?;
+    }
+    let json: Value = serde_json::from_str(&body).map_err(|_| ai_error("invalid model catalog"))?;
+    let data = json
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ai_error("invalid model catalog"))?;
+    let mut ids: Vec<_> = data
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+        .take(1000)
+        .map(str::to_owned)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(ai_error("no models returned; enter a model ID manually"));
+    }
+    Ok(ProviderProbeResult::Models(ids))
+}
+
 fn update_config<T>(
     apply: impl FnOnce(&mut CustomProviderConfig) -> Result<T, CremlynError>,
 ) -> Result<T, CremlynError> {
@@ -361,6 +605,19 @@ fn update_config<T>(
     Ok(result)
 }
 
+pub(super) fn configured_keys() -> Vec<String> {
+    CustomProviderConfig::read(&default_config_cremlyn_dir().join(FILE_NAME))
+        .map(|config| {
+            config
+                .profiles
+                .into_iter()
+                .filter_map(|profile| profile.key)
+                .filter(|key| !key.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn list_custom_ai_providers() -> Result<Vec<CustomAiProvider>, CremlynError> {
     let config = CustomProviderConfig::read(&default_config_cremlyn_dir().join(FILE_NAME))?;
     Ok(config.profiles.iter().map(CustomProfile::summary).collect())
@@ -374,8 +631,22 @@ pub fn save_custom_ai_provider(
     model: &str,
     api_key: Option<&str>,
 ) -> Result<CustomAiProvider, CremlynError> {
+    save_custom_ai_provider_with_route(CustomProviderDraft {
+        id,
+        name,
+        endpoint,
+        model,
+        key: api_key,
+        route: ProviderRoute::default(),
+    })
+}
+
+/// Saves and selects a custom profile with its explicit URL type and protocol.
+pub fn save_custom_ai_provider_with_route(
+    draft: CustomProviderDraft<'_>,
+) -> Result<CustomAiProvider, CremlynError> {
     update_config(|config| {
-        let saved = config.save(id, name, endpoint, model, api_key)?;
+        let saved = config.prepare(draft)?;
         config.select(Some(&saved.id))?;
         Ok(saved)
     })
@@ -416,8 +687,16 @@ pub(super) fn send_custom_chat(
 ) -> Result<AiReply, CremlynError> {
     let (payload, redactions) = profile.chat_payload(messages)?;
     let request = profile.chat_request(&payload)?;
+    let (status, body) = send_provider_request(request, HTTP_TIMEOUT)?;
+    profile.chat_reply(status, &body, redactions)
+}
+
+fn send_provider_request(
+    request: Request<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(u16, String), CremlynError> {
     let mut settings = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
+        .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
         .max_redirects_will_error(false);
@@ -430,7 +709,7 @@ pub(super) fn send_custom_chat(
         .map_err(|_| ai_error("could not reach the custom provider"))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return profile.chat_reply(status, "", redactions);
+        return Ok((status, String::new()));
     }
     let body = response
         .body_mut()
@@ -438,5 +717,5 @@ pub(super) fn send_custom_chat(
         .limit(MAX_RESPONSE_BYTES)
         .read_to_string()
         .map_err(|_| ai_error("could not read the custom provider response"))?;
-    profile.chat_reply(status, &body, redactions)
+    Ok((status, body))
 }

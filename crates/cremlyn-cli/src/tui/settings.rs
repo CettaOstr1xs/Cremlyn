@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use super::animation::{SPLASH_LOGO, lerp_color};
+use super::chat::wrap_words;
 use super::theme::{ThemeId, color_hex, palette, set_active_theme};
 use super::{
     App, DIAMOND_PULSE, Overlay, SPEED_PRESETS_MS, SortMode, centered_fixed_rect, truncate,
@@ -409,8 +410,8 @@ pub(super) fn draw_settings_overlay(
 ) {
     dim_buffer(frame.buffer_mut(), area, 0.62);
 
-    let w = area.width.saturating_sub(4).clamp(80, 106);
-    let h = area.height.saturating_sub(4).clamp(21, 27);
+    let w = area.width.saturating_sub(4).clamp(80, 124);
+    let h = area.height.saturating_sub(4).clamp(21, 32);
     let popup = centered_fixed_rect(w, h, area);
 
     let title = Line::from(vec![
@@ -667,7 +668,7 @@ pub(super) fn draw_settings_overlay(
                 .iter()
                 .filter(|k| k.source.is_some())
                 .count();
-            let rows: [(&str, String, &str); 9] = [
+            let rows: [(&str, String, &str); 10] = [
                 (
                     "Refresh Interval",
                     format!("◀ {}ms ▶", SPEED_PRESETS_MS[app.speed_idx]),
@@ -724,6 +725,11 @@ pub(super) fn draw_settings_overlay(
                     format!("{}  [Enter]", app.saved_theme.name()),
                     "Jump to the Appearance section to preview and save Cremlyn's color theme.",
                 ),
+                (
+                    "AI Workspace Policy",
+                    format!("{}  [Enter]", app.chat_mode.label()),
+                    "Inspect plan/build/review boundaries and the active workspace.",
+                ),
             ];
 
             let list_w = usize::from(body_chunks[1].width);
@@ -767,7 +773,13 @@ pub(super) fn draw_settings_overlay(
                     Span::styled(" ", Style::default().bg(row_bg)),
                 ]));
             }
-            frame.render_widget(Paragraph::new(lines), body_chunks[1]);
+            let scroll = selected_row
+                .saturating_add(1)
+                .saturating_sub(usize::from(body_chunks[1].height));
+            frame.render_widget(
+                Paragraph::new(lines).scroll((scroll as u16, 0)),
+                body_chunks[1],
+            );
 
             let hint = rows[selected_row.min(rows.len() - 1)].2;
             let info_block = Block::default()
@@ -1042,10 +1054,8 @@ pub(super) fn draw_settings_overlay(
     }
 }
 
-pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.saturating_sub(4).clamp(68, 98);
-    let h = area.height.saturating_sub(4).clamp(22, 29);
-    let popup = centered_fixed_rect(w, h, area);
+pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, scroll: &mut usize) {
+    let popup = centered_fixed_rect(140, 40, area);
     frame.render_widget(Clear, popup);
 
     let title = Line::from(vec![
@@ -1058,42 +1068,23 @@ pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         ),
         Span::styled("  Cremlyn Reference ", Style::default().fg(palette().sage)),
     ]);
-    let footer = Line::from(Span::styled(
-        " [Esc / q / ? / F1] close ",
-        Style::default().fg(palette().sage),
-    ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette().butter))
         .style(Style::default().bg(palette().canvas))
-        .title(title)
-        .title_bottom(footer.alignment(Alignment::Right));
-
+        .title(title);
     let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = Rect::new(
+        inner.x.saturating_add(1),
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    );
 
-    let section = |label: &str| {
-        Line::from(vec![Span::styled(
-            format!("  {label}"),
-            Style::default()
-                .fg(palette().amber)
-                .add_modifier(Modifier::BOLD),
-        )])
-    };
-    let row = |k: &str, desc: &str| {
-        Line::from(vec![
-            Span::styled(
-                format!("  {k:<11}"),
-                Style::default()
-                    .fg(palette().butter)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(desc.to_string(), Style::default().fg(palette().sage)),
-        ])
-    };
-
-    let left_lines = vec![
+    let section = |label: &'static str| (label, "");
+    let row = |key: &'static str, description: &'static str| (key, description);
+    let left_entries = [
         section("TABS & GLOBAL"),
         row("1-5 / Tab", "Switch Processes, GPU, Projects, AI, History"),
         row("Ctrl+K / :", "Open fuzzy Command Palette"),
@@ -1105,7 +1096,7 @@ pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         row("+ / - / r", "Refresh speed / reload metrics"),
         row("? / F1", "Open this shortcuts overlay"),
         row("q", "Quit Cremlyn"),
-        Line::raw(""),
+        section(""),
         section("PROCESSES (1) & GPU (2)"),
         row("↑↓ / j k", "Move selection"),
         row("Enter / x", "Inspect details / kill process"),
@@ -1114,7 +1105,7 @@ pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         row("← / →", "Switch GPU adapter"),
     ];
 
-    let right_lines = vec![
+    let right_entries = [
         section("DEV PROJECTS (3)"),
         row("Enter", "Inspect / reopen diff"),
         row("l / L", "Localhost runner / quick start-stop"),
@@ -1125,47 +1116,168 @@ pub(super) fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             "Sync keys",
             "Space pick · a all · f filter · i ignore · d diff · e errors",
         ),
-        Line::raw(""),
+        section(""),
         section("HISTORY (5)"),
         row("← / → / w", "Vitals / Sync Log · 24h / 7d / 30d"),
         row("Enter", "Send selected event/spike to AI Chat"),
         row("PgUp / Dn", "Scroll affected files list"),
-        Line::raw(""),
+        section(""),
         section("AI CHAT (4)"),
         row("/diag", "Analyze live system state"),
         row("/preview", "Inspect redacted payload"),
         row("/model", "Switch AI model"),
         row("/providers", "Manage AI providers and API keys"),
+        row(
+            "/project /mode /review /undo",
+            "Use project-aware AI and review changes",
+        ),
+        row(
+            "/attach /attachments /detach",
+            "Queue files and screenshots",
+        ),
+        row(
+            "/fork /context",
+            "Fork a conversation or inspect project context",
+        ),
+        row(
+            "/skills /mcp",
+            "Use local skills and configured MCP servers",
+        ),
+        row(
+            "/delegate /children /stop-child",
+            "Run and inspect read-only child tasks",
+        ),
         row("/effort", "Set reasoning effort"),
         row("/new", "Start fresh thread"),
         row("/history", "Browse saved threads"),
         row("/help", "Open commands overlay"),
     ];
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+    let columns = if inner.width >= 104 {
+        let areas = Layout::horizontal([
+            Constraint::Percentage(50),
+            Constraint::Length(2),
+            Constraint::Percentage(50),
+        ])
         .split(inner);
+        vec![
+            (areas[0], help_lines(left_entries, areas[0].width)),
+            (areas[2], help_lines(right_entries, areas[2].width)),
+        ]
+    } else {
+        vec![(
+            inner,
+            help_lines(
+                left_entries
+                    .into_iter()
+                    .chain([section("")])
+                    .chain(right_entries),
+                inner.width,
+            ),
+        )]
+    };
+    let total = columns
+        .iter()
+        .map(|(_, lines)| lines.len())
+        .max()
+        .unwrap_or(0);
+    let height = usize::from(inner.height);
+    *scroll = (*scroll).min(total.saturating_sub(height));
+    let footer = if total > height && height > 0 {
+        format!(
+            " {}–{total_visible}/{total} · ↑↓ PgUp/PgDn · Esc close ",
+            *scroll + 1,
+            total_visible = *scroll + height
+        )
+    } else {
+        String::from(" Esc close ")
+    };
+    frame.render_widget(
+        block.title_bottom(
+            Line::styled(footer, Style::default().fg(palette().sage)).right_aligned(),
+        ),
+        popup,
+    );
+    for (area, lines) in columns {
+        let visible = lines
+            .into_iter()
+            .skip(*scroll)
+            .take(height)
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(visible), area);
+    }
+}
 
-    frame.render_widget(Paragraph::new(left_lines), cols[0]);
-    frame.render_widget(Paragraph::new(right_lines), cols[1]);
+fn help_lines(
+    entries: impl IntoIterator<Item = (&'static str, &'static str)>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let key_style = Style::default()
+        .fg(palette().butter)
+        .add_modifier(Modifier::BOLD);
+    let section_style = Style::default()
+        .fg(palette().amber)
+        .add_modifier(Modifier::BOLD);
+    let description_style = Style::default().fg(palette().sage);
+    let mut lines = Vec::new();
+    for (key, description) in entries {
+        if description.is_empty() {
+            if key.is_empty() {
+                lines.push(Line::raw(""));
+            } else {
+                lines.extend(
+                    wrap_words(key, width)
+                        .into_iter()
+                        .map(|line| Line::styled(line, section_style)),
+                );
+            }
+            continue;
+        }
+
+        let key_width = key.chars().count().max(11) + 2;
+        if width.saturating_sub(key_width) < 24 {
+            lines.extend(
+                wrap_words(key, width)
+                    .into_iter()
+                    .map(|line| Line::styled(line, key_style)),
+            );
+            lines.extend(
+                wrap_words(description, width.saturating_sub(2))
+                    .into_iter()
+                    .map(|line| Line::styled(format!("  {line}"), description_style)),
+            );
+        } else {
+            for (index, line) in wrap_words(description, width - key_width)
+                .into_iter()
+                .enumerate()
+            {
+                let label = if index == 0 { key } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{label:<key_width$}"), key_style),
+                    Span::styled(line, description_style),
+                ]));
+            }
+        }
+    }
+    lines
 }
 
 /// Returns `true` when the user chooses to quit.
 pub(super) fn handle_menu_key(app: &mut App, code: KeyCode) -> bool {
     match &mut app.overlay {
-        Overlay::Help => {
-            if matches!(
-                code,
-                KeyCode::Esc
-                    | KeyCode::Char('q')
-                    | KeyCode::Char('?')
-                    | KeyCode::F(1)
-                    | KeyCode::Enter
-            ) {
+        Overlay::Help { scroll } => match code {
+            KeyCode::Esc | KeyCode::Char('q' | '?') | KeyCode::F(1) | KeyCode::Enter => {
                 app.overlay = Overlay::None;
             }
-        }
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(12),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            _ => {}
+        },
         Overlay::PauseMenu { selected } => {
             let mut idx = *selected % 3;
             match code {
@@ -1197,7 +1309,7 @@ pub(super) fn handle_menu_key(app: &mut App, code: KeyCode) -> bool {
                     };
                 }
                 KeyCode::Char('2') | KeyCode::Char('?') | KeyCode::F(1) => {
-                    app.overlay = Overlay::Help;
+                    app.overlay = Overlay::Help { scroll: 0 };
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => match idx {
                     0 => {
@@ -1207,7 +1319,7 @@ pub(super) fn handle_menu_key(app: &mut App, code: KeyCode) -> bool {
                             theme_idx: app.saved_theme.index(),
                         };
                     }
-                    1 => app.overlay = Overlay::Help,
+                    1 => app.overlay = Overlay::Help { scroll: 0 },
                     _ => return true,
                 },
                 _ => {}
@@ -1252,14 +1364,14 @@ pub(super) fn handle_menu_key(app: &mut App, code: KeyCode) -> bool {
                 }
                 _ => match cur_tab {
                     SettingsTab::General => {
-                        let mut row = (*selected_row).min(8);
+                        let mut row = (*selected_row).min(9);
                         match code {
                             KeyCode::Up | KeyCode::Char('k') => {
                                 row = row.saturating_sub(1);
                                 *selected_row = row;
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
-                                row = (row + 1).min(8);
+                                row = (row + 1).min(9);
                                 *selected_row = row;
                             }
                             KeyCode::Left
@@ -1318,6 +1430,50 @@ pub(super) fn handle_menu_key(app: &mut App, code: KeyCode) -> bool {
                                         let preview =
                                             ThemeId::ALL[(*theme_idx) % ThemeId::ALL.len()];
                                         set_active_theme(preview);
+                                    }
+                                    9 if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
+                                        let workspace = app.chat_workspace.as_deref().map_or_else(
+                                            || {
+                                                String::from(
+                                                    "Choose a project with [A] in Projects.",
+                                                )
+                                            },
+                                            |path| {
+                                                format!(
+                                                    "Workspace: {}",
+                                                    super::compact_home_path(path)
+                                                )
+                                            },
+                                        );
+                                        app.overlay = Overlay::LogView {
+                                            title: String::from("AI Workspace Policy"),
+                                            subtitle: format!(
+                                                "Current mode: {}",
+                                                app.chat_mode.label()
+                                            ),
+                                            lines: vec![
+                                                workspace,
+                                                String::from("Plan and Review are read-only."),
+                                                String::from(
+                                                    "Build requires approval for commands and file edits.",
+                                                ),
+                                                String::from(
+                                                    "Shell commands and local extensions require Bubblewrap.",
+                                                ),
+                                                String::from(
+                                                    "Rules: $XDG_CONFIG_HOME/cremlyn/workspace-policy.json",
+                                                ),
+                                                String::from(
+                                                    "Default: ~/.config/cremlyn/workspace-policy.json",
+                                                ),
+                                            ],
+                                            scroll: 0,
+                                            return_to: Box::new(Overlay::Settings {
+                                                tab: SettingsTab::General,
+                                                selected_row: 9,
+                                                theme_idx: app.saved_theme.index(),
+                                            }),
+                                        };
                                     }
                                     _ => {}
                                 }

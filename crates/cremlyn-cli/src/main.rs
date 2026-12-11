@@ -1,5 +1,6 @@
 //! CLI entry point for `cremlyn`.
 
+mod ai_cli;
 mod tui;
 mod ui;
 
@@ -13,22 +14,20 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use cremlyn_core::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_HISTORY_WINDOW, DEFAULT_MIN_BLOAT_MIB, DEFAULT_RETENTION_DAYS,
-    DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, GeminiGateway, HistoryStore,
-    RefreshOptions, RemoteTarget, SyncActivityKind, build_diagnostic_context, clean_bloat,
-    collect_status_with_top, default_bloat_root, default_db_path, default_systemd_user_dir,
-    diff_git_repo, diff_remote, discover_all_remotes, discover_project_remote, execute_refresh,
-    git_pull_repo, git_push_repo, install_timer, load_workspace_roots, new_chat_session_id,
-    parse_window_secs, plan_refresh, plan_timer_install, pull_remote_changes, remove_timer,
-    scan_bloat, scan_projects, scan_workspaces, timer_status, upload_pending,
+    DEFAULT_TIMER_INTERVAL_MINS, DEFAULT_TOP_PROCESSES, HistoryStore, RefreshOptions, RemoteTarget,
+    SyncActivityKind, clean_bloat, collect_status_with_top, default_bloat_root, default_db_path,
+    default_systemd_user_dir, diff_git_repo, diff_remote, discover_all_remotes,
+    discover_project_remote, execute_refresh, git_pull_repo, git_push_repo, install_timer,
+    load_workspace_roots, parse_window_secs, plan_refresh, plan_timer_install, pull_remote_changes,
+    remove_timer, scan_bloat, scan_projects, scan_workspaces, timer_status, upload_pending,
 };
 use serde::Serialize;
 
 use ui::{
-    Palette, format_bytes, render_ai_preview, render_ai_reply, render_bloat_clean_report,
-    render_bloat_scan, render_git_sync_diff, render_history_report, render_pull_report,
-    render_refresh_plan, render_refresh_report, render_remote_sites, render_snapshot_saved,
-    render_status, render_sync_diff, render_timer_plan, render_timer_status, render_upload_report,
-    render_workspace_scan,
+    Palette, format_bytes, render_bloat_clean_report, render_bloat_scan, render_git_sync_diff,
+    render_history_report, render_pull_report, render_refresh_plan, render_refresh_report,
+    render_remote_sites, render_snapshot_saved, render_status, render_sync_diff, render_timer_plan,
+    render_timer_status, render_upload_report, render_workspace_scan,
 };
 
 #[derive(Debug, Parser)]
@@ -67,8 +66,10 @@ enum Command {
     History(HistoryArgs),
     /// Manage the non-root systemd --user timer for automatic periodic snapshots.
     Timer(TimerArgs),
-    /// Ask Cremlyn AI about your workstation using redacted live vitals & 24h history.
-    Ask(AskArgs),
+    /// Run a chat, diagnostic, or workspace AI turn.
+    Ask(ai_cli::AskArgs),
+    /// List saved AI conversation sessions.
+    Sessions(ai_cli::SessionsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -241,20 +242,6 @@ enum TimerAction {
     },
 }
 
-#[derive(Debug, Args)]
-struct AskArgs {
-    /// Question for Cremlyn AI (defaults to a full workstation health diagnosis).
-    prompt: Vec<String>,
-
-    /// Preview the exact redacted diagnostic payload locally without calling the Gemini API.
-    #[arg(long)]
-    preview: bool,
-
-    /// Override the Gemini model ID (defaults to gemini-3.5-flash-lite).
-    #[arg(long, value_name = "MODEL")]
-    model: Option<String>,
-}
-
 #[derive(Serialize)]
 struct SnapshotOutput {
     db_path: PathBuf,
@@ -299,7 +286,15 @@ fn main() -> Result<()> {
         }
         Some(Command::Ask(args)) => {
             reject_dashboard_flags(&cli.status)?;
-            run_ask(&args, cli.json, palette)
+            ai_cli::run_ask(&args, cli.json, palette).map(|outcome| {
+                if let Some(code) = outcome.exit_code() {
+                    std::process::exit(code);
+                }
+            })
+        }
+        Some(Command::Sessions(args)) => {
+            reject_dashboard_flags(&cli.status)?;
+            ai_cli::run_sessions(args, cli.json)
         }
     };
 
@@ -997,66 +992,6 @@ fn confirm_prompt(prompt: &str) -> Result<bool> {
         input.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
-}
-
-fn run_ask(args: &AskArgs, json: bool, palette: Palette) -> Result<()> {
-    let status = collect_status_with_top(8);
-    let store = HistoryStore::open(&default_db_path()).ok();
-    let history = store
-        .as_ref()
-        .and_then(|s| s.query_history(86_400, 10).ok());
-
-    if args.preview {
-        let bundle = build_diagnostic_context(&status, history.as_ref());
-        let mut stdout = io::stdout().lock();
-        if json {
-            serde_json::to_writer_pretty(&mut stdout, &bundle)?;
-            writeln!(stdout)?;
-        } else {
-            render_ai_preview(&mut stdout, &bundle, palette)?;
-        }
-        return Ok(());
-    }
-
-    let prompt = if args.prompt.is_empty() {
-        String::from(
-            "Diagnose my Linux workstation health right now. Highlight any memory, swap, \
-             CPU/thermal, disk, port, or systemd concerns and suggest concrete next steps.",
-        )
-    } else {
-        args.prompt.join(" ")
-    };
-
-    let gateway = GeminiGateway::from_env(args.model.as_deref())?;
-    if !json {
-        writeln!(
-            io::stderr(),
-            "Asking {} with redacted workstation telemetry...",
-            gateway.model()
-        )?;
-    }
-
-    let reply = gateway.ask(&prompt, &status, history.as_ref(), None)?;
-    if let Some(ref s) = store {
-        let session_id = new_chat_session_id("cli");
-        let _ = s.record_chat_message(&session_id, "user", &prompt, None, None);
-        let _ = s.record_chat_message(
-            &session_id,
-            "assistant",
-            &reply.text,
-            Some(&reply.model),
-            reply.interaction_id.as_deref(),
-        );
-    }
-
-    let mut stdout = io::stdout().lock();
-    if json {
-        serde_json::to_writer_pretty(&mut stdout, &reply)?;
-        writeln!(stdout)?;
-    } else {
-        render_ai_reply(&mut stdout, &reply, palette)?;
-    }
-    Ok(())
 }
 
 fn is_broken_pipe(err: &anyhow::Error) -> bool {

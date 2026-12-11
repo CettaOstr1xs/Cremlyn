@@ -1390,7 +1390,7 @@ fn history_overlay_renders_vitals_sparklines_and_sync_activity_files()
 
     // Pressing `?` opens the commands & shortcuts overlay, `Esc` closes it
     handle_key(&mut app, Some(&store), KeyCode::Char('?'), &mut req_refresh);
-    assert!(matches!(app.overlay, Overlay::Help));
+    assert!(matches!(app.overlay, Overlay::Help { .. }));
     terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
     let help_rendered: String = terminal
         .backend()
@@ -1877,7 +1877,7 @@ fn visual_smoothing_heatmap_dual_spark_overlay_unfold_and_reactive_glow() -> Res
 
     // 4. Overlay pixel-unfold animates modal region cleanly while keeping outer canvas/dashboard intact.
     let bg = terminal.backend().buffer().clone();
-    hi_app.overlay = Overlay::Help;
+    hi_app.overlay = Overlay::Help { scroll: 0 };
     terminal.draw(|frame| {
         let area = frame.area();
         draw_dashboard(frame, &mut hi_app);
@@ -2946,4 +2946,215 @@ fn pending_reply_stays_in_its_conversation() {
     app.submit_chat_input(None);
     assert_eq!(app.chat_session_id, original);
     assert!(app.chat_thinking);
+}
+
+#[test]
+fn provider_editor_resolves_a_gateway_base_for_responses() -> Result<()> {
+    let mut app = App::new(sample_status(), 1);
+    app.right_tab = RightTab::AiChat;
+    app.open_ai_keys_overlay(false);
+    let mut refresh = false;
+    for code in [KeyCode::End, KeyCode::Enter, KeyCode::Tab] {
+        handle_key(&mut app, None, code, &mut refresh);
+    }
+    for ch in "https://example.com/gateway/v1".chars() {
+        handle_key(&mut app, None, KeyCode::Char(ch), &mut refresh);
+    }
+    handle_key(&mut app, None, KeyCode::F(5), &mut refresh);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let text = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("https://example.com/gateway/v1/responses"));
+    Ok(())
+}
+
+#[test]
+fn workspace_chat_remembers_the_focused_path_and_clears_attachments_on_resume() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("cremlyn-chat-focus-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("src"))?;
+    let result = (|| {
+        std::fs::write(root.join("src/AGENTS.md"), "Scoped test instruction")?;
+        std::fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        let mut app = App::new(sample_status(), 1);
+        super::chat_workspace::open_project(&mut app, root.clone());
+        let store = HistoryStore::open_in_memory()?;
+        store.record_chat_message("older", "user", "earlier prompt", None, None)?;
+        assert_eq!(app.right_tab, RightTab::AiChat);
+        app.chat_input = String::from("/context src/main.rs");
+        app.submit_chat_input(Some(&store));
+        assert_eq!(
+            app.chat_active_path,
+            Some(root.join("src/main.rs").canonicalize()?)
+        );
+        assert!(
+            app.chat_messages
+                .iter()
+                .any(|row| row.text.contains("src/AGENTS.md"))
+        );
+        app.chat_input = String::from("/attach src/main.rs");
+        app.submit_chat_input(Some(&store));
+        assert_eq!(app.chat_attachments.items().len(), 1);
+        app.chat_input = String::from("/history");
+        app.submit_chat_input(Some(&store));
+        handle_key(&mut app, Some(&store), KeyCode::Enter, &mut false);
+        assert_eq!(app.chat_session_id, "older");
+        assert!(app.chat_active_path.is_none());
+        assert!(app.chat_attachments.items().is_empty());
+        Ok(())
+    })();
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
+#[test]
+fn chat_send_failure_is_visible_and_keeps_the_draft() -> Result<()> {
+    let store = HistoryStore::open_in_memory()?;
+    let mut app = App::new(sample_status(), 1);
+    app.right_tab = RightTab::AiChat;
+    app.chat_has_key = true;
+    store.bind_chat_session(
+        &app.chat_session_id,
+        None,
+        &cremlyn_core::ai::session::ProviderSelection::Builtin {
+            model: String::from("a-different-provider-model"),
+        },
+    )?;
+    app.chat_input = String::from("hello");
+    let mut refresh = false;
+    handle_key(&mut app, Some(&store), KeyCode::Enter, &mut refresh);
+    assert_eq!(app.chat_input, "hello");
+    assert!(app.chat_turn.is_none());
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 32))?;
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Could not send"));
+    assert!(screen.contains("hello"));
+    Ok(())
+}
+
+#[test]
+fn shortcuts_wrap_and_scroll_at_normal_terminal_sizes() -> Result<()> {
+    let mut app = App::new(sample_status(), 1);
+    let mut refresh = false;
+    handle_key(&mut app, None, KeyCode::F(1), &mut refresh);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    assert!(matches!(app.overlay, Overlay::Help { scroll: 0 }));
+    handle_key(&mut app, None, KeyCode::End, &mut refresh);
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(matches!(app.overlay, Overlay::Help { scroll } if scroll > 0));
+    assert!(
+        screen.contains("/delegate /children /stop-child  Run and inspect read-only child tasks")
+    );
+    assert!(screen.contains("Browse saved threads"));
+    handle_key(&mut app, None, KeyCode::Home, &mut refresh);
+    assert!(matches!(app.overlay, Overlay::Help { scroll: 0 }));
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 34))?;
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("TABS & GLOBAL"));
+    assert!(screen.contains("DEV PROJECTS (3)"));
+    assert!(screen.contains("Space pick · a all · f filter"));
+    Ok(())
+}
+
+#[test]
+fn sync_log_mouse_wheel_scrolls_the_hovered_pane() -> Result<()> {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+    let store = HistoryStore::open_in_memory()?;
+    for (project, files) in [
+        ("older", vec![String::from("older-file")]),
+        (
+            "newer",
+            (1..=24).map(|n| format!("newer-file-{n:02}")).collect(),
+        ),
+    ] {
+        store.record_sync_activity(
+            SyncActivityKind::RemotePull,
+            project,
+            Path::new("/tmp/project"),
+            "fixture",
+            "fixture files",
+            &files,
+            0,
+        )?;
+    }
+    let mut app = App::new(sample_status(), 1);
+    let mut refresh = false;
+    handle_key(&mut app, Some(&store), KeyCode::Char('5'), &mut refresh);
+    handle_key(&mut app, Some(&store), KeyCode::Right, &mut refresh);
+    app.tab_reveal_start = None;
+    let mut terminal = Terminal::new(TestBackend::new(120, 32))?;
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let [events, files] = app.history_sync_panes;
+    let mouse = |area: ratatui::layout::Rect, kind| MouseEvent {
+        kind,
+        column: area.x + 1,
+        row: area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    let wheel_down = mouse(files, MouseEventKind::ScrollDown);
+    assert!(app.handle_history_mouse(wheel_down));
+    assert_eq!(app.history_file_scroll, 1);
+    assert_eq!(app.history_sync_state.selected(), Some(0));
+    terminal.draw(|frame| draw_dashboard(frame, &mut app))?;
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("newer-file-02"));
+    assert!(screen.contains(&format!("2–{}/24", files.height)));
+    assert!(!screen.contains("newer-file-01"));
+    for _ in 0..40 {
+        assert!(app.handle_history_mouse(wheel_down));
+    }
+    assert_eq!(app.history_file_scroll, 24 - usize::from(files.height - 1));
+    assert_eq!(app.history_sync_state.selected(), Some(0));
+    let previous_offset = app.history_file_scroll;
+    assert!(app.handle_history_mouse(mouse(files, MouseEventKind::ScrollUp)));
+    assert_eq!(app.history_file_scroll, previous_offset - 1);
+
+    assert!(app.handle_history_mouse(mouse(events, MouseEventKind::ScrollDown)));
+    assert_eq!(app.history_sync_state.selected(), Some(1));
+    assert_eq!(app.history_file_scroll, 0);
+    assert!(app.handle_history_mouse(wheel_down));
+    assert_eq!(app.history_sync_state.selected(), Some(1));
+    assert_eq!(app.history_file_scroll, 0);
+
+    app.overlay = Overlay::Help { scroll: 0 };
+    assert!(!app.handle_history_mouse(mouse(events, MouseEventKind::ScrollUp)));
+    assert_eq!(app.history_sync_state.selected(), Some(1));
+    Ok(())
 }

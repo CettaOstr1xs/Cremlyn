@@ -132,9 +132,27 @@ cargo install --locked --path crates/cremlyn-cli
 
 </details>
 
-### Configuring AI Chat (Gemini, ChatGPT, Claude, DeepSeek — Optional)
+### AI Chat and project work
 
-In the TUI, open **AI Chat** and press **Enter** when prompted to set up an API key. You can reopen the provider manager with `/providers` or **Settings → AI Providers & API Keys**. Choose a built-in provider or select **Add custom provider** and enter a name, full Chat Completions endpoint (for example, `https://example.com/v1/chat/completions`), model ID, and API key. A loopback endpoint can use HTTP and can omit the key. Custom profiles support regular chat. For diagnostics and tool calls, select a built-in provider.
+Open **AI Chat** to set up an API key, or use **Settings → AI Providers & API Keys**. Use `/providers` to manage profiles from Chat. A custom profile accepts an API base URL such as `https://example.com/v1` or a complete endpoint. In the editor, use **F2** to select the URL type, **F3** to list models, **F4** to test the connection, and **F5** to select Chat Completions or Responses. Use **F6** to enable images for a capable custom model and **F7** to toggle streaming. Connection tests send a short test prompt. Keyless HTTP is available for loopback endpoints.
+
+| Control | Action |
+| --- | --- |
+| `/mode chat` or `/mode diagnose` | Send ordinary chat, or explicitly include redacted workstation diagnostics and diagnostic tools. |
+| `Esc` during a reply | Stop the current turn. Press Enter during a reply to queue one follow-up. |
+| `/history`, `/fork` | Resume a pinned conversation or branch from the current chat. Press **f** in History to view a conversation with your current provider, then use `/fork confirm` to send its context to that provider. |
+| **A** in Projects, or `/project <path>` | Open a repository chat in read-only Plan mode. |
+| `/context [path]` | Show active project guidance, including nested `AGENTS.md` instructions for the selected path. |
+| `/mode build`, `/review [working\|commit <ref>\|base <ref>]`, `/undo` | Request reviewable edits, review Git differences, or preview undo of the last AI patch. |
+| `/attach <path>`, `/attach-clipboard`, `/attachments`, `/detach <number>` | Queue or remove text and supported image attachments. Image previews need ImageMagick. Clipboard images also need `wl-paste` or `xclip`. |
+| `/skills`, `/skill <name> <prompt>`, `/mcp` | List configured skills or MCP servers, and invoke a skill. |
+| `/delegate explorer <question> \| reviewer <question>`, `/children`, `/stop-child <id\|all>` | Run up to three read-only child investigations and inspect their results. |
+
+AI sessions use `/usr/bin/curl` for cancellable provider requests. Install Bubblewrap for isolated workspace commands, language servers, hooks, and local MCP programs. These programs see a filtered read-only workspace snapshot with writable temporary storage, and their network access is disabled. Use the patch approval flow to persist source edits. Set `CREMLYN_AI_LANGUAGE_SERVER` to the absolute path of an installed language server, such as a standalone rust-analyzer binary, to add code queries. Git review supports checkouts with an in-place `.git` directory.
+
+For scripts, use `cremlyn ask --stdin --provider <id> --events jsonl`, `cremlyn sessions --json`, or `cremlyn ask --resume <session-id> "Continue the investigation"`. See `cremlyn ask --help` for workspace modes and attachment options. Use `--confirm-image-upload` after reviewing an image preview and `--confirm-history-transfer` to replay history whose original provider was not recorded. Headless runs stop at approval-required actions.
+
+Workspace policy is loaded from the user-owned private `workspace-policy.json` under the Cremlyn XDG config directory. Use `global` and `workspaces` keyed by canonical project path. Rules can restrict file prefixes and set exact command and HTTPS destination allow/deny lists. Agent commands still need explicit approval. Configure hooks and named MCP servers in private `ai-extensions.json`, with a canonical `workspace` in each `hooks` or `mcp` entry. Hook entries contain a `hook` with `event`, `program`, `args`, and `timeout_seconds`. MCP entries contain a `server` with its name, transport, timeout, size limit, and tool/resource allowlists. HTTPS entries may specify `token_env` separately. Keep tokens in the named environment variable and allow the exact HTTPS endpoint in workspace policy. User skills are Markdown files in the Cremlyn config `skills/` directory. A selected project can use `.cremlyn-skills/`. Start a skill with YAML-style `name` and `description` fields between `---` delimiters.
 
 Provide any supported provider key via environment variable or local key file (`chmod 600`), then switch models anytime with `/model` or `cremlyn ask --model <id>`:
 

@@ -21,13 +21,545 @@ use crate::refresh::{RefreshOptions, execute_refresh, plan_refresh};
 use crate::status::{SystemStatus, inspect_process, terminate_process};
 use crate::store::{HistoryReport, HistoryStore, default_db_path, parse_window_secs};
 
+pub mod attachments;
 mod custom;
+pub mod extensions;
+pub mod lsp;
+pub mod mcp;
+pub mod patch;
+mod responses;
+pub mod runtime_extensions;
+pub mod sandbox;
+pub mod workspace;
+mod workspace_actions;
+pub use workspace_actions::apply_patch as apply_approved_workspace_patch;
+mod delegate;
+pub mod subagents;
+pub use delegate::delegate_workspace_question;
+pub mod policy;
+mod protected_paths;
+pub mod session;
+mod stream;
+mod turn;
+
+#[cfg(test)]
+use protected_paths::is_blocked_secret_path;
+use protected_paths::{FileAccess, authorize_agent_path, read_agent_file};
 
 pub use custom::{
-    CustomAiProvider, ask_custom_ai_provider, list_custom_ai_providers, redact_custom_ai_message,
-    remove_custom_ai_provider, save_custom_ai_provider, select_custom_ai_provider,
-    selected_custom_ai_provider,
+    CustomAiProvider, CustomProviderDraft, EndpointKind, ProviderProbeResult, ProviderProtocol,
+    ProviderRoute, ResolvedProviderRoute, ask_custom_ai_provider, list_custom_ai_providers,
+    probe_custom_ai_provider, redact_custom_ai_message, remove_custom_ai_provider,
+    resolve_custom_provider_route, save_custom_ai_provider, save_custom_ai_provider_with_route,
+    select_custom_ai_provider, selected_custom_ai_provider,
 };
+
+pub use turn::{AgentEvent, AgentEventKind, ApprovalResponse, TurnHandle};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Chat,
+    Diagnose,
+    Plan,
+    Build,
+    Review,
+}
+
+impl AgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Diagnose => "diagnose",
+            Self::Plan => "plan",
+            Self::Build => "build",
+            Self::Review => "review",
+        }
+    }
+}
+
+pub struct TurnRequest {
+    pub provider: session::ProviderSelection,
+    pub mode: AgentMode,
+    pub prompt: String,
+    pub conversation: session::ConversationContext,
+    pub status: Option<SystemStatus>,
+    pub history: Option<HistoryReport>,
+    pub previous_interaction_id: Option<String>,
+    pub effort: AiEffort,
+    pub workspace_policy: Option<policy::WorkspacePolicy>,
+    pub active_path: Option<PathBuf>,
+    pub attachments: Vec<attachments::AttachmentPreview>,
+}
+
+pub fn start_turn(request: TurnRequest) -> Result<TurnHandle, CremlynError> {
+    start_turn_internal(request, true)
+}
+
+fn start_child_turn(request: TurnRequest) -> Result<TurnHandle, CremlynError> {
+    start_turn_internal(request, false)
+}
+
+fn start_turn_internal(
+    request: TurnRequest,
+    user_extensions: bool,
+) -> Result<TurnHandle, CremlynError> {
+    let policy_mode = request
+        .workspace_policy
+        .as_ref()
+        .map(policy::WorkspacePolicy::mode);
+    let expected_mode = match request.mode {
+        AgentMode::Plan => Some(policy::WorkspaceMode::Plan),
+        AgentMode::Build => Some(policy::WorkspaceMode::Build),
+        AgentMode::Review => Some(policy::WorkspaceMode::Review),
+        AgentMode::Chat | AgentMode::Diagnose => None,
+    };
+    if expected_mode != policy_mode {
+        return Err(CremlynError::Ai(String::from(
+            "the selected mode needs a matching workspace policy",
+        )));
+    }
+    if request
+        .attachments
+        .iter()
+        .any(|attachment| attachment.image_dimensions().is_some())
+        && !provider_capabilities(&request.provider).images
+    {
+        return Err(CremlynError::Ai(String::from(
+            "image input is unavailable for the selected model",
+        )));
+    }
+    let gateway = gateway_for_selection(&request.provider)?.with_effort(request.effort);
+    turn::spawn_turn(crate::store::new_chat_session_id("turn"), move |turn| {
+        turn.set_redaction_secret(&gateway.api_key);
+        let mut execution = AgentExecution {
+            progress: None,
+            turn: Some(turn),
+            mode: request.mode,
+            policy: request.workspace_policy.as_ref(),
+            active_path: request.active_path.as_deref(),
+            attachments: &request.attachments,
+            prepared: None,
+            stream: provider_capabilities(&request.provider).streaming,
+            user_extensions,
+            selection: Some(&request.provider),
+            delegated: false,
+        };
+        execution.hooks(extensions::HookEvent::BeforeTurn)?;
+        let mut result = gateway.run_with_execution(
+            &request.prompt,
+            request.status.as_ref(),
+            request.history.as_ref(),
+            request.previous_interaction_id.as_deref(),
+            &request.conversation,
+            &mut execution,
+        )?;
+        for _ in 0..MAX_TOOL_ROUNDS {
+            match result {
+                AgentTurn::Completed(reply) => {
+                    if let Err(err) = execution.hooks(extensions::HookEvent::AfterTurn)
+                        && let Some(turn) = execution.turn.as_deref_mut()
+                    {
+                        turn.tool_finished("hook", "after-turn hook", &err.to_string());
+                    }
+                    return Ok(reply);
+                }
+                AgentTurn::NeedsApproval(pending) => {
+                    let turn = execution.turn.as_deref_mut().ok_or_else(|| {
+                        CremlynError::Ai(String::from("turn control unavailable"))
+                    })?;
+                    let approved = turn.approval(&pending)? == ApprovalResponse::Approve;
+                    turn.check_cancelled()?;
+                    result = gateway.continue_with_execution(&pending, approved, &mut execution)?;
+                }
+            }
+        }
+        Err(CremlynError::Ai(String::from(
+            "agent reached maximum approval rounds",
+        )))
+    })
+}
+
+pub fn gateway_for_selection(
+    selection: &session::ProviderSelection,
+) -> Result<GeminiGateway, CremlynError> {
+    match selection {
+        session::ProviderSelection::Builtin { model } => GeminiGateway::from_env(Some(model)),
+        session::ProviderSelection::Custom { id, .. } => {
+            let profile = list_custom_ai_providers()?
+                .into_iter()
+                .find(|p| &p.id == id)
+                .ok_or_else(|| {
+                    CremlynError::Ai(String::from("saved custom provider is unavailable"))
+                })?;
+            if session::ProviderSelection::custom(&profile) != *selection {
+                return Err(CremlynError::Ai(String::from(
+                    "custom provider changed; select it again before sending",
+                )));
+            }
+            GeminiGateway::for_custom(&profile)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderCapabilities {
+    pub protocol: Option<ProviderProtocol>,
+    pub tools: bool,
+    pub streaming: bool,
+    pub images: bool,
+}
+
+pub fn provider_capabilities(selection: &session::ProviderSelection) -> ProviderCapabilities {
+    let protocol = match selection {
+        session::ProviderSelection::Builtin { model } => match provider_for_model(model) {
+            AiProvider::OpenAi | AiProvider::DeepSeek => Some(ProviderProtocol::ChatCompletions),
+            _ => None,
+        },
+        session::ProviderSelection::Custom { route, .. } => Some(route.protocol),
+    };
+    let images = match selection {
+        session::ProviderSelection::Custom { route, .. } => route.images,
+        session::ProviderSelection::Builtin { model } => {
+            model.starts_with("gpt-4o") || model.starts_with("gpt-4.1")
+        }
+    };
+    let streaming = match selection {
+        session::ProviderSelection::Custom { route, .. } => route.streaming,
+        session::ProviderSelection::Builtin { .. } => true,
+    };
+    ProviderCapabilities {
+        protocol,
+        tools: true,
+        streaming,
+        images,
+    }
+}
+
+pub fn attachment_capabilities(
+    selection: &session::ProviderSelection,
+) -> attachments::AttachmentCapabilities {
+    if provider_capabilities(selection).images {
+        attachments::AttachmentCapabilities::TEXT_AND_IMAGES
+    } else {
+        attachments::AttachmentCapabilities::TEXT_ONLY
+    }
+}
+
+struct AgentExecution<'a> {
+    progress: Option<&'a mut dyn FnMut(&str)>,
+    turn: Option<&'a mut turn::TurnContext>,
+    mode: AgentMode,
+    policy: Option<&'a policy::WorkspacePolicy>,
+    active_path: Option<&'a Path>,
+    selection: Option<&'a session::ProviderSelection>,
+    delegated: bool,
+    attachments: &'a [attachments::AttachmentPreview],
+    prepared: Option<workspace_actions::PreparedAction>,
+    stream: bool,
+    user_extensions: bool,
+}
+
+impl<'a> AgentExecution<'a> {
+    fn legacy(progress: &'a mut dyn FnMut(&str)) -> Self {
+        Self {
+            progress: Some(progress),
+            turn: None,
+            mode: AgentMode::Diagnose,
+            policy: None,
+            active_path: None,
+            selection: None,
+            delegated: false,
+            attachments: &[],
+            prepared: None,
+            stream: false,
+            user_extensions: false,
+        }
+    }
+
+    fn progress(&mut self, message: &str) {
+        if let Some(callback) = &mut self.progress {
+            callback(message);
+        }
+    }
+
+    fn check_cancelled(&self) -> Result<(), CremlynError> {
+        self.turn
+            .as_deref()
+            .map_or(Ok(()), turn::TurnContext::check_cancelled)
+    }
+
+    fn tools_enabled(&self) -> bool {
+        self.mode != AgentMode::Chat
+    }
+
+    fn declarations(&self) -> Value {
+        if !self.tools_enabled() {
+            return json!([]);
+        }
+        let existing = tool_declarations();
+        if let Some(policy) = self.policy {
+            return workspace_actions::workspace_tools(
+                &existing,
+                policy.mode() == policy::WorkspaceMode::Build,
+                self.user_extensions,
+            );
+        }
+        Value::Array(
+            existing
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| !matches!(tool["name"].as_str(), Some("run_command" | "write_file")))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn payload_tools(&self, payload: &mut Value, tools: Value) {
+        if self.tools_enabled() {
+            payload["tools"] = tools;
+        }
+    }
+
+    fn prepare_write(
+        &mut self,
+        call: &ParsedFunctionCall,
+    ) -> Result<(String, String), CremlynError> {
+        self.check_cancelled()?;
+        if matches!(
+            self.mode,
+            AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+        ) {
+            return Err(policy::denied());
+        }
+        if let Some(policy) = self.policy {
+            let (prepared, title, preview) =
+                workspace_actions::prepare(policy, &call.name, &call.arguments)?;
+            self.prepared = Some(prepared);
+            Ok((title, preview))
+        } else if matches!(
+            call.name.as_str(),
+            "run_command" | "write_file" | "apply_patch" | "mcp_call"
+        ) {
+            Err(CremlynError::Ai(String::from(
+                "select a workspace and use Build mode for commands or edits",
+            )))
+        } else {
+            preview_mutating_tool(&call.name, &call.arguments)
+        }
+    }
+
+    fn user_message(&self, text: &str, protocol: ProviderProtocol) -> Value {
+        use base64::Engine as _;
+        let images = self
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let bytes = match attachment.part() {
+                    attachments::AttachmentPart::Png(bytes)
+                    | attachments::AttachmentPart::Jpeg(bytes) => bytes.as_ref(),
+                    attachments::AttachmentPart::Text(_) => return None,
+                };
+                let url = format!(
+                    "data:{};base64,{}",
+                    attachment.part().mime_type(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                );
+                Some(match protocol {
+                    ProviderProtocol::ChatCompletions => {
+                        json!({"type":"image_url","image_url":{"url":url}})
+                    }
+                    ProviderProtocol::Responses => {
+                        json!({"type":"input_image","image_url":url,"detail":"auto"})
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        if images.is_empty() {
+            return json!({"role":"user","content":text});
+        }
+        let text_type = if protocol == ProviderProtocol::Responses {
+            "input_text"
+        } else {
+            "text"
+        };
+        let mut content = vec![json!({"type":text_type,"text":text})];
+        content.extend(images);
+        json!({"role":"user","content":content})
+    }
+
+    fn post(
+        &mut self,
+        agent: &ureq::Agent,
+        endpoint: &str,
+        headers: &[(&str, &str)],
+        payload: &Value,
+        protocol: stream::StreamProtocol,
+    ) -> Result<(u16, String), CremlynError> {
+        if let Some(turn) = &mut self.turn {
+            let mut payload = payload.clone();
+            if self.stream {
+                payload["stream"] = json!(true);
+            }
+            let reply = stream::post_json(endpoint, headers, &payload, protocol, turn)?;
+            Ok((reply.status, reply.body))
+        } else {
+            let mut request = agent.post(endpoint);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let result = request
+                .send_json(payload)
+                .map_err(|_| CremlynError::Ai(String::from("provider network request failed")))?;
+            read_http_response(result)
+        }
+    }
+
+    fn hooks(&mut self, event: extensions::HookEvent) -> Result<(), CremlynError> {
+        let Some(policy) = self.policy.filter(|_| self.user_extensions) else {
+            return Ok(());
+        };
+        let cancelled = || {
+            self.turn
+                .as_deref()
+                .is_some_and(turn::TurnContext::cancelled)
+        };
+        let results = runtime_extensions::run_hooks(policy, event, cancelled)?;
+        for result in results {
+            if let Some(turn) = &mut self.turn {
+                turn.tool_finished("hook", "workspace hook", &result);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_tool(
+        &mut self,
+        call: &ParsedFunctionCall,
+        redactions: &mut usize,
+    ) -> Result<(String, String, bool), CremlynError> {
+        self.check_cancelled()?;
+        if !self.tools_enabled() {
+            return Err(CremlynError::Ai(String::from(
+                "Chat mode does not execute tools",
+            )));
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.tool_started(&call.id, &call.name)?;
+        }
+        self.progress(&describe_tool_progress(&call.name, &call.arguments));
+        let result = if let Some(policy) = self.policy {
+            let cancel = self
+                .turn
+                .as_deref()
+                .map(turn::TurnContext::cancellation_check);
+            let cancelled = || cancel.as_ref().is_some_and(|check| check());
+            let local = if call.name == "delegate" {
+                if !self.user_extensions || self.delegated {
+                    Err(CremlynError::Ai(String::from(
+                        "only one delegation batch can run per parent turn",
+                    )))
+                } else if let Some(selection) = self.selection {
+                    self.delegated = true;
+                    delegate::run_parallel(
+                        policy,
+                        selection,
+                        &call.arguments,
+                        &cancelled,
+                        &mut |message| {
+                            if let Some(turn) = &mut self.turn {
+                                turn.tool_finished(&call.id, "subagent", &message);
+                            }
+                        },
+                    )
+                } else {
+                    Err(policy::denied())
+                }
+            } else if self.user_extensions
+                && matches!(call.name.as_str(), "mcp_tools" | "mcp_resource")
+            {
+                runtime_extensions::mcp_read(policy, &call.name, &call.arguments, &cancelled)
+                    .map(|reply| (String::from("Queried configured MCP server"), reply))
+            } else {
+                workspace_actions::read(policy, call)
+            };
+            match local {
+                Ok((summary, output)) => {
+                    let clean = redact_secrets(&output);
+                    *redactions += clean.redactions;
+                    (clean.text, redact_secrets(&summary).text, false)
+                }
+                Err(err) => (
+                    redact_secrets(&err.to_string()).text,
+                    String::from("not available in workspace"),
+                    true,
+                ),
+            }
+        } else {
+            run_readonly_tool_with_status(&call.name, &call.arguments, redactions)
+        };
+        if let Some(turn) = &mut self.turn {
+            turn.tool_finished(&call.id, &call.name, &result.1);
+        }
+        Ok(result)
+    }
+
+    fn write_tool(
+        &mut self,
+        pending: &PendingToolApproval,
+    ) -> Result<(String, String), CremlynError> {
+        self.check_cancelled()?;
+        if matches!(
+            self.mode,
+            AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+        ) {
+            return Err(CremlynError::Ai(String::from(
+                "selected mode does not allow mutations",
+            )));
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.tool_started(&pending.call_id, &pending.tool_name)?;
+        }
+        let result = if let Some(policy) = self.policy {
+            let action = self.prepared.take().ok_or_else(policy::denied)?;
+            let cancelled = || {
+                self.turn
+                    .as_deref()
+                    .is_some_and(turn::TurnContext::cancelled)
+            };
+            let patch = matches!(action, workspace_actions::PreparedAction::Patch(_));
+            let result = workspace_actions::apply(policy, action, cancelled);
+            if patch
+                && result.is_ok()
+                && let Err(err) = self.hooks(extensions::HookEvent::AfterPatch)
+                && let Some(turn) = &mut self.turn
+            {
+                turn.tool_finished("hook", "after-patch hook", &err.to_string());
+            }
+            result
+        } else if matches!(
+            pending.tool_name.as_str(),
+            "run_command" | "write_file" | "apply_patch" | "mcp_call"
+        ) {
+            Err(policy::denied())
+        } else {
+            execute_approved_mutating_tool(&pending.tool_name, &pending.arguments)
+        };
+        if let Some(turn) = &mut self.turn {
+            turn.tool_finished(
+                &pending.call_id,
+                &pending.tool_name,
+                result
+                    .as_ref()
+                    .map(|(summary, _)| summary.as_str())
+                    .unwrap_or("failed"),
+            );
+        }
+        result
+    }
+}
 
 /// Default Gemini model (fast, high-throughput 3.5 model with Interactions API support).
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
@@ -315,12 +847,13 @@ pub fn curated_ai_models() -> Vec<AiModelPreset> {
 }
 
 /// Multi-provider synchronous AI client & tool-calling agent (Gemini, ChatGPT, Claude, DeepSeek).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeminiGateway {
     provider: AiProvider,
     api_key: String,
     model: String,
     effort: AiEffort,
+    custom_route: Option<(String, ProviderProtocol)>,
 }
 
 impl GeminiGateway {
@@ -387,6 +920,18 @@ impl GeminiGateway {
             api_key,
             model,
             effort: AiEffort::default(),
+            custom_route: None,
+        })
+    }
+
+    pub fn for_custom(profile: &CustomAiProvider) -> Result<Self, CremlynError> {
+        let (endpoint, key) = custom::load_custom_gateway(profile)?;
+        Ok(Self {
+            provider: AiProvider::OpenAi,
+            api_key: key.unwrap_or_default(),
+            model: profile.model.clone(),
+            effort: AiEffort::default(),
+            custom_route: Some((endpoint, profile.route.protocol)),
         })
     }
 
@@ -474,51 +1019,163 @@ impl GeminiGateway {
         previous_interaction_id: Option<&str>,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<AgentTurn, CremlynError> {
-        let context = build_diagnostic_context(status, history);
-        let prompt_clean = redact_secrets(user_prompt);
-        let redactions = context.redactions + prompt_clean.redactions;
+        self.run_agent_turn_with_context(
+            user_prompt,
+            status,
+            history,
+            previous_interaction_id,
+            &session::ConversationContext::default(),
+            on_progress,
+        )
+    }
 
-        on_progress(&describe_initial_progress(
+    pub fn run_agent_turn_with_context(
+        &self,
+        user_prompt: &str,
+        status: &SystemStatus,
+        history: Option<&HistoryReport>,
+        previous_interaction_id: Option<&str>,
+        conversation: &session::ConversationContext,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<AgentTurn, CremlynError> {
+        self.run_with_execution(
+            user_prompt,
+            Some(status),
+            history,
+            previous_interaction_id,
+            conversation,
+            &mut AgentExecution::legacy(on_progress),
+        )
+    }
+
+    fn run_with_execution(
+        &self,
+        user_prompt: &str,
+        status: Option<&SystemStatus>,
+        history: Option<&HistoryReport>,
+        previous_interaction_id: Option<&str>,
+        conversation: &session::ConversationContext,
+        execution: &mut AgentExecution<'_>,
+    ) -> Result<AgentTurn, CremlynError> {
+        execution.check_cancelled()?;
+        let diagnostics = if execution.mode == AgentMode::Diagnose {
+            let status = status.ok_or_else(|| {
+                CremlynError::Ai(String::from("diagnostic snapshot is unavailable"))
+            })?;
+            Some(build_diagnostic_context(status, history))
+        } else {
+            None
+        };
+        let prompt_clean = redact_secrets(user_prompt);
+        let redactions = diagnostics.as_ref().map_or(0, |d| d.redactions) + prompt_clean.redactions;
+        execution.progress(&describe_initial_progress(
             &self.model,
             self.effort,
             &prompt_clean.text,
         ));
-
-        let combined_input = format!(
-            "=== Workstation Telemetry (Redacted) ===\n{}\n=== User Question ===\n{}",
-            context.text, prompt_clean.text
-        );
-
-        match self.provider {
-            AiProvider::Gemini => self.drive_tool_loop(
-                json!(combined_input),
-                previous_interaction_id.map(ToString::to_string),
-                self.model.clone(),
-                Vec::new(),
-                redactions,
-                on_progress,
+        let mut combined_input = match diagnostics {
+            Some(context) => format!(
+                "=== Workstation Telemetry (Redacted) ===\n{}\n=== User Question ===\n{}",
+                context.text, prompt_clean.text
             ),
+            None => prompt_clean.text,
+        };
+        if let Some(policy) = execution.policy {
+            let context =
+                workspace::WorkspaceContext::load(policy.root(), execution.active_path, policy)?;
+            combined_input = format!("{}\n\n{combined_input}", context.advisory_prompt());
+        }
+        for attachment in execution.attachments {
+            if let attachments::AttachmentPart::Text(text) = attachment.part() {
+                combined_input.push_str(&format!(
+                    "\n\nUser attachment {}:\n{}",
+                    redact_secrets(attachment.name()).text,
+                    redact_secrets(text).text
+                ));
+            }
+        }
+        let earlier = conversation.messages_with_summary();
+        if self
+            .custom_route
+            .as_ref()
+            .is_some_and(|(_, protocol)| *protocol == ProviderProtocol::Responses)
+        {
+            let mut input: Vec<_> = earlier
+                .into_iter()
+                .map(|(role, text)| json!({"role":role,"content":text}))
+                .collect();
+            input.push(execution.user_message(&combined_input, ProviderProtocol::Responses));
+            return self.drive_responses_tool_loop(input, Vec::new(), redactions, execution);
+        }
+        match self.provider {
+            AiProvider::Gemini => {
+                let mut prompt = combined_input;
+                if !earlier.is_empty() {
+                    prompt = format!(
+                        "=== Previous conversation ===\n{}\n{prompt}",
+                        earlier
+                            .iter()
+                            .map(|(role, text)| format!("{role}: {text}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                }
+                let result = self.drive_tool_loop(
+                    json!(prompt),
+                    previous_interaction_id.map(ToString::to_string),
+                    self.model.clone(),
+                    Vec::new(),
+                    redactions,
+                    execution,
+                );
+                if previous_interaction_id.is_some()
+                    && let Err(CremlynError::Ai(err)) = &result
+                    && (err.starts_with("HTTP 404:") || err.starts_with("HTTP 410:"))
+                {
+                    return self.drive_tool_loop(
+                        json!(prompt),
+                        None,
+                        self.model.clone(),
+                        Vec::new(),
+                        redactions,
+                        execution,
+                    );
+                }
+                result
+            }
             AiProvider::OpenAi | AiProvider::DeepSeek => {
-                let messages = vec![
-                    json!({ "role": "system", "content": SYSTEM_INSTRUCTION }),
-                    json!({ "role": "user", "content": combined_input }),
-                ];
+                let mut messages = Vec::new();
+                if execution.tools_enabled() {
+                    messages.push(json!({ "role": "system", "content": SYSTEM_INSTRUCTION }));
+                }
+                messages.extend(
+                    earlier
+                        .into_iter()
+                        .map(|(role, text)| json!({"role": role, "content": text})),
+                );
+                messages.push(
+                    execution.user_message(&combined_input, ProviderProtocol::ChatCompletions),
+                );
                 self.drive_openai_tool_loop(
                     messages,
                     self.model.clone(),
                     Vec::new(),
                     redactions,
-                    on_progress,
+                    execution,
                 )
             }
             AiProvider::Anthropic => {
-                let messages = vec![json!({ "role": "user", "content": combined_input })];
+                let mut messages: Vec<_> = earlier
+                    .into_iter()
+                    .map(|(role, text)| json!({"role": role, "content": text}))
+                    .collect();
+                messages.push(json!({ "role": "user", "content": combined_input }));
                 self.drive_anthropic_tool_loop(
                     messages,
                     self.model.clone(),
                     Vec::new(),
                     redactions,
-                    on_progress,
+                    execution,
                 )
             }
         }
@@ -549,15 +1206,24 @@ impl GeminiGateway {
         approved: bool,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<AgentTurn, CremlynError> {
+        self.continue_with_execution(pending, approved, &mut AgentExecution::legacy(on_progress))
+    }
+
+    fn continue_with_execution(
+        &self,
+        pending: &PendingToolApproval,
+        approved: bool,
+        execution: &mut AgentExecution<'_>,
+    ) -> Result<AgentTurn, CremlynError> {
         let mut tools_used = pending.tools_so_far.clone();
         let mut redactions = pending.redactions_applied;
 
         let (result_json, is_error) = if approved {
-            on_progress(&format!(
+            execution.progress(&format!(
                 "Running approved action: {}...",
                 pending.action_title
             ));
-            match execute_approved_mutating_tool(&pending.tool_name, &pending.arguments) {
+            match execution.write_tool(pending) {
                 Ok((summary, output)) => {
                     let clean = redact_secrets(&output);
                     redactions += clean.redactions;
@@ -565,7 +1231,7 @@ impl GeminiGateway {
                         tool: pending.tool_name.clone(),
                         summary: summary.clone(),
                     });
-                    on_progress(&format!(
+                    execution.progress(&format!(
                         "Sending `{}` result ({summary}) to {}...",
                         pending.tool_name,
                         short_model_name(&pending.model)
@@ -577,7 +1243,7 @@ impl GeminiGateway {
                         tool: pending.tool_name.clone(),
                         summary: format!("failed: {err}"),
                     });
-                    on_progress(&format!(
+                    execution.progress(&format!(
                         "Reporting tool error to {}...",
                         short_model_name(&pending.model)
                     ));
@@ -589,7 +1255,7 @@ impl GeminiGateway {
                 tool: pending.tool_name.clone(),
                 summary: String::from("denied by user"),
             });
-            on_progress(&format!(
+            execution.progress(&format!(
                 "Notifying {} that action was cancelled...",
                 short_model_name(&pending.model)
             ));
@@ -602,23 +1268,32 @@ impl GeminiGateway {
             )
         };
 
-        match provider_for_model(&pending.model) {
+        if self
+            .custom_route
+            .as_ref()
+            .is_some_and(|(_, protocol)| *protocol == ProviderProtocol::Responses)
+        {
+            let mut input = pending.continuation_messages.clone().unwrap_or_default();
+            input.push(responses::function_output(&pending.call_id, &result_json));
+            return self.drive_responses_tool_loop(input, tools_used, redactions, execution);
+        }
+        match self.provider {
             AiProvider::Gemini => {
-                let continuation_input = json!([{
-                    "type": "function_result",
-                    "name": pending.tool_name,
-                    "call_id": pending.call_id,
-                    "is_error": is_error,
-                    "result": [{ "type": "text", "text": result_json }]
-                }]);
+                let mut results = pending.continuation_messages.clone().unwrap_or_default();
+                results.push(gemini_tool_result(
+                    &pending.tool_name,
+                    &pending.call_id,
+                    &result_json,
+                    is_error,
+                ));
 
                 self.drive_tool_loop(
-                    continuation_input,
+                    Value::Array(results),
                     Some(pending.interaction_id.clone()),
                     pending.model.clone(),
                     tools_used,
                     redactions,
-                    on_progress,
+                    execution,
                 )
             }
             AiProvider::OpenAi | AiProvider::DeepSeek => {
@@ -633,26 +1308,28 @@ impl GeminiGateway {
                     pending.model.clone(),
                     tools_used,
                     redactions,
-                    on_progress,
+                    execution,
                 )
             }
             AiProvider::Anthropic => {
                 let mut messages = pending.continuation_messages.clone().unwrap_or_default();
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": pending.call_id,
-                        "content": result_json,
-                        "is_error": is_error,
-                    }]
-                }));
+                let result = anthropic_tool_result(&pending.call_id, &result_json, is_error);
+                let previous = messages
+                    .last_mut()
+                    .filter(|message| message["role"] == "user")
+                    .and_then(|message| message["content"].as_array_mut());
+                if let Some(content) = previous {
+                    content.push(result);
+                } else {
+                    messages.push(json!({"role":"user","content":[result]}));
+                }
+
                 self.drive_anthropic_tool_loop(
                     messages,
                     pending.model.clone(),
                     tools_used,
                     redactions,
-                    on_progress,
+                    execution,
                 )
             }
         }
@@ -665,14 +1342,14 @@ impl GeminiGateway {
         mut active_model: String,
         mut tools_used: Vec<ToolExecutionLog>,
         mut redactions: usize,
-        on_progress: &mut dyn FnMut(&str),
+        execution: &mut AgentExecution<'_>,
     ) -> Result<AgentTurn, CremlynError> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .http_status_as_error(false)
             .build();
         let agent: ureq::Agent = config.into();
-        let tools_schema = tool_declarations();
+        let tools_schema = execution.declarations();
 
         let mut next_input = initial_input;
 
@@ -685,7 +1362,7 @@ impl GeminiGateway {
                 &next_input,
                 &tools_schema,
                 prev_id.as_deref(),
-                on_progress,
+                execution,
             )?;
             active_model = used_model;
 
@@ -715,10 +1392,26 @@ impl GeminiGateway {
             let mut results_payload = Vec::new();
             let mut last_tool_note = String::new();
 
-            for call in calls {
+            let mut calls = calls.into_iter();
+            while let Some(call) = calls.next() {
                 if is_mutating_tool(&call.name) {
-                    let (action_title, impact_preview) =
-                        preview_mutating_tool(&call.name, &call.arguments)?;
+                    if matches!(
+                        execution.mode,
+                        AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+                    ) {
+                        return Err(CremlynError::Ai(String::from(
+                            "selected mode does not allow mutations",
+                        )));
+                    }
+                    let (action_title, impact_preview) = execution.prepare_write(&call)?;
+                    for skipped in calls {
+                        results_payload.push(gemini_tool_result(
+                            &skipped.name,
+                            &skipped.id,
+                            SKIPPED_AFTER_APPROVAL,
+                            true,
+                        ));
+                    }
                     return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
                         interaction_id: current_id,
                         model: active_model,
@@ -729,38 +1422,23 @@ impl GeminiGateway {
                         impact_preview,
                         tools_so_far: tools_used,
                         redactions_applied: redactions,
-                        continuation_messages: None,
+                        continuation_messages: Some(results_payload),
                     }));
                 }
 
-                on_progress(&describe_tool_progress(&call.name, &call.arguments));
-
-                let (text_out, is_error, summary) =
-                    match execute_readonly_tool(&call.name, &call.arguments) {
-                        Ok((summary, raw_output)) => {
-                            let clean = redact_secrets(&raw_output);
-                            redactions += clean.redactions;
-                            (clean.text, false, summary)
-                        }
-                        Err(err) => (format!("Tool error: {err}"), true, format!("error: {err}")),
-                    };
-
+                let (text_out, summary, is_error) = execution.read_tool(&call, &mut redactions)?;
                 last_tool_note = format!("{} ({summary})", call.name);
                 tools_used.push(ToolExecutionLog {
                     tool: call.name.clone(),
                     summary,
                 });
 
-                results_payload.push(json!({
-                    "type": "function_result",
-                    "name": call.name,
-                    "call_id": call.id,
-                    "is_error": is_error,
-                    "result": [{ "type": "text", "text": text_out }]
-                }));
+                results_payload.push(gemini_tool_result(
+                    &call.name, &call.id, &text_out, is_error,
+                ));
             }
 
-            on_progress(&format!(
+            execution.progress(&format!(
                 "Synthesizing reply with {} from {last_tool_note}...",
                 short_model_name(&active_model)
             ));
@@ -779,25 +1457,26 @@ impl GeminiGateway {
         active_model: String,
         mut tools_used: Vec<ToolExecutionLog>,
         mut redactions: usize,
-        on_progress: &mut dyn FnMut(&str),
+        execution: &mut AgentExecution<'_>,
     ) -> Result<AgentTurn, CremlynError> {
-        let endpoint = match self.provider {
-            AiProvider::DeepSeek => DEEPSEEK_CHAT_ENDPOINT,
-            _ => OPENAI_CHAT_ENDPOINT,
-        };
+        let endpoint = self
+            .custom_route
+            .as_ref()
+            .map(|(url, _)| url.as_str())
+            .unwrap_or(match self.provider {
+                AiProvider::DeepSeek => DEEPSEEK_CHAT_ENDPOINT,
+                _ => OPENAI_CHAT_ENDPOINT,
+            });
         let agent = build_http_agent();
-        let tools_schema = openai_tools_schema();
+        let tools_schema = to_openai_tools(&execution.declarations());
         let lower_model = active_model.to_ascii_lowercase();
         let is_reasoning_o_series = lower_model.starts_with("o1")
             || lower_model.starts_with("o3")
             || lower_model.starts_with("o4");
 
         for _round in 0..MAX_TOOL_ROUNDS {
-            let mut payload = json!({
-                "model": active_model,
-                "messages": messages,
-                "tools": tools_schema,
-            });
+            let mut payload = json!({"model": active_model, "messages": messages});
+            execution.payload_tools(&mut payload, tools_schema.clone());
             if is_reasoning_o_series && let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     String::from("reasoning_effort"),
@@ -805,18 +1484,29 @@ impl GeminiGateway {
                 );
             }
 
-            let response = agent
-                .post(endpoint)
-                .header("Authorization", &format!("Bearer {}", self.api_key))
-                .send_json(&payload)
-                .map_err(|err| CremlynError::Ai(format!("network request failed: {err}")));
-            let (status_code, body) = read_http_response(response?)?;
+            let auth = format!("Bearer {}", self.api_key);
+            let headers = if self.api_key.is_empty() {
+                &[][..]
+            } else {
+                &[("Authorization", auth.as_str())][..]
+            };
+            let (status_code, body) = if self.custom_route.is_some() && execution.turn.is_none() {
+                custom::send_custom_payload(endpoint, &self.api_key, &payload)?
+            } else {
+                execution.post(
+                    &agent,
+                    endpoint,
+                    headers,
+                    &payload,
+                    stream::StreamProtocol::OpenAi,
+                )?
+            };
             if !(200..300).contains(&status_code) {
-                return Err(format_provider_http_error(
-                    self.provider,
-                    status_code,
-                    &body,
-                ));
+                return Err(if self.custom_route.is_some() {
+                    custom::custom_http_error(status_code)
+                } else {
+                    format_provider_http_error(self.provider, status_code, &body)
+                });
             }
 
             let parsed = parse_openai_response(&body)?;
@@ -834,10 +1524,21 @@ impl GeminiGateway {
             messages.push(parsed.assistant_message);
             let mut last_tool_note = String::new();
 
-            for call in parsed.tool_calls {
+            let mut calls = parsed.tool_calls.into_iter();
+            while let Some(call) = calls.next() {
                 if is_mutating_tool(&call.name) {
-                    let (action_title, impact_preview) =
-                        preview_mutating_tool(&call.name, &call.arguments)?;
+                    if matches!(
+                        execution.mode,
+                        AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+                    ) {
+                        return Err(CremlynError::Ai(String::from(
+                            "selected mode does not allow mutations",
+                        )));
+                    }
+                    let (action_title, impact_preview) = execution.prepare_write(&call)?;
+                    for skipped in calls {
+                        messages.push(json!({"role":"tool","tool_call_id":skipped.id,"content":SKIPPED_AFTER_APPROVAL}));
+                    }
                     return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
                         interaction_id: String::new(),
                         model: active_model,
@@ -852,9 +1553,7 @@ impl GeminiGateway {
                     }));
                 }
 
-                on_progress(&describe_tool_progress(&call.name, &call.arguments));
-                let (text_out, summary) =
-                    run_readonly_tool_safely(&call.name, &call.arguments, &mut redactions);
+                let (text_out, summary, _) = execution.read_tool(&call, &mut redactions)?;
                 last_tool_note = format!("{} ({summary})", call.name);
                 tools_used.push(ToolExecutionLog {
                     tool: call.name.clone(),
@@ -867,7 +1566,7 @@ impl GeminiGateway {
                 }));
             }
 
-            on_progress(&format!(
+            execution.progress(&format!(
                 "Synthesizing reply with {} from {last_tool_note}...",
                 short_model_name(&active_model)
             ));
@@ -878,33 +1577,128 @@ impl GeminiGateway {
         )))
     }
 
+    fn drive_responses_tool_loop(
+        &self,
+        mut input: Vec<Value>,
+        mut tools_used: Vec<ToolExecutionLog>,
+        mut redactions: usize,
+        execution: &mut AgentExecution<'_>,
+    ) -> Result<AgentTurn, CremlynError> {
+        let Some((endpoint, _)) = &self.custom_route else {
+            return Err(CremlynError::Ai(String::from(
+                "Responses endpoint unavailable",
+            )));
+        };
+        let schema = responses::function_schema(&to_openai_tools(&execution.declarations()));
+        for _ in 0..MAX_TOOL_ROUNDS {
+            let payload = responses::response_payload(
+                &self.model,
+                &input,
+                execution.tools_enabled().then_some(schema.as_slice()),
+            );
+            let auth = format!("Bearer {}", self.api_key);
+            let headers = if self.api_key.is_empty() {
+                &[][..]
+            } else {
+                &[("Authorization", auth.as_str())][..]
+            };
+            let (status, body) = if execution.turn.is_some() {
+                execution.post(
+                    &build_http_agent(),
+                    endpoint,
+                    headers,
+                    &payload,
+                    stream::StreamProtocol::Responses,
+                )?
+            } else {
+                custom::send_custom_payload(endpoint, &self.api_key, &payload)?
+            };
+            if !(200..300).contains(&status) {
+                return Err(custom::custom_http_error(status));
+            }
+            let parsed = responses::parse_response_items(&body)?;
+            if parsed.calls.is_empty() {
+                return Ok(AgentTurn::Completed(AiReply {
+                    text: redact_secrets(&parsed.text).text,
+                    interaction_id: None,
+                    model: self.model.clone(),
+                    redactions_applied: redactions,
+                    tools_used,
+                }));
+            }
+            input.extend(parsed.items);
+            let mut calls = parsed.calls.into_iter();
+            while let Some(call) = calls.next() {
+                if is_mutating_tool(&call.name) {
+                    if matches!(
+                        execution.mode,
+                        AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+                    ) {
+                        return Err(CremlynError::Ai(String::from(
+                            "selected mode does not allow mutations",
+                        )));
+                    }
+                    let (title, preview) = execution.prepare_write(&call)?;
+                    for skipped in calls {
+                        input.push(responses::function_output(
+                            &skipped.id,
+                            "Skipped while waiting for user approval. Ask again if needed.",
+                        ));
+                    }
+                    return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
+                        model: self.model.clone(),
+                        call_id: call.id,
+                        tool_name: call.name,
+                        arguments: call.arguments,
+                        action_title: title,
+                        impact_preview: preview,
+                        interaction_id: String::new(),
+                        tools_so_far: tools_used,
+                        redactions_applied: redactions,
+                        continuation_messages: Some(input),
+                    }));
+                }
+                let (text, summary, _) = execution.read_tool(&call, &mut redactions)?;
+                input.push(responses::function_output(&call.id, &text));
+                tools_used.push(ToolExecutionLog {
+                    tool: call.name,
+                    summary,
+                });
+            }
+        }
+        Err(CremlynError::Ai(String::from(
+            "agent reached maximum tool rounds",
+        )))
+    }
+
     fn drive_anthropic_tool_loop(
         &self,
         mut messages: Vec<Value>,
         active_model: String,
         mut tools_used: Vec<ToolExecutionLog>,
         mut redactions: usize,
-        on_progress: &mut dyn FnMut(&str),
+        execution: &mut AgentExecution<'_>,
     ) -> Result<AgentTurn, CremlynError> {
         let agent = build_http_agent();
-        let tools_schema = anthropic_tools_schema();
+        let tools_schema = to_anthropic_tools(&execution.declarations());
 
         for _round in 0..MAX_TOOL_ROUNDS {
-            let payload = json!({
-                "model": active_model,
-                "max_tokens": 4096,
-                "system": SYSTEM_INSTRUCTION,
-                "messages": messages,
-                "tools": tools_schema,
-            });
-
-            let response = agent
-                .post(ANTHROPIC_MESSAGES_ENDPOINT)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .send_json(&payload)
-                .map_err(|err| CremlynError::Ai(format!("network request failed: {err}")));
-            let (status_code, body) = read_http_response(response?)?;
+            let mut payload =
+                json!({"model": active_model, "max_tokens": 4096, "messages": messages});
+            if execution.tools_enabled() {
+                payload["system"] = json!(SYSTEM_INSTRUCTION);
+            }
+            execution.payload_tools(&mut payload, tools_schema.clone());
+            let (status_code, body) = execution.post(
+                &agent,
+                ANTHROPIC_MESSAGES_ENDPOINT,
+                &[
+                    ("x-api-key", &self.api_key),
+                    ("anthropic-version", ANTHROPIC_VERSION),
+                ],
+                &payload,
+                stream::StreamProtocol::Anthropic,
+            )?;
             if !(200..300).contains(&status_code) {
                 return Err(format_provider_http_error(
                     self.provider,
@@ -932,10 +1726,28 @@ impl GeminiGateway {
             let mut tool_results = Vec::new();
             let mut last_tool_note = String::new();
 
-            for call in parsed.tool_calls {
+            let mut calls = parsed.tool_calls.into_iter();
+            while let Some(call) = calls.next() {
                 if is_mutating_tool(&call.name) {
-                    let (action_title, impact_preview) =
-                        preview_mutating_tool(&call.name, &call.arguments)?;
+                    if matches!(
+                        execution.mode,
+                        AgentMode::Chat | AgentMode::Plan | AgentMode::Review
+                    ) {
+                        return Err(CremlynError::Ai(String::from(
+                            "selected mode does not allow mutations",
+                        )));
+                    }
+                    let (action_title, impact_preview) = execution.prepare_write(&call)?;
+                    for skipped in calls {
+                        tool_results.push(anthropic_tool_result(
+                            &skipped.id,
+                            SKIPPED_AFTER_APPROVAL,
+                            true,
+                        ));
+                    }
+                    if !tool_results.is_empty() {
+                        messages.push(json!({"role":"user","content":tool_results}));
+                    }
                     return Ok(AgentTurn::NeedsApproval(PendingToolApproval {
                         interaction_id: String::new(),
                         model: active_model,
@@ -950,9 +1762,7 @@ impl GeminiGateway {
                     }));
                 }
 
-                on_progress(&describe_tool_progress(&call.name, &call.arguments));
-                let (text_out, summary, is_error) =
-                    run_readonly_tool_with_status(&call.name, &call.arguments, &mut redactions);
+                let (text_out, summary, is_error) = execution.read_tool(&call, &mut redactions)?;
                 last_tool_note = format!("{} ({summary})", call.name);
                 tools_used.push(ToolExecutionLog {
                     tool: call.name.clone(),
@@ -966,7 +1776,7 @@ impl GeminiGateway {
                 }));
             }
 
-            on_progress(&format!(
+            execution.progress(&format!(
                 "Synthesizing reply with {} from {last_tool_note}...",
                 short_model_name(&active_model)
             ));
@@ -980,6 +1790,18 @@ impl GeminiGateway {
             "agent reached maximum tool rounds without a final reply",
         )))
     }
+}
+
+const SKIPPED_AFTER_APPROVAL: &str =
+    "Skipped while awaiting approval. Request this action again if still needed.";
+
+fn gemini_tool_result(name: &str, id: &str, text: &str, is_error: bool) -> Value {
+    json!({"type": "function_result", "name": name, "call_id": id,
+        "is_error": is_error, "result": [{"type": "text", "text": text}]})
+}
+
+fn anthropic_tool_result(id: &str, text: &str, is_error: bool) -> Value {
+    json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": is_error})
 }
 
 fn build_http_agent() -> ureq::Agent {
@@ -1016,15 +1838,6 @@ fn format_provider_http_error(provider: AiProvider, status_code: u16, body: &str
     ))
 }
 
-fn run_readonly_tool_safely(
-    name: &str,
-    arguments: &Value,
-    redactions: &mut usize,
-) -> (String, String) {
-    let (text, summary, _) = run_readonly_tool_with_status(name, arguments, redactions);
-    (text, summary)
-}
-
 fn run_readonly_tool_with_status(
     name: &str,
     arguments: &Value,
@@ -1040,8 +1853,7 @@ fn run_readonly_tool_with_status(
     }
 }
 
-fn openai_tools_schema() -> Value {
-    let decls = tool_declarations();
+fn to_openai_tools(decls: &Value) -> Value {
     let items: Vec<Value> = decls
         .as_array()
         .into_iter()
@@ -1060,8 +1872,7 @@ fn openai_tools_schema() -> Value {
     Value::Array(items)
 }
 
-fn anthropic_tools_schema() -> Value {
-    let decls = tool_declarations();
+fn to_anthropic_tools(decls: &Value) -> Value {
     let items: Vec<Value> = decls
         .as_array()
         .into_iter()
@@ -1538,6 +2349,8 @@ fn is_mutating_tool(name: &str) -> bool {
             | "refresh_workstation"
             | "write_file"
             | "run_command"
+            | "apply_patch"
+            | "mcp_call"
     )
 }
 
@@ -2035,70 +2848,7 @@ fn execute_approved_mutating_tool(
                 .map_err(|e| CremlynError::System(e.to_string()))?;
             Ok((summary, body))
         }
-        "write_file" => {
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| CremlynError::Ai(String::from("missing `path` argument")))?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| CremlynError::Ai(String::from("missing `content` argument")))?;
-            let target = validate_writable_user_path(raw_path)?;
-            if let Some(parent) = target.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target, content)?;
-            let summary = format!(
-                "wrote {} ({} bytes)",
-                compact_path_with_tilde(&target),
-                content.len()
-            );
-            Ok((
-                summary,
-                format!(
-                    "Successfully wrote {} bytes to {}.",
-                    content.len(),
-                    compact_path_with_tilde(&target)
-                ),
-            ))
-        }
-        "run_command" => {
-            let command = args
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| CremlynError::Ai(String::from("missing `command` argument")))?;
-            validate_safe_user_command(command)?;
-            let cwd = resolve_command_cwd(args.get("cwd").and_then(Value::as_str))?;
-            let output = Command::new("bash")
-                .args(["-lc", command])
-                .current_dir(&cwd)
-                .output()?;
-            let code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut combined = format!(
-                "Exit code: {code}\nDirectory: {}\n",
-                compact_path_with_tilde(&cwd)
-            );
-            if !stdout.trim().is_empty() {
-                combined.push_str("\n--- stdout ---\n");
-                combined.push_str(&stdout);
-            }
-            if !stderr.trim().is_empty() {
-                combined.push_str("\n--- stderr ---\n");
-                combined.push_str(&stderr);
-            }
-            let capped: String = combined.chars().take(8_000).collect();
-            let summary = format!("exit {code} (`{}`)", truncate_inline(command, 32));
-            Ok((summary, capped))
-        }
+        "write_file" | "run_command" | "apply_patch" => Err(policy::denied()),
         other => Err(CremlynError::Ai(format!("unknown mutating tool `{other}`"))),
     }
 }
@@ -2120,33 +2870,6 @@ fn compact_path_with_tilde(path: &Path) -> String {
         }
     }
     path.display().to_string()
-}
-
-fn is_blocked_secret_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.starts_with("/etc/shadow")
-        || lower.starts_with("/etc/gshadow")
-        || lower.contains("/.config/cremlyn/gemini.key")
-        || lower.contains("/.config/cremlyn/openai.key")
-        || lower.contains("/.config/cremlyn/chatgpt.key")
-        || lower.contains("/.config/cremlyn/anthropic.key")
-        || lower.contains("/.config/cremlyn/claude.key")
-        || lower.contains("/.config/cremlyn/deepseek.key")
-        || lower.contains("/.config/cremlyn/remotes.json")
-        || lower.contains("/.config/filezilla/sitemanager.xml")
-        || lower.contains("/.ssh/id_")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-    {
-        return true;
-    }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let nl = name.to_ascii_lowercase();
-        if nl == ".env" || nl.starts_with(".env.") {
-            return true;
-        }
-    }
-    false
 }
 
 fn validate_writable_user_path(raw_path: &str) -> Result<PathBuf, CremlynError> {
@@ -2173,20 +2896,20 @@ fn validate_writable_user_path(raw_path: &str) -> Result<PathBuf, CremlynError> 
         }
     }
 
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| CremlynError::System(String::from("HOME is not set")))?;
-    if !normalized.starts_with(&home) {
+    let home = agent_home()?.canonicalize()?;
+    let target = authorize_agent_path(&normalized, FileAccess::Write)?;
+    if !target.starts_with(home) {
         return Err(CremlynError::System(String::from(
             "write_file is restricted to paths inside your home directory (~)",
         )));
     }
-    if is_blocked_secret_path(&normalized) {
-        return Err(CremlynError::System(String::from(
-            "refusing to modify sensitive credential or key file",
-        )));
-    }
-    Ok(normalized)
+    Ok(target)
+}
+
+fn agent_home() -> Result<PathBuf, CremlynError> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| CremlynError::System(String::from("HOME is not set")))
 }
 
 fn validate_safe_user_command(command: &str) -> Result<(), CremlynError> {
@@ -2221,7 +2944,7 @@ fn resolve_command_cwd(raw_cwd: Option<&str>) -> Result<PathBuf, CremlynError> {
 }
 
 fn execute_list_directory(raw_path: &str) -> Result<(String, String), CremlynError> {
-    let path = expand_tilde(raw_path);
+    let path = authorize_agent_path(&expand_tilde(raw_path), FileAccess::Read)?;
     if !path.is_dir() {
         return Err(CremlynError::System(format!(
             "directory not found: {}",
@@ -2231,6 +2954,9 @@ fn execute_list_directory(raw_path: &str) -> Result<(String, String), CremlynErr
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for entry in fs::read_dir(&path)?.flatten() {
+        if authorize_agent_path(&entry.path(), FileAccess::Read).is_err() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Ok(ft) = entry.file_type() {
             if ft.is_dir() {
@@ -2269,26 +2995,8 @@ fn execute_read_file(
     start_line: usize,
     end_line: usize,
 ) -> Result<(String, String), CremlynError> {
-    let path = expand_tilde(raw_path);
-    if is_blocked_secret_path(&path) {
-        return Err(CremlynError::System(String::from(
-            "refusing to read sensitive credential, key, or .env file",
-        )));
-    }
-    if !path.is_file() {
-        return Err(CremlynError::System(format!(
-            "file not found: {}",
-            compact_path_with_tilde(&path)
-        )));
-    }
-    let meta = fs::metadata(&path)?;
-    if meta.len() > 2 * 1024 * 1024 {
-        return Err(CremlynError::System(String::from(
-            "file is larger than 2 MiB; refusing to read entire binary/log file",
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| CremlynError::System(format!("failed to read UTF-8 text file: {e}")))?;
+    let path = authorize_agent_path(&expand_tilde(raw_path), FileAccess::Read)?;
+    let content = read_agent_file(&path, 2 * 1024 * 1024)?;
     let all_lines: Vec<&str> = content.lines().collect();
     let total_lines = all_lines.len();
     let s = start_line.saturating_sub(1).min(total_lines);
@@ -2327,7 +3035,7 @@ fn execute_search_files(raw_path: &str, pattern: &str) -> Result<(String, String
         "dist",
         "build",
     ];
-    let root = expand_tilde(raw_path);
+    let root = authorize_agent_path(&expand_tilde(raw_path), FileAccess::Read)?;
     if !root.is_dir() {
         return Err(CremlynError::System(format!(
             "directory not found: {}",
@@ -2340,6 +3048,12 @@ fn execute_search_files(raw_path: &str, pattern: &str) -> Result<(String, String
 
     while let Some((dir, depth)) = stack.pop() {
         if depth > 8 || matches.len() >= 40 {
+            continue;
+        }
+        let Ok(dir) = authorize_agent_path(&dir, FileAccess::Read) else {
+            continue;
+        };
+        if !dir.starts_with(&root) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -2361,14 +3075,14 @@ fn execute_search_files(raw_path: &str, pattern: &str) -> Result<(String, String
                 if !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push((p, depth + 1));
                 }
-            } else if ft.is_file() && !is_blocked_secret_path(&p) {
-                let Ok(meta) = entry.metadata() else {
+            } else if ft.is_file() {
+                let Ok(authorized) = authorize_agent_path(&p, FileAccess::Read) else {
                     continue;
                 };
-                if meta.len() > 512 * 1024 {
+                if !authorized.starts_with(&root) {
                     continue;
                 }
-                let Ok(text) = fs::read_to_string(&p) else {
+                let Ok(text) = read_agent_file(&authorized, 512 * 1024) else {
                     continue;
                 };
                 let rel = p
@@ -2922,72 +3636,82 @@ fn send_with_503_fallback(
     input: &Value,
     tools: &Value,
     previous_interaction_id: Option<&str>,
-    on_progress: &mut dyn FnMut(&str),
+    execution: &mut AgentExecution<'_>,
 ) -> Result<(String, String), CremlynError> {
     let mut active_model = model;
-    let mut active_prev_id = previous_interaction_id;
-    let mut gen_cfg = Some(json!({ "thinking_level": effort.gemini_thinking_level() }));
+    let gen_cfg = json!({ "thinking_level": effort.gemini_thinking_level() });
+    let mut send_thinking_config = true;
 
-    let (mut status_code, mut body) = send_interaction(
-        agent,
-        api_key,
+    let send =
+        |model, previous_interaction_id, generation_config, execution: &mut AgentExecution<'_>| {
+            let payload = InteractionRequest {
+                model,
+                system_instruction: if execution.tools_enabled() {
+                    SYSTEM_INSTRUCTION
+                } else {
+                    "Answer the user directly."
+                },
+                input,
+                tools,
+                previous_interaction_id,
+                generation_config,
+            };
+            let body =
+                serde_json::to_value(payload).map_err(|err| CremlynError::Ai(err.to_string()))?;
+            execution.post(
+                agent,
+                INTERACTIONS_ENDPOINT,
+                &[("x-goog-api-key", api_key), ("Api-Revision", API_REVISION)],
+                &body,
+                stream::StreamProtocol::GeminiInteractions,
+            )
+        };
+    let (mut status_code, mut body) = send(
         active_model,
-        input,
-        tools,
-        active_prev_id,
-        gen_cfg.as_ref(),
+        previous_interaction_id,
+        send_thinking_config.then_some(&gen_cfg),
+        execution,
     )?;
 
     // Defensively retry without `thinking_level` if a specific Gemini model rejects it with 400.
     if status_code == 400 && body.to_ascii_lowercase().contains("thinking") {
-        gen_cfg = None;
-        (status_code, body) = send_interaction(
-            agent,
-            api_key,
-            active_model,
-            input,
-            tools,
-            active_prev_id,
-            None,
-        )?;
+        send_thinking_config = false;
+        (status_code, body) = send(active_model, previous_interaction_id, None, execution)?;
     }
 
     if status_code == 503 {
-        on_progress(&format!(
+        execution.progress(&format!(
             "Server busy (503) — retrying {}...",
             short_model_name(active_model)
         ));
-        thread::sleep(RETRY_DELAY_503);
-        (status_code, body) = send_interaction(
-            agent,
-            api_key,
+        if execution.turn.is_some() {
+            execution.check_cancelled()?;
+        } else {
+            thread::sleep(RETRY_DELAY_503);
+        }
+        (status_code, body) = send(
             active_model,
-            input,
-            tools,
-            active_prev_id,
-            gen_cfg.as_ref(),
+            previous_interaction_id,
+            send_thinking_config.then_some(&gen_cfg),
+            execution,
         )?;
     }
 
-    if status_code == 503 && active_prev_id.is_none() {
+    if status_code == 503 && previous_interaction_id.is_none() {
         active_model = if active_model == DEFAULT_GEMINI_MODEL {
             FALLBACK_GEMINI_MODEL
         } else {
             DEFAULT_GEMINI_MODEL
         };
-        active_prev_id = None;
-        on_progress(&format!(
+        execution.progress(&format!(
             "Falling back to {}...",
             short_model_name(active_model)
         ));
-        (status_code, body) = send_interaction(
-            agent,
-            api_key,
+        (status_code, body) = send(
             active_model,
-            input,
-            tools,
-            active_prev_id,
-            gen_cfg.as_ref(),
+            previous_interaction_id,
+            send_thinking_config.then_some(&gen_cfg),
+            execution,
         )?;
     }
 
@@ -3005,39 +3729,6 @@ fn send_with_503_fallback(
     }
 
     Ok((body, active_model.to_string()))
-}
-
-fn send_interaction(
-    agent: &ureq::Agent,
-    api_key: &str,
-    model: &str,
-    input: &Value,
-    tools: &Value,
-    previous_interaction_id: Option<&str>,
-    generation_config: Option<&Value>,
-) -> Result<(u16, String), CremlynError> {
-    let payload = InteractionRequest {
-        model,
-        system_instruction: SYSTEM_INSTRUCTION,
-        input,
-        tools,
-        previous_interaction_id,
-        generation_config,
-    };
-
-    let mut response = agent
-        .post(INTERACTIONS_ENDPOINT)
-        .header("x-goog-api-key", api_key)
-        .header("Api-Revision", API_REVISION)
-        .send_json(&payload)
-        .map_err(|err| CremlynError::Ai(format!("network request failed: {err}")))?;
-
-    let status_code = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| CremlynError::Ai(format!("failed to read response body: {err}")))?;
-    Ok((status_code, body))
 }
 
 fn explicit_was_given(model_override: Option<&str>) -> bool {
@@ -3400,7 +4091,16 @@ pub fn build_diagnostic_context(
 
 /// Redact API keys, bearer tokens, secret env-var assignments, URL credentials, and `/home/<user>`.
 pub fn redact_secrets(input: &str) -> RedactionResult {
+    let keys = custom::configured_keys();
+    let mut input = input.to_owned();
     let mut redactions = 0usize;
+    for key in keys {
+        let count = input.matches(&key).count();
+        if count > 0 {
+            input = input.replace(&key, "[REDACTED]");
+            redactions += count;
+        }
+    }
     let mut out_lines = Vec::new();
 
     for line in input.lines() {
@@ -3972,6 +4672,10 @@ safe CPU 12.4% port :5432
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "ai/protected_paths_tests.rs"]
+mod protected_paths_tests;
 
 #[cfg(test)]
 #[path = "ai/custom_tests.rs"]

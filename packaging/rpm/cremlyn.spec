@@ -7,6 +7,9 @@ License:        MIT
 URL:            https://github.com/CettaOstr1xs/Cremlyn
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
+Requires:       curl
+Recommends:     bubblewrap
+Recommends:     ImageMagick
 BuildRequires:  cargo >= 1.85
 BuildRequires:  rust >= 1.85
 BuildRequires:  gcc

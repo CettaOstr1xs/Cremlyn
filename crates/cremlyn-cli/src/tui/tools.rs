@@ -1409,7 +1409,7 @@ impl App {
             PaletteTarget::OpenDevOps => self.open_dev_ops_overlay(),
             PaletteTarget::OpenAlerts => self.open_alerts_overlay(),
             PaletteTarget::OpenFlightRecorder => self.open_flight_recorder(),
-            PaletteTarget::OpenHelp => self.overlay = Overlay::Help,
+            PaletteTarget::OpenHelp => self.overlay = Overlay::Help { scroll: 0 },
             PaletteTarget::OpenWorkspaces => self.open_workspace_picker(),
             PaletteTarget::OpenAiKeys => self.open_ai_keys_overlay(false),
             PaletteTarget::AiSlash(cmd) => {

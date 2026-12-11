@@ -3,6 +3,8 @@
 mod ai_providers;
 mod animation;
 mod chat;
+mod chat_extensions;
+mod chat_workspace;
 mod history;
 mod processes;
 mod projects;
@@ -31,7 +33,10 @@ use cremlyn_core::{
     diagnose_bottleneck, evaluate_alerts, inspect_process, load_alert_config, load_theme_name,
     load_workspace_roots, new_chat_session_id, timer_status,
 };
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
+use crossterm::execute;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -44,9 +49,8 @@ use self::animation::{
     play_splash_screen,
 };
 use self::chat::{
-    ChatEntry, ChatWorkerMsg, TYPING_TICK_MS, TypingAnimation, draw_ai_chat,
-    draw_approve_tool_overlay, draw_chat_history_overlay, draw_effort_picker_overlay,
-    draw_model_picker_overlay,
+    ChatEntry, TYPING_TICK_MS, TypingAnimation, draw_ai_chat, draw_approve_tool_overlay,
+    draw_chat_history_overlay, draw_effort_picker_overlay, draw_model_picker_overlay,
 };
 use self::history::{
     FlightFrame, HistoryTab, HistoryWindow, draw_flight_recorder_overlay, draw_history,
@@ -180,7 +184,9 @@ enum Overlay {
         scroll: u16,
         return_to: Box<Overlay>,
     },
-    Help,
+    Help {
+        scroll: usize,
+    },
     RemotePassword {
         project_path: PathBuf,
         remote: ResolvedRemote,
@@ -196,6 +202,10 @@ enum Overlay {
     ConfirmKill {
         pid: u32,
         name: String,
+    },
+    ChatAttachment {
+        name: String,
+        thumbnail: Vec<[u8; 3]>,
     },
     ApproveTool(PendingToolApproval),
     ChatHistory {
@@ -357,14 +367,27 @@ struct App {
     chat_effort: AiEffort,
     chat_has_key: bool,
     chat_interaction_id: Option<String>,
-    chat_rx: Option<Receiver<ChatWorkerMsg>>,
+    chat_turn: Option<cremlyn_core::ai::TurnHandle>,
+    chat_mode: cremlyn_core::ai::AgentMode,
+    chat_draft: Option<usize>,
+    chat_turn_prompt: Option<String>,
+    chat_approval_id: Option<String>,
+    chat_permission_scroll: u16,
+    chat_undo: Option<cremlyn_core::ai::patch::PatchPreview>,
+    chat_queued: Option<String>,
+    chat_workspace: Option<PathBuf>,
+    chat_active_path: Option<PathBuf>,
+    chat_children: Option<cremlyn_core::ai::subagents::SubagentCoordinator>,
+    chat_attachments: cremlyn_core::ai::attachments::AttachmentQueue,
+    chat_pending_attachment: Option<cremlyn_core::ai::attachments::AttachmentPreview>,
     history_tab: HistoryTab,
     history_window: HistoryWindow,
     history_report: Option<HistoryReport>,
     history_vitals_state: TableState,
     history_activities: Vec<SyncActivityRecord>,
     history_sync_state: TableState,
-    history_file_scroll: u16,
+    history_file_scroll: usize,
+    history_sync_panes: [Rect; 2],
     alert_config: AlertConfig,
     active_alerts: Vec<AlertFinding>,
     last_notified_alerts: HashMap<&'static str, Instant>,
@@ -410,6 +433,7 @@ impl App {
             .map(|g| g.model().to_string())
             .unwrap_or_else(|| String::from(DEFAULT_GEMINI_MODEL));
         let custom_chat_provider = chat::load_active_custom_provider();
+        let custom_chat = custom_chat_provider.is_some();
         let chat_has_key = gateway.is_some() || custom_chat_provider.is_some();
 
         let known_ports: HashSet<u16> = initial.listening_ports.iter().map(|p| p.port).collect();
@@ -484,7 +508,23 @@ impl App {
             chat_effort: AiEffort::default(),
             chat_has_key,
             chat_interaction_id: None,
-            chat_rx: None,
+            chat_turn: None,
+            chat_mode: if custom_chat {
+                cremlyn_core::ai::AgentMode::Chat
+            } else {
+                cremlyn_core::ai::AgentMode::Diagnose
+            },
+            chat_draft: None,
+            chat_turn_prompt: None,
+            chat_approval_id: None,
+            chat_queued: None,
+            chat_workspace: None,
+            chat_active_path: None,
+            chat_permission_scroll: 0,
+            chat_undo: None,
+            chat_children: None,
+            chat_attachments: cremlyn_core::ai::attachments::AttachmentQueue::default(),
+            chat_pending_attachment: None,
             history_tab: HistoryTab::Vitals,
             history_window: HistoryWindow::Hours24,
             history_report: None,
@@ -492,6 +532,7 @@ impl App {
             history_activities: Vec::new(),
             history_sync_state: TableState::default(),
             history_file_scroll: 0,
+            history_sync_panes: [Rect::default(); 2],
             alert_config: load_alert_config(),
             active_alerts: Vec::new(),
             last_notified_alerts: HashMap::new(),
@@ -779,6 +820,7 @@ pub fn run_tui(initial_interval_secs: u64) -> Result<()> {
     });
 
     let run_result = event_loop(&mut terminal, &cmd_tx, &upd_rx, store.as_ref(), &mut app);
+    let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
     app.stop_all_dev_servers();
     let _ = cmd_tx.send(TelemetryCmd::Shutdown);
     if run_result.is_ok() {
@@ -800,6 +842,7 @@ fn event_loop(
     let mut last_tick = Instant::now();
     let mut telemetry_in_flight = false;
     let mut needs_redraw = true;
+    let mut history_mouse_enabled = false;
 
     loop {
         // Non-blocking drain of completed background telemetry samples (0ms on UI thread).
@@ -825,6 +868,8 @@ fn event_loop(
             || app.is_animating();
         let mut force_refresh = false;
         app.poll_ai_reply(store);
+        needs_redraw |= ai_providers::poll_provider_probe(app);
+        needs_redraw |= chat_extensions::poll_children(app, store);
         app.poll_sync_worker(store);
         if app.poll_sync_verification() {
             needs_redraw = true;
@@ -852,6 +897,16 @@ fn event_loop(
             || app.is_animating();
         if was_busy || is_busy {
             needs_redraw = true;
+        }
+
+        let wants_history_mouse = app.wants_history_mouse();
+        if wants_history_mouse != history_mouse_enabled {
+            if wants_history_mouse {
+                execute!(terminal.backend_mut(), EnableMouseCapture)?;
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture)?;
+            }
+            history_mouse_enabled = wants_history_mouse;
         }
 
         if needs_redraw {
@@ -906,6 +961,9 @@ fn event_loop(
                         if req_refresh {
                             force_refresh = true;
                         }
+                    }
+                    Event::Mouse(mouse) => {
+                        needs_redraw |= app.handle_history_mouse(mouse);
                     }
                     Event::Resize(_, _) => {
                         needs_redraw = true;
@@ -1060,7 +1118,7 @@ fn handle_key(
             app.gpu_history.clear();
         }
         KeyCode::Char('?') | KeyCode::F(1) => {
-            app.overlay = Overlay::Help;
+            app.overlay = Overlay::Help { scroll: 0 };
         }
         KeyCode::Char(':') => {
             app.open_command_palette();
@@ -1420,8 +1478,8 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
                 let scroll = *scroll;
                 draw_file_diff_overlay(frame, area, &title, &subtitle, &lines, scroll);
             }
-            Overlay::Help => {
-                draw_help_overlay(frame, area);
+            Overlay::Help { scroll } => {
+                draw_help_overlay(frame, area, scroll);
             }
             Overlay::RemotePassword { remote, input, .. } => {
                 let remote = remote.clone();
@@ -1451,9 +1509,12 @@ fn draw_dashboard(frame: &mut Frame<'_>, app: &mut App) {
                 let (pid, name) = (*pid, name.clone());
                 draw_confirm_kill_overlay(frame, area, pid, &name);
             }
+            Overlay::ChatAttachment { name, thumbnail } => {
+                chat_workspace::draw_attachment_preview(frame, area, name, thumbnail);
+            }
             Overlay::ApproveTool(pending) => {
                 let pending = pending.clone();
-                draw_approve_tool_overlay(frame, area, &pending);
+                draw_approve_tool_overlay(frame, area, &pending, app.chat_permission_scroll);
             }
             Overlay::ChatHistory { sessions, state } => {
                 draw_chat_history_overlay(frame, area, sessions, state);

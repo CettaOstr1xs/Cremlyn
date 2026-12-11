@@ -241,3 +241,48 @@ fn custom_chat_round_trips_with_a_local_mock() -> Result<(), Box<dyn std::error:
     server.join().map_err(|_| "server panicked")??;
     Ok(())
 }
+
+#[test]
+fn custom_base_urls_keep_the_gateway_prefix_and_protocol() -> Result<(), CremlynError> {
+    let base = EndpointKind::ApiBase;
+    let full = EndpointKind::FullEndpoint;
+    let chat = ProviderProtocol::ChatCompletions;
+    let route = |kind, protocol| ProviderRoute {
+        kind,
+        protocol,
+        ..ProviderRoute::default()
+    };
+    for input in [
+        "https://example.com/gateway/v1",
+        "https://example.com/gateway/v1/",
+    ] {
+        let resolved = resolve_custom_provider_route(input, route(base, chat))?;
+        assert_eq!(
+            resolved.request_url,
+            "https://example.com/gateway/v1/chat/completions"
+        );
+        assert_eq!(
+            resolved.models_url.as_deref(),
+            Some("https://example.com/gateway/v1/models")
+        );
+    }
+    let complete = "https://example.com/v1/chat/completions";
+    for kind in [base, full] {
+        assert_eq!(
+            resolve_custom_provider_route(complete, route(kind, chat))?.request_url,
+            complete
+        );
+    }
+    let responses = ProviderProtocol::Responses;
+    assert!(resolve_custom_provider_route(complete, route(full, responses)).is_err());
+    assert_eq!(
+        resolve_custom_provider_route("https://example.com/v1", route(base, responses))?
+            .request_url,
+        "https://example.com/v1/responses"
+    );
+    assert!(
+        resolve_custom_provider_route("https://user:pass@example.com/v1", route(base, chat))
+            .is_err()
+    );
+    Ok(())
+}

@@ -6,9 +6,11 @@ pkgdesc="CLI-first Linux System Observatory and Personal Dev Environment Manager
 arch=('x86_64' 'aarch64')
 url="https://github.com/CettaOstr1xs/Cremlyn"
 license=('MIT')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'gcc-libs' 'curl')
 makedepends=('cargo')
 optdepends=(
+  'bubblewrap: isolated AI workspace commands and extensions'
+  'imagemagick: AI screenshot previews'
     'git: project git status and git sync workflows'
     'podman: container status and toolbox detection'
     'docker: container status fallback'
