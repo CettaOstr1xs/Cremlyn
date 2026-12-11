@@ -254,6 +254,7 @@ name = "cremlyn-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "cremlyn-core",
  "crossterm",
@@ -267,6 +268,7 @@ name = "cremlyn-core"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

@@ -55,6 +55,12 @@ pub struct GitSyncItem {
     pub kind: GitSyncItemKind,
     /// Concise human-readable status note (e.g. `untracked`, `both modified`, `remote commit`).
     pub detail: String,
+    /// Working-tree modification or latest outgoing commit time, in Unix seconds.
+    #[serde(skip)]
+    pub local_changed_at: Option<i64>,
+    /// Latest incoming commit touching this path, in Unix seconds.
+    #[serde(skip)]
+    pub upstream_changed_at: Option<i64>,
 }
 
 /// Structured comparison between a local Git working tree/HEAD and its upstream tracking branch.
@@ -159,6 +165,18 @@ enum DiffChangeKind {
 ///
 /// Returns [`CremlynError::System`] if `repo_path` is not a valid Git working tree or `git` fails.
 pub fn diff_git_repo(repo_path: &Path) -> Result<GitSyncReport, CremlynError> {
+    diff_git_repo_impl(repo_path, false)
+}
+
+/// Collect the sync report with best-effort timestamps for the interactive file table.
+pub fn diff_git_repo_with_timestamps(repo_path: &Path) -> Result<GitSyncReport, CremlynError> {
+    diff_git_repo_impl(repo_path, true)
+}
+
+fn diff_git_repo_impl(
+    repo_path: &Path,
+    with_timestamps: bool,
+) -> Result<GitSyncReport, CremlynError> {
     let canonical = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
     let top_raw = git_stdout(&canonical, &["rev-parse", "--show-toplevel"])?;
     let top_trimmed = top_raw.trim();
@@ -249,7 +267,7 @@ pub fn diff_git_repo(repo_path: &Path) -> Result<GitSyncReport, CremlynError> {
         BTreeMap::new()
     };
 
-    let report = build_git_sync_report(
+    let mut report = build_git_sync_report(
         repo_name,
         local_root,
         branch,
@@ -262,7 +280,99 @@ pub fn diff_git_repo(repo_path: &Path) -> Result<GitSyncReport, CremlynError> {
         &remote_changes,
         &ahead_changes,
     );
+    if with_timestamps {
+        add_git_timestamps(&mut report, &local_changes, &remote_changes, &ahead_changes);
+    }
     Ok(report)
+}
+
+fn add_git_timestamps(
+    report: &mut GitSyncReport,
+    local_changes: &BTreeMap<String, (LocalChangeKind, String)>,
+    remote_changes: &BTreeMap<String, DiffChangeKind>,
+    ahead_changes: &BTreeMap<String, DiffChangeKind>,
+) {
+    let (mut local_commits, mut upstream_commits) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(upstream) = &report.upstream {
+        if !ahead_changes.is_empty() {
+            local_commits = git_path_times(
+                &report.local_root,
+                &format!("{upstream}..HEAD"),
+                ahead_changes,
+            );
+        }
+        if !remote_changes.is_empty() {
+            upstream_commits = git_path_times(
+                &report.local_root,
+                &format!("HEAD..{upstream}"),
+                remote_changes,
+            );
+        }
+    }
+    for item in &mut report.items {
+        let path = &item.relative_path;
+        item.local_changed_at = match local_changes.get(path) {
+            Some((LocalChangeKind::Deleted, _)) => None,
+            Some(_) => std::fs::symlink_metadata(report.local_root.join(path))
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|seconds| i64::try_from(seconds.as_secs()).ok()),
+            None => local_commits.get(path).copied(),
+        };
+        item.upstream_changed_at = upstream_commits.get(path).copied();
+    }
+}
+
+fn git_path_times(
+    root: &Path,
+    range: &str,
+    changed_paths: &BTreeMap<String, DiffChangeKind>,
+) -> BTreeMap<String, i64> {
+    let mut result = BTreeMap::<String, i64>::new();
+    let Ok(log) = run_git_cmd_ok(
+        root,
+        &[
+            "log",
+            "--format=%x00%ct",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "-m",
+            range,
+            "--",
+        ],
+    ) else {
+        return result;
+    };
+    // Each commit begins with a NUL, then its timestamp and NUL-delimited names.
+    let mut fields = log.split(|&byte| byte == 0).skip(1);
+    while let Some(stamp) = fields.next() {
+        let timestamp = std::str::from_utf8(stamp)
+            .ok()
+            .and_then(|stamp| stamp.parse::<i64>().ok());
+        for (index, path) in fields
+            .by_ref()
+            .take_while(|path| !path.is_empty())
+            .enumerate()
+        {
+            let Some(timestamp) = timestamp else { continue };
+            // Git adds one newline before the first path in a commit.
+            let path = if index == 0 {
+                path.strip_prefix(b"\n").unwrap_or(path)
+            } else {
+                path
+            };
+            let path = String::from_utf8_lossy(path);
+            if changed_paths.contains_key(path.as_ref()) {
+                result
+                    .entry(path.into_owned())
+                    .and_modify(|prior| *prior = (*prior).max(timestamp))
+                    .or_insert(timestamp);
+            }
+        }
+    }
+    result
 }
 
 /// Pull incoming commits from the upstream tracking branch (`git pull --no-edit`).
@@ -691,6 +801,8 @@ fn build_git_sync_report(
             relative_path: path,
             kind,
             detail,
+            local_changed_at: None,
+            upstream_changed_at: None,
         });
     }
 
@@ -1090,5 +1202,81 @@ mod tests {
         assert_eq!(parsed_diff["mod.rs"], DiffChangeKind::Modified);
         assert_eq!(parsed_diff["gone.rs"], DiffChangeKind::Deleted);
         assert_eq!(parsed_diff["moved.rs"], DiffChangeKind::Modified);
+    }
+
+    #[test]
+    fn git_sync_timestamps_follow_the_worktree_and_each_commit_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = make_temp_dir("timestamp_ranges");
+        let bare = root.join("origin.git");
+        let local = root.join("local");
+        let remote = root.join("remote");
+        fs::create_dir_all(&bare)?;
+        git(&bare, &["init", "--bare"])?;
+        for checkout in [&local, &remote] {
+            git(
+                &root,
+                &[
+                    "clone",
+                    bare.to_str().ok_or("utf8")?,
+                    checkout.to_str().ok_or("utf8")?,
+                ],
+            )?;
+            git(checkout, &["config", "user.name", "Cremlyn Test"])?;
+            git(checkout, &["config", "user.email", "test@example.com"])?;
+        }
+        let commit = |dir: &Path,
+                      timestamp: &str,
+                      message: &str|
+         -> Result<(), Box<dyn std::error::Error>> {
+            git(dir, &["add", "-A"])?;
+            let output = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_COMMITTER_DATE", timestamp)
+                .env("GIT_AUTHOR_DATE", timestamp)
+                .args(["commit", "-m", message])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        for path in ["upstream removed.txt", "dirty.txt", "local deleted.txt"] {
+            fs::write(local.join(path), "initial")?;
+        }
+        commit(&local, "@1699999900 +0000", "base")?;
+        let branch = detect_branch(&local)?;
+        git(&local, &["push", "-u", "origin", &branch])?;
+        git(&remote, &["pull", "origin", &branch])?;
+        fs::remove_file(remote.join("upstream removed.txt"))?;
+        commit(&remote, "@1700000000 +0000", "remove upstream")?;
+        git(&remote, &["push", "-u", "origin", &branch])?;
+        fs::write(local.join("ahead.txt"), "ahead")?;
+        commit(&local, "@1700000010 +0000", "advance local")?;
+        fs::write(local.join("dirty.txt"), "working-tree edit")?;
+        fs::remove_file(local.join("local deleted.txt"))?;
+
+        let report = diff_git_repo_with_timestamps(&local)?;
+        let lookup = |path: &str| {
+            report
+                .items
+                .iter()
+                .find(|item| item.relative_path == path)
+                .ok_or("missing item")
+        };
+        assert_eq!(
+            lookup("upstream removed.txt")?.upstream_changed_at,
+            Some(1_700_000_000)
+        );
+        assert_eq!(lookup("ahead.txt")?.local_changed_at, Some(1_700_000_010));
+        assert!(lookup("dirty.txt")?.local_changed_at.is_some());
+        assert_eq!(lookup("local deleted.txt")?.local_changed_at, None);
+        let json = serde_json::to_value(&report)?;
+        assert!(json["items"][0].get("local_changed_at").is_none());
+        assert!(json["items"][0].get("upstream_changed_at").is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

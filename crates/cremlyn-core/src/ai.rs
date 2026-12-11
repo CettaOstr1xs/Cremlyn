@@ -21,6 +21,14 @@ use crate::refresh::{RefreshOptions, execute_refresh, plan_refresh};
 use crate::status::{SystemStatus, inspect_process, terminate_process};
 use crate::store::{HistoryReport, HistoryStore, default_db_path, parse_window_secs};
 
+mod custom;
+
+pub use custom::{
+    CustomAiProvider, ask_custom_ai_provider, list_custom_ai_providers, redact_custom_ai_message,
+    remove_custom_ai_provider, save_custom_ai_provider, select_custom_ai_provider,
+    selected_custom_ai_provider,
+};
+
 /// Default Gemini model (fast, high-throughput 3.5 model with Interactions API support).
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
@@ -3199,6 +3207,10 @@ fn parse_provider_id(raw: &str) -> Result<AiProvider, CremlynError> {
     }
 }
 
+pub fn default_ai_model_for_provider(id: &str) -> Result<&'static str, CremlynError> {
+    Ok(parse_provider_id(id)?.default_model())
+}
+
 fn mask_key_preview(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     if chars.len() <= 8 {
@@ -3960,3 +3972,7 @@ safe CPU 12.4% port :5432
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "ai/custom_tests.rs"]
+mod custom_tests;

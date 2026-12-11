@@ -893,7 +893,7 @@ pub fn render_sync_diff(
     let push_count = report.pending_upload_count();
     let (badge_text, badge_fg) = if report.remote_newer_count > 0 {
         (
-            format!(" ↓ {} ON SERVER · PULL FIRST ", pull_count),
+            format!(" ↓ {} POSSIBLE · REVIEW FIRST ", pull_count),
             "1;38;2;232;116;97",
         )
     } else if push_count > 0 {
@@ -942,6 +942,14 @@ pub fn render_sync_diff(
         ),
         palette,
     )?;
+
+    if report.remote_newer_count > 0 || report.local_newer_count > 0 {
+        write_row(
+            out,
+            "MOD may be timestamp-only; compare before syncing.",
+            palette,
+        )?;
+    }
 
     if report.items.is_empty() {
         write_section(out, "STATUS", palette)?;

@@ -12,10 +12,12 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -882,6 +884,24 @@ pub fn diff_remote(
     auth: &RemoteAuth,
     local_root: &Path,
 ) -> Result<SyncDiffReport, CremlynError> {
+    diff_remote_inner(target, auth, local_root, false)
+}
+
+/// Scan every common same-size SFTP file, including files whose metadata matches.
+pub fn diff_remote_full(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+) -> Result<SyncDiffReport, CremlynError> {
+    diff_remote_inner(target, auth, local_root, true)
+}
+
+fn diff_remote_inner(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+    full: bool,
+) -> Result<SyncDiffReport, CremlynError> {
     let mut canonical_local = fs::canonicalize(local_root)?;
     // Honor VS Code SFTP `"context"` subfolder when configured under `local_root`.
     if target.source == RemoteSource::VsCodeSftp
@@ -910,6 +930,25 @@ pub fn diff_remote(
     adjust_remote_tz_offset(&local_files, &mut remote_files);
 
     let (mut items, mut unchanged_count) = compute_sync_diff(&local_files, &remote_files);
+
+    if full && target.protocol == RemoteProtocol::Sftp {
+        include_matching_metadata_candidates(
+            &mut items,
+            &local_files,
+            &remote_files,
+            &mut unchanged_count,
+        );
+    }
+    if !full && target.protocol == RemoteProtocol::Sftp {
+        let cache = load_verified_cache(target, &canonical_local);
+        apply_verified_cache(
+            &canonical_local,
+            &mut items,
+            &remote_files,
+            &cache,
+            &mut unchanged_count,
+        );
+    }
 
     // Eliminate false `LOC MOD` / `SRV MOD` on identical-size files caused by FTP upload mtime
     // resets or `git checkout` by verifying content equality for same-size mtime-only candidates.
@@ -966,6 +1005,34 @@ pub fn diff_remote(
         upload_bytes,
         pull_bytes,
     })
+}
+
+fn include_matching_metadata_candidates(
+    items: &mut Vec<SyncItem>,
+    local: &BTreeMap<String, FileMeta>,
+    remote: &BTreeMap<String, FileMeta>,
+    unchanged: &mut usize,
+) {
+    let already: HashSet<String> = items
+        .iter()
+        .map(|item| item.relative_path.clone())
+        .collect();
+    for (path, local_meta) in local {
+        let Some(remote_meta) = remote.get(path) else {
+            continue;
+        };
+        if !already.contains(path) && local_meta.size == remote_meta.size {
+            items.push(SyncItem {
+                relative_path: path.clone(),
+                kind: SyncItemKind::RemoteNewer,
+                local_size: Some(local_meta.size),
+                remote_size: Some(remote_meta.size),
+                local_mtime: local_meta.mtime,
+                remote_mtime: remote_meta.mtime,
+            });
+            *unchanged = unchanged.saturating_sub(1);
+        }
+    }
 }
 
 /// Upload all `LocalNew` and `LocalNewer` entries from `diff` to `target`.
@@ -3161,6 +3228,184 @@ fn verify_same_size_diffs(
     *unchanged_count = unchanged_count.saturating_add(before.saturating_sub(items.len()));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VerifiedCacheEntry {
+    size: u64,
+    local_modified_ns: u128,
+    remote_modified: i64,
+}
+
+static VERIFIED_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn apply_verified_cache(
+    root: &Path,
+    items: &mut Vec<SyncItem>,
+    remote_files: &BTreeMap<String, FileMeta>,
+    cache: &BTreeMap<String, VerifiedCacheEntry>,
+    unchanged: &mut usize,
+) {
+    let before = items.len();
+    items.retain(|item| {
+        let precise = remote_files
+            .get(&item.relative_path)
+            .is_some_and(|m| !m.mtime_day_only);
+        !precise
+            || verified_cache_entry(root, item)
+                .is_none_or(|entry| cache.get(&item.relative_path) != Some(&entry))
+    });
+    *unchanged += before - items.len();
+}
+
+fn verified_cache_entry(root: &Path, item: &SyncItem) -> Option<VerifiedCacheEntry> {
+    if !matches!(
+        item.kind,
+        SyncItemKind::RemoteNewer | SyncItemKind::LocalNewer
+    ) {
+        return None;
+    }
+    let size = item.local_size?;
+    if item.remote_size? != size {
+        return None;
+    }
+    let remote_modified = item.remote_mtime?;
+    // A midnight value can be a day-only SFTP listing; do not cache uncertain timestamps.
+    if remote_modified.rem_euclid(86_400) == 0 {
+        return None;
+    }
+    let meta = fs::metadata(root.join(&item.relative_path)).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    if meta.len() != size || i64::try_from(modified.as_secs()).ok()? != item.local_mtime? {
+        return None;
+    }
+    Some(VerifiedCacheEntry {
+        size,
+        local_modified_ns: modified.as_nanos(),
+        remote_modified,
+    })
+}
+
+fn verified_cache_path(target: &RemoteTarget, root: &Path) -> Option<PathBuf> {
+    let cache_root = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    let key = serde_json::to_vec(&(
+        "sftp-v1",
+        &target.host,
+        target.port,
+        &target.username,
+        &target.remote_path,
+        root,
+    ))
+    .ok()?;
+    Some(
+        cache_root
+            .join("cremlyn")
+            .join("sync")
+            .join(format!("{}.json", sha256_hex(&key))),
+    )
+}
+
+fn load_verified_cache(target: &RemoteTarget, root: &Path) -> BTreeMap<String, VerifiedCacheEntry> {
+    verified_cache_path(target, root)
+        .and_then(|p| read_verified_cache_file(&p).ok())
+        .unwrap_or_default()
+}
+
+fn read_verified_cache_file(path: &Path) -> std::io::Result<BTreeMap<String, VerifiedCacheEntry>> {
+    serde_json::from_slice(&fs::read(path)?).map_err(std::io::Error::other)
+}
+
+fn write_verified_cache_file(
+    path: &Path,
+    entries: &BTreeMap<String, VerifiedCacheEntry>,
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("invalid sync cache path"))?;
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(entries).map_err(std::io::Error::other)?;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = parent.join(format!(".sync-{}-{unique}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        fs::rename(&temp, path)
+    })();
+    let _ = fs::remove_file(temp);
+    result
+}
+
+/// Remove saved content comparisons for this server and local project.
+pub fn clear_verified_sftp_cache(target: &RemoteTarget, root: &Path) -> std::io::Result<()> {
+    let _guard = VERIFIED_CACHE_LOCK
+        .lock()
+        .map_err(|_| std::io::Error::other("sync cache lock poisoned"))?;
+    let root = fs::canonicalize(root)?;
+    if let Some(path) = verified_cache_path(target, &root) {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Verify and persist only comparisons whose local metadata stayed stable throughout the transfer.
+pub fn verify_and_cache_sftp_contents(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    root: &Path,
+    items: &[SyncItem],
+    active: &AtomicBool,
+) -> (HashSet<String>, Option<String>) {
+    let before: BTreeMap<String, VerifiedCacheEntry> = items
+        .iter()
+        .filter_map(|item| {
+            verified_cache_entry(root, item).map(|entry| (item.relative_path.clone(), entry))
+        })
+        .collect();
+    let paths: Vec<String> = items.iter().map(|i| i.relative_path.clone()).collect();
+    let identical = verify_sftp_contents(target, auth, root, &paths);
+    let stable: BTreeMap<String, VerifiedCacheEntry> = items
+        .iter()
+        .filter_map(|item| {
+            let entry = before.get(&item.relative_path)?;
+            if identical.contains(&item.relative_path)
+                && verified_cache_entry(root, item).as_ref() == Some(entry)
+            {
+                Some((item.relative_path.clone(), entry.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let result = (|| -> std::io::Result<()> {
+        if stable.is_empty() {
+            return Ok(());
+        }
+        let _guard = VERIFIED_CACHE_LOCK
+            .lock()
+            .map_err(|_| std::io::Error::other("sync cache lock poisoned"))?;
+        if !active.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let path = verified_cache_path(target, root)
+            .ok_or_else(|| std::io::Error::other("no user cache directory"))?;
+        let mut entries = load_verified_cache(target, root);
+        entries.extend(stable);
+        write_verified_cache_file(&path, &entries)
+    })();
+    (identical, result.err().map(|error| error.to_string()))
+}
+
 fn verify_same_size_sftp(
     target: &RemoteTarget,
     auth: &RemoteAuth,
@@ -3178,8 +3423,19 @@ fn verify_same_size_sftp(
         return verified;
     }
 
-    // Fallback for SFTP-only chroots: batch-download small candidates into a temp dir and compare.
-    let selected = select_verify_candidates(candidates, 120, 256 * 1024, 6 * 1024 * 1024);
+    // SFTP-only servers require downloads; limit work to keep interactive scans responsive.
+    let selected = sftp_verify_candidates(candidates);
+    verify_sftp_contents(target, auth, local_root, &selected)
+}
+
+/// Compare the given SFTP paths with local files. Only byte-identical paths are returned.
+pub fn verify_sftp_contents(
+    target: &RemoteTarget,
+    auth: &RemoteAuth,
+    local_root: &Path,
+    selected: &[String],
+) -> HashSet<String> {
+    let base = normalize_remote_path(&target.remote_path);
     if selected.is_empty() {
         return HashSet::new();
     }
@@ -3188,38 +3444,65 @@ fn verify_same_size_sftp(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp_dir = env::temp_dir().join(format!("cremlyn-verify-{}-{nanos}", std::process::id()));
-    if fs::create_dir_all(&tmp_dir).is_err() {
+    if fs::DirBuilder::new().mode(0o700).create(&tmp_dir).is_err() {
         return HashSet::new();
     }
 
-    let mut batch = String::new();
-    let mut pairs = Vec::new();
-    for (idx, rel) in selected.iter().enumerate() {
-        let remote_file = join_remote_path(&base, rel);
-        let tmp_file = tmp_dir.join(format!("f{idx}"));
-        if let (Ok(qr), Ok(ql)) = (
-            sftp_quote(&remote_file),
-            sftp_quote(&tmp_file.display().to_string()),
-        ) {
-            batch.push_str(&format!("-get {qr} {ql}\n"));
-            pairs.push((rel.clone(), tmp_file));
-        }
-    }
-
     let mut identical = HashSet::new();
-    if !pairs.is_empty() && run_sftp_batch(target, auth, &batch).is_ok() {
-        for (rel, tmp_file) in pairs {
-            if let (Ok(local_bytes), Ok(remote_bytes)) =
-                (fs::read(local_root.join(&rel)), fs::read(&tmp_file))
-                && local_bytes == remote_bytes
-            {
-                identical.insert(rel);
+    {
+        let mut batch = String::new();
+        let mut pairs = Vec::new();
+        for (idx, rel) in selected.iter().enumerate() {
+            let remote_file = join_remote_path(&base, rel);
+            let tmp_file = tmp_dir.join(format!("f{idx}"));
+            if let (Ok(qr), Ok(ql)) = (
+                sftp_quote(&remote_file),
+                sftp_quote(&tmp_file.display().to_string()),
+            ) {
+                batch.push_str(&format!("-get {qr} {ql}\n"));
+                pairs.push((rel, tmp_file));
             }
+        }
+        if !pairs.is_empty() && run_sftp_batch(target, auth, &batch).is_ok() {
+            for (rel, tmp_file) in &pairs {
+                if files_equal(&local_root.join(rel), tmp_file).unwrap_or(false) {
+                    identical.insert((*rel).clone());
+                }
+            }
+        }
+        for (_, tmp_file) in pairs {
+            let _ = fs::remove_file(tmp_file);
         }
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
     identical
+}
+
+fn sftp_verify_candidates(candidates: &[(String, u64)]) -> Vec<String> {
+    select_verify_candidates(candidates, 32, 256 * 1024, 2 * 1024 * 1024)
+}
+
+fn files_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let mut a = File::open(left)?;
+    let mut b = File::open(right)?;
+    let len = a.metadata()?.len();
+    if len != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut remaining = len;
+    let mut x = [0u8; 65536];
+    let mut y = [0u8; 65536];
+    while remaining > 0 {
+        let size = remaining.min(x.len() as u64) as usize;
+        a.read_exact(&mut x[..size])?;
+        b.read_exact(&mut y[..size])?;
+        if x[..size] != y[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(true)
 }
 
 fn try_verify_sftp_ssh_sha256(
@@ -4720,6 +5003,123 @@ sftp> -ls -ln
         assert_eq!(raw, raw2);
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cache_requires_matching_remote_and_local_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = env::temp_dir().join(format!("cremlyn-cache-test-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("file.php");
+        fs::write(&file, b"same")?;
+        let item = SyncItem {
+            relative_path: "file.php".into(),
+            kind: SyncItemKind::RemoteNewer,
+            local_size: Some(4),
+            remote_size: Some(4),
+            local_mtime: Some(
+                fs::metadata(&file)?
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)?
+                    .as_secs() as i64,
+            ),
+            remote_mtime: Some(1_796_999_999),
+        };
+        let entry = verified_cache_entry(&root, &item).expect("metadata available");
+        assert_eq!(Some(entry.clone()), verified_cache_entry(&root, &item));
+        let cache_file = root.join("cache/verified.json");
+        let entries = BTreeMap::from([(item.relative_path.clone(), entry.clone())]);
+        write_verified_cache_file(&cache_file, &entries)?;
+        assert_eq!(read_verified_cache_file(&cache_file)?, entries);
+        let remote = BTreeMap::from([(
+            item.relative_path.clone(),
+            FileMeta {
+                size: 4,
+                mtime: item.remote_mtime,
+                mtime_day_only: false,
+            },
+        )]);
+        let mut candidates = vec![item.clone()];
+        let mut unchanged = 0;
+        apply_verified_cache(
+            &root,
+            &mut candidates,
+            &remote,
+            &read_verified_cache_file(&cache_file)?,
+            &mut unchanged,
+        );
+        assert!(candidates.is_empty());
+        assert_eq!(unchanged, 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cache_file)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let mut changed_remote = item.clone();
+        changed_remote.remote_mtime = Some(1_797_000_000);
+        assert_ne!(
+            Some(entry.clone()),
+            verified_cache_entry(&root, &changed_remote)
+        );
+        let mut stale = vec![changed_remote];
+        apply_verified_cache(&root, &mut stale, &remote, &entries, &mut unchanged);
+        assert_eq!(stale.len(), 1);
+        fs::write(&file, b"longer")?;
+        assert_ne!(Some(entry), verified_cache_entry(&root, &item));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_recheck_includes_files_with_identical_metadata() {
+        let meta = FileMeta {
+            size: 4,
+            mtime: Some(1_796_999_999),
+            mtime_day_only: false,
+        };
+        let local = BTreeMap::from([(String::from("same-size.php"), meta.clone())]);
+        let remote = BTreeMap::from([(String::from("same-size.php"), meta)]);
+        let (mut items, mut unchanged) = compute_sync_diff(&local, &remote);
+        assert!(items.is_empty());
+        include_matching_metadata_candidates(&mut items, &local, &remote, &mut unchanged);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].relative_path, "same-size.php");
+        assert_eq!(unchanged, 0);
+    }
+
+    #[test]
+    fn sftp_verification_limits_work_for_large_projects() {
+        let mut candidates: Vec<(String, u64)> =
+            (0..301).map(|i| (format!("file-{i}"), 60_000)).collect();
+        candidates.push((String::from("large"), 10_000_000));
+        let selected = sftp_verify_candidates(&candidates);
+        assert_eq!(selected.len(), 32);
+        assert!(!selected.iter().any(|name| name == "large"));
+    }
+
+    #[test]
+    fn file_comparison_checks_content_across_buffer_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = env::temp_dir().join(format!(
+            "cremlyn-compare-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let bytes = vec![7; 70_000];
+        fs::write(&a, &bytes)?;
+        fs::write(&b, &bytes)?;
+        assert!(files_equal(&a, &b)?);
+        let mut changed = bytes;
+        changed[69_999] = 8;
+        fs::write(&b, changed)?;
+        assert!(!files_equal(&a, &b)?);
+        fs::write(&b, [])?;
+        assert!(!files_equal(&a, &b)?);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

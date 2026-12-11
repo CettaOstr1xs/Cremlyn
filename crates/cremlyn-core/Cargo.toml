@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true

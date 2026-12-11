@@ -134,6 +134,8 @@ cargo install --locked --path crates/cremlyn-cli
 
 ### Configuring AI Chat (Gemini, ChatGPT, Claude, DeepSeek — Optional)
 
+In the TUI, open **AI Chat** and press **Enter** when prompted to set up an API key. You can reopen the provider manager with `/providers` or **Settings → AI Providers & API Keys**. Choose a built-in provider or select **Add custom provider** and enter a name, full Chat Completions endpoint (for example, `https://example.com/v1/chat/completions`), model ID, and API key. A loopback endpoint can use HTTP and can omit the key. Custom profiles support regular chat. For diagnostics and tool calls, select a built-in provider.
+
 Provide any supported provider key via environment variable or local key file (`chmod 600`), then switch models anytime with `/model` or `cremlyn ask --model <id>`:
 
 ```bash
@@ -164,7 +166,9 @@ Cremlyn follows XDG base directories:
 - `~/.config/cremlyn/localhost.json` — Saved per-project localhost runner commands & custom presets.
 - `~/.config/cremlyn/databases.json` — Saved per-project non-secret database connection overrides.
 - `~/.config/cremlyn/gemini.key` (plus `openai.key`, `anthropic.key`, `claude.key`, `deepseek.key`) — Optional local AI provider API keys.
+- `~/.config/cremlyn/custom-ai-providers.json` — Custom chat profiles and API keys (`0600` permissions).
 - `~/.local/share/cremlyn/cremlyn.db` — Local SQLite database for telemetry snapshots, sync logs, and saved AI chat sessions.
+- `$XDG_CACHE_HOME/cremlyn/sync/` (default `~/.cache/cremlyn/sync/`) — Private SFTP content-comparison cache, scoped to each server and local project. The first verification runs in the background; later scans reuse results while file metadata matches. Press `R` in Server Sync to clear that cache and compare all same-size files again. File changes that preserve both size and timestamps require a full recheck. Server listings with date-only timestamps are rechecked instead of cached.
 
 ---
 
